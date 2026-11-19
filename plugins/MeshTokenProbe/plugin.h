@@ -1,0 +1,42 @@
+// Shared constants and module helpers for MeshTokenProbe.
+//
+// The plugin is split one file per feature:
+//   module_utils.cpp  address resolution and .text validation
+//   config.*          ini parsing (live keys are re-read on every dump)
+//   draw_table.*      the aggregated draw table, marker interning and the CSV dump
+//   replacement.*     skip rules and the from/with buffer substitution
+//   ktgl_views.*      KTGL vertex / index views built around our own buffers
+//   own_mesh.*        GpuBufferCreate/MapMode hooks, upload and hot reload
+//   tokens.*          the token handler hooks (3C/3D/6A/69 and the markers)
+//   main.cpp          plugin entry point and the background worker
+#pragma once
+
+#define NOMINMAX
+#include <Windows.h>
+
+#include <LogUtils.h>
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include <vector>
+
+constexpr const char* kPluginName = "MeshTokenProbe";
+constexpr const char* kConfigSection = "MeshTokenProbe";
+
+// Path of the loaded ini, set once at initialize. Every feature resolves its own
+// files next to it, so the plugin keeps working when the game directory moves.
+extern char g_iniPath[MAX_PATH];
+std::filesystem::path PluginDirectory();
+
+// Address helpers. Every engine address is validated against .text before it is used:
+// a game update that moves a function then degrades to "not hooked" instead of
+// calling into the middle of something else.
+bool InsideText(uintptr_t address);
+uintptr_t Resolve(uintptr_t rva, const char* name);
+uintptr_t ResolveFn(const char* name, const char* pattern, uintptr_t rva);

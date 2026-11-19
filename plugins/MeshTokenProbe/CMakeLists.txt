@@ -2,8 +2,9 @@
 get_filename_component(PROJECT_NAME ${CMAKE_CURRENT_SOURCE_DIR} NAME)
 project(${PROJECT_NAME})
 
-# 收集源文件
-file(GLOB_RECURSE SOURCES 
+# 收集源文件（一个功能一个文件，见 plugin.h 顶部的清单）
+# CONFIGURE_DEPENDS: 新增/删除源文件后自动重新配置，不用手动 rerun cmake
+file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS
     "*.cpp"
     "*.h"
 )

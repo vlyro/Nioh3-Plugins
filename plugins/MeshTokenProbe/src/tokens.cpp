@@ -3,6 +3,7 @@
 #include <safetyhook.hpp>
 
 #include "config.h"
+#include "d3d12_texture.h"
 #include "draw_table.h"
 #include "ktgl_views.h"
 #include "replacement.h"

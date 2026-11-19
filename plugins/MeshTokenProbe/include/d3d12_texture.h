@@ -5,13 +5,24 @@
 // so the only way in is the creation call itself: hook the device's
 // CreateCommittedResource, record every 2D texture it makes, and correlate afterwards.
 //
+// The device is not the GfxDevice the buffer factory receives - that one is the engine's
+// own wrapper and holds no D3D12 pointer at all. The reachable handle is the replay
+// thread's command list (draw_table.h: kCtxCommandList), and GetDevice on it (vtable
+// +0x38) returns the real ID3D12Device.
+//
 // This file only observes. Nothing is written and no resource is touched.
 #pragma once
 
 #include "plugin.h"
 
-// Installed once the GfxDevice pointer is known (captured by the buffer factory hook).
-// Safe to call repeatedly.
+// Called with an ID3D12Resource (ours: the GpuBuffer at +0x18). The first call resolves
+// the device with GetDevice and installs the creation hook; later calls cost one atomic
+// read. A resource is used rather than the replay context's command list because the
+// command list the engine holds is a wrapper whose vtable is shifted by three slots - a
+// guessed GetDevice offset there calls an unrelated method.
+void ObserveResource(void* resource);
+
+// Fallback installer for the case where the device pointer is already known.
 void MaybeInstallTextureInventory();
 
 // True once the creation hook is in place (so a late install can be spotted: textures

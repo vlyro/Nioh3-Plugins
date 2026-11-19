@@ -29,6 +29,14 @@
 constexpr const char* kPluginName = "MeshTokenProbe";
 constexpr const char* kConfigSection = "MeshTokenProbe";
 
+// A buffer returned by the engine's GpuBufferCreate keeps its ID3D12Resource here. That
+// object is a real D3D12 object (vtable inside D3D12Core.dll), which is what makes it the
+// safe handle for anything D3D12-side: the engine's own wrappers are not.
+constexpr uintptr_t kGpuBufferResourceOffset = 0x18;
+
+// ID3D12DeviceChild::GetDevice, i.e. slot 7 of a real D3D12 object's vtable.
+constexpr uintptr_t kVtableGetDevice = 0x38;
+
 // Path of the loaded ini, set once at initialize. Every feature resolves its own
 // files next to it, so the plugin keeps working when the game directory moves.
 extern char g_iniPath[MAX_PATH];

@@ -2,8 +2,6 @@
 
 #include <safetyhook.hpp>
 
-#include "own_mesh.h"
-
 namespace {
 
 // ID3D12Device vtable index for CreateCommittedResource. Slots before it:
@@ -61,6 +59,9 @@ TextureRecord g_textures[kMaxRecords];
 std::atomic<uint32_t> g_textureCount{0};
 std::atomic<uint32_t> g_textureTotal{0};   // every 2D creation, counted even past the cap
 std::atomic<uint32_t> g_nonTextureTotal{0};
+// The real ID3D12Device, resolved from the replay thread's command list. Not the pointer
+// the buffer factory passes: that is the engine's own wrapper and holds no D3D12 object.
+std::atomic<uintptr_t> g_d3dDevice{0};
 
 long HookCreateCommittedResource(void* self, const void* heapProperties, uint32_t heapFlags,
                                  const ResourceDesc* desc, uint32_t initialState,
@@ -100,9 +101,50 @@ long HookCreateCommittedResource(void* self, const void* heapProperties, uint32_
 
 }  // namespace
 
+void ObserveResource(void* resource) {
+  if (resource == nullptr) return;
+  if (g_installed.load(std::memory_order_acquire)) return;
+
+  struct Guid {
+    uint32_t data1;
+    uint16_t data2;
+    uint16_t data3;
+    uint8_t data4[8];
+  };
+  // IID_ID3D12Device {189819f1-1db6-4b57-be54-1821339b85f7}
+  const Guid kIidD3D12Device = {0x189819F1, 0x1DB6, 0x4B57,
+                                {0xBE, 0x54, 0x18, 0x21, 0x33, 0x9B, 0x85, 0xF7}};
+  using FnGetDevice = long (*)(void* self, const Guid* iid, void** device);
+
+  try {
+    void* vtable = nullptr;
+    std::memcpy(&vtable, resource, sizeof(vtable));
+    FnGetDevice getDevice = nullptr;
+    if (vtable != nullptr) {
+      std::memcpy(&getDevice, static_cast<const uint8_t*>(vtable) + kVtableGetDevice,
+                  sizeof(getDevice));
+    }
+    if (getDevice == nullptr) return;
+
+    void* device = nullptr;
+    const long result = getDevice(resource, &kIidD3D12Device, &device);
+    if (result < 0 || device == nullptr) {
+      _MESSAGE("%s: texture inventory - GetDevice failed (hr=0x%08lX)", kPluginName,
+               static_cast<unsigned long>(result));
+      return;
+    }
+    _MESSAGE("%s: texture inventory - resource=0x%llX device=0x%llX", kPluginName,
+             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(resource)),
+             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(device)));
+    g_d3dDevice.store(reinterpret_cast<uintptr_t>(device), std::memory_order_release);
+    MaybeInstallTextureInventory();
+  } catch (...) {
+  }
+}
+
 void MaybeInstallTextureInventory() {
   if (g_installed.load(std::memory_order_acquire)) return;
-  const uintptr_t device = g_gfxDevice.load(std::memory_order_acquire);
+  const uintptr_t device = g_d3dDevice.load(std::memory_order_acquire);
   if (device == 0) return;
   if (!g_installed.exchange(true, std::memory_order_acq_rel)) {
     try {

@@ -19,6 +19,10 @@ constexpr uintptr_t kCtxVertexBuffer = 0x260;  // + slot*8, tok 3C stores the VB
 constexpr uintptr_t kCtxVbStride = 0x360;      // current vertex stride
 constexpr uintptr_t kCtxVbOffset = 0x3E0;      // current vertex offset
 constexpr uintptr_t kCtxVbHeader = 0x484;      // + slot*4, packed {.., stride in b3}
+// The D3D12 command list the replay thread executes into (the bind handlers call
+// [ctx+0x580] -> IASetIndexBuffer / IASetVertexBuffers). It is also the handle for the
+// device: ID3D12GraphicsCommandList::GetDevice is vtable slot +0x38.
+constexpr uintptr_t kCtxCommandList = 0x580;
 
 constexpr int kStreamSlots = 3;  // vertex streams reported per draw
 constexpr uint32_t kRowCount = 8192;

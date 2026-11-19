@@ -158,16 +158,28 @@ namespace {
 
 // The device is needed by "own geometry", so it is always captured - not only while
 // probing. This hook only runs at load time, so the cost is irrelevant.
+// Note: this is the engine's own wrapper, not ID3D12Device (it holds no D3D12 pointer at
+// all - a live check of +0x80..+0xA0 came back zero). The real device comes from the
+// replay thread's command list, see d3d12_texture.h.
 void* HookBufferCreate(void* device, uint64_t p2, uint64_t size, uint32_t stride, uint32_t usage,
                        uint32_t flags) {
-  const bool firstDevice = g_gfxDevice.load(std::memory_order_relaxed) == 0;
   g_gfxDevice.store(reinterpret_cast<uintptr_t>(device), std::memory_order_release);
-  // The device is only reachable from a real caller, so this is the earliest point at
-  // which the texture inventory can hook CreateCommittedResource - and it has to be
-  // early, otherwise the textures created during the first level load are missed.
-  if (firstDevice) MaybeInstallTextureInventory();
 
   void* result = g_origBufferCreate(device, p2, size, stride, usage, flags);
+
+  // The buffer we just got keeps a real ID3D12Resource at +0x18; that is the safe handle
+  // for the D3D12 device (the factory's own argument is an engine wrapper). Doing it here
+  // means the texture inventory is armed at the very first buffer creation, which is
+  // before a level creates its textures.
+  if (result != nullptr) {
+    try {
+      void* resource = nullptr;
+      std::memcpy(&resource, static_cast<const uint8_t*>(result) + kGpuBufferResourceOffset,
+                  sizeof(resource));
+      if (resource != nullptr) ObserveResource(resource);
+    } catch (...) {
+    }
+  }
 
   if (g_createLogged.fetch_add(1, std::memory_order_relaxed) < kCreateLogLimit) {
     try {

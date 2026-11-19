@@ -40,6 +40,7 @@
 #include "asset_index.h"
 #include "config.h"
 #include "d3d12_texture.h"
+#include "descriptor_probe.h"
 #include "draw_table.h"
 #include "ktgl_views.h"
 #include "own_mesh.h"
@@ -123,6 +124,7 @@ void WorkerThread() {
           if (manual) {
             LogTextureInventory();
             LogTextureContentTable();
+            LogDescriptorProbe();
           }
         }
       } catch (const std::exception& exception) {

@@ -4,6 +4,7 @@
 
 #include <cstring>
 
+#include "descriptor_probe.h"
 #include "d3d12_texture.h"
 
 namespace {
@@ -544,6 +545,9 @@ void PatchCommandListCopy(void* list) {
             reinterpret_cast<void**>(&g_origCopyResource));
   patchSlot(kVtableCopyBufferRegion, reinterpret_cast<void*>(&HookCopyBufferRegion),
             reinterpret_cast<void**>(&g_origCopyBufferRegion));
+
+  // The renderer binds descriptors per draw on this same list; the probe watches that.
+  PatchDescriptorProbe(vtable, d3d12.start, d3d12.end);
 
   if (!g_listHooked.exchange(true, std::memory_order_acq_rel)) {
     _MESSAGE("%s: texture content - command list 0x%llX hooked at creation (CopyTextureRegion=%p)",

@@ -191,6 +191,37 @@ void HookSetGraphicsRootDescriptorTable(void* self, uint32_t rootParameterIndex,
   }
 }
 
+// D3D12 exposes ID3D12GraphicsCommandList and its 1..8 revisions as separate vtables that
+// all point at the same implementations for inherited methods. Patching only the base
+// table therefore misses every list the renderer created through a newer interface - which
+// is exactly what happened: the base slot was patched and never called once.
+//
+// Measured with CE on a live process: the original SetGraphicsRootDescriptorTable address
+// appears at four places, three of them vtables inside D3D12Core. So instead of guessing at
+// table shapes, this scans for the address itself and patches every slot that holds it.
+uint32_t PatchEverySlotHolding(uintptr_t functionValue, void* replacement, uintptr_t from,
+                               uintptr_t to) {
+  if (functionValue == 0) return 0;
+  uint32_t patched = 0;
+  for (uintptr_t address = from; address + sizeof(void*) <= to; address += sizeof(void*)) {
+    uintptr_t value = 0;
+    std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(value));
+    if (value != functionValue) continue;
+    DWORD previous = 0;
+    if (VirtualProtect(reinterpret_cast<void*>(address), sizeof(void*), PAGE_READWRITE,
+                       &previous) == 0) {
+      continue;
+    }
+    *reinterpret_cast<void**>(address) = replacement;
+    VirtualProtect(reinterpret_cast<void*>(address), sizeof(void*), previous, &previous);
+    ++patched;
+    _MESSAGE("%s: descriptor probe - slot at 0x%llX patched (table 0x%llX)", kPluginName,
+             static_cast<unsigned long long>(address),
+             static_cast<unsigned long long>(address - kVtableSetGraphicsRootDescriptorTable));
+  }
+  return patched;
+}
+
 }  // namespace
 
 void PatchDescriptorProbe(void** vtable, uintptr_t d3d12Start, uintptr_t d3d12End) {
@@ -218,10 +249,23 @@ void PatchDescriptorProbe(void** vtable, uintptr_t d3d12Start, uintptr_t d3d12En
   patch(kVtableSetGraphicsRootDescriptorTable,
         reinterpret_cast<void*>(&HookSetGraphicsRootDescriptorTable),
         reinterpret_cast<void**>(&g_origSetGraphicsRootDescriptorTable));
-  // NOTE: a scan for "long runs of D3D12Core pointers" was tried and removed: ID3D12Device's
-  // vtable matches that shape too, and patching its 0x100 slot would call an unrelated
-  // method with this hook's signature - the exact class of mistake that crashed the game
-  // earlier.
+  // Patch every table that holds the same SetGraphicsRootDescriptorTable implementation -
+  // the base interface and its revisions are separate tables.
+  if (g_origSetGraphicsRootDescriptorTable != nullptr) {
+    const uint32_t extra = PatchEverySlotHolding(
+        reinterpret_cast<uintptr_t>(g_origSetGraphicsRootDescriptorTable),
+        reinterpret_cast<void*>(&HookSetGraphicsRootDescriptorTable), d3d12Start, d3d12End);
+    _MESSAGE("%s: descriptor probe - 0x100 slot also patched in %u extra tables", kPluginName,
+             extra);
+  }
+  if (g_origSetDescriptorHeaps != nullptr) {
+    const uint32_t extra =
+        PatchEverySlotHolding(reinterpret_cast<uintptr_t>(g_origSetDescriptorHeaps),
+                              reinterpret_cast<void*>(&HookSetDescriptorHeaps), d3d12Start,
+                              d3d12End);
+    _MESSAGE("%s: descriptor probe - 0xE0 slot also patched in %u extra tables", kPluginName,
+             extra);
+  }
 }
 
 void LogDescriptorProbe() {

@@ -78,7 +78,7 @@ std::atomic<uint64_t> g_hashedBytes{0};
 // Hashing megabytes on the copy thread must not happen for every copy, only for the few
 // hundred texture uploads. This caps the damage if a driver ever re-uploads a texture: the
 // same resource is only hashed once.
-constexpr uint64_t kMaxHashBytes = 8ull * 1024 * 1024;
+constexpr uint64_t kMaxHashBytes = 32ull * 1024 * 1024;
 
 // Block size of the BC formats the game uses (all created as *_TYPELESS, so both the
 // TYPELESS and the concrete value have to be recognised). 0 = not BC.

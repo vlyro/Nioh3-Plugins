@@ -109,6 +109,11 @@ void HookSetVertexBuffer(void* ctx, void** stream) {
   try {
     ObserveCommandListForTextures(*reinterpret_cast<void**>(static_cast<uint8_t*>(ctx) +
                                                             kCtxCommandList));
+    // Installed here rather than from the worker: the worker wakes every 10 s, and by then
+    // a level's textures have already been uploaded, which is why only 17 of 509 were ever
+    // hashed. The patch is an atomic slot write with the original published first, so it is
+    // safe from this thread.
+    if (g_config.textureContentHash) InstallTextureContentHook();
   } catch (...) {
   }
   if ((g_config.replaceEnabled || g_ownActive.load(std::memory_order_acquire)) &&

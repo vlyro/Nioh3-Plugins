@@ -444,12 +444,32 @@ void PatchCommandListCopy(void* list);
 // a buffer - so the staging textures the data is uploaded into are created some other way,
 // and placed resources are the constructor that was missing.
 constexpr uintptr_t kVtableCreatePlacedResource = 0xE8;
+constexpr uintptr_t kVtableCreateReservedResource = 0xF0;
 
 using FnCreatePlacedResource = long (*)(void* self, void* heap, uint64_t heapOffset,
                                         const void* desc, uint32_t initialState,
                                         const void* optimizedClearValue, const Guid* iid,
                                         void** out);
 FnCreatePlacedResource g_origCreatePlacedResource = nullptr;
+
+// CreateReservedResource: the tiled form a streaming texture is likely created with. Those
+// resources never appeared in the inventory, which is consistent with the fact that no
+// buffer upload into a known texture was ever observed.
+using FnCreateReservedResource = long (*)(void* self, const void* desc, uint32_t initialState,
+                                          const void* optimizedClearValue, const Guid* iid,
+                                          void** out);
+FnCreateReservedResource g_origCreateReservedResource = nullptr;
+
+long HookCreateReservedResource(void* self, const void* desc, uint32_t initialState,
+                                const void* optimizedClearValue, const Guid* iid, void** out) {
+  const FnCreateReservedResource original = g_origCreateReservedResource;
+  if (original == nullptr) return -1;
+  const long result = original(self, desc, initialState, optimizedClearValue, iid, out);
+  if (result >= 0 && out != nullptr && *out != nullptr && desc != nullptr) {
+    RecordTextureResource(*out, desc, 4 /* reserved */);
+  }
+  return result;
+}
 
 long HookCreatePlacedResource(void* self, void* heap, uint64_t heapOffset, const void* desc,
                               uint32_t initialState, const void* optimizedClearValue,
@@ -510,6 +530,8 @@ void PatchCommandListCopy(void* list) {
     vtable[slotOffset / sizeof(void*)] = replacement;
     VirtualProtect(&vtable[slotOffset / sizeof(void*)], sizeof(void*), old, &old);
   };
+  patchSlot(kVtableCreateReservedResource, reinterpret_cast<void*>(&HookCreateReservedResource),
+            reinterpret_cast<void**>(&g_origCreateReservedResource));
   patchSlot(kVtableCopyResource, reinterpret_cast<void*>(&HookCopyResource),
             reinterpret_cast<void**>(&g_origCopyResource));
   patchSlot(kVtableCopyBufferRegion, reinterpret_cast<void*>(&HookCopyBufferRegion),

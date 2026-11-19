@@ -218,6 +218,10 @@ void PatchDescriptorProbe(void** vtable, uintptr_t d3d12Start, uintptr_t d3d12En
   patch(kVtableSetGraphicsRootDescriptorTable,
         reinterpret_cast<void*>(&HookSetGraphicsRootDescriptorTable),
         reinterpret_cast<void**>(&g_origSetGraphicsRootDescriptorTable));
+  // NOTE: a scan for "long runs of D3D12Core pointers" was tried and removed: ID3D12Device's
+  // vtable matches that shape too, and patching its 0x100 slot would call an unrelated
+  // method with this hook's signature - the exact class of mistake that crashed the game
+  // earlier.
 }
 
 void LogDescriptorProbe() {

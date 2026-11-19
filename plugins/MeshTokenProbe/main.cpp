@@ -43,6 +43,7 @@
 #include "descriptor_probe.h"
 #include "draw_table.h"
 #include "ktgl_views.h"
+#include "mesh_mods.h"
 #include "own_mesh.h"
 #include "texture_content.h"
 #include "tokens.h"
@@ -69,6 +70,14 @@ void WorkerThread() {
       const bool manual = g_dumpRequested.exchange(false, std::memory_order_relaxed);
       const bool periodic = g_config.dumpIntervalSec > 0 &&
                             now - lastDump >= static_cast<ULONGLONG>(g_config.dumpIntervalSec) * 1000ull;
+      if (manual) {
+        try {
+          PollMeshMods(true);
+          LogMeshMods();
+        } catch (...) {
+          _MESSAGE("%s: Mesh_Mods reload failed", kPluginName);
+        }
+      }
       if (!manual && !periodic) continue;
       lastDump = now;
 
@@ -135,7 +144,7 @@ void WorkerThread() {
 
       // Resolving a texture hash runs engine lookups, so it is handed to the replay
       // thread: this only marks the request.
-      if (manual && !g_config.textureHashes.empty()) RequestAssetLookup();
+      if (manual) RequestAssetLookup();
     }
   } catch (const std::exception& exception) {
     _MESSAGE("%s: worker stopped: %s", kPluginName, exception.what());
@@ -157,6 +166,7 @@ extern "C" __declspec(dllexport) bool nioh3_plugin_initialize(
       _MESSAGE("%s: Enabled=0 - nothing installed", kPluginName);
       return true;
     }
+    InitializeMeshMods();
     InstallBufferHooks();
     InstallAssetIndex();
     InstallFileWatch();

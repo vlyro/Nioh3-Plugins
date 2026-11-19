@@ -3,11 +3,13 @@
 #include <safetyhook.hpp>
 
 #include <algorithm>
+#include <limits>
 
 #include "config.h"
 #include "d3d12_texture.h"
 #include "ktgl_views.h"
 #include "replacement.h"
+#include "mesh_mods.h"
 
 namespace {
 
@@ -312,7 +314,7 @@ bool BuildOwnMesh(uint64_t stamp) {
 
 void InstallBufferHooks() {
   const int probeArgs = GetPrivateProfileIntA(kConfigSection, "ProbeArgs", 0, g_iniPath);
-  const bool wantCreate = g_config.ownEnabled || probeArgs > 0;
+  const bool wantCreate = g_config.ownEnabled || MeshModsNeedBuffers() || probeArgs > 0;
   if (probeArgs > 0) g_probeArgs.store(probeArgs, std::memory_order_release);
 
   if (wantCreate && !g_hookBufferCreate) {
@@ -339,7 +341,7 @@ void InstallBufferHooks() {
     }
   }
 
-  if (g_config.ownEnabled) {
+  if (g_config.ownEnabled || MeshModsNeedBuffers()) {
     // MapMode and Unmap are only called by us, so no hook is needed for them; MapMode is
     // resolved directly and only hooked in the ProbeArgs case above.
     if (g_origBufferMapMode == nullptr) {
@@ -373,4 +375,11 @@ void MaybeBuildOrReloadOwnMesh(bool allowReload) {
   }
   _MESSAGE("%s: own mesh %s", kPluginName, ready ? "reload requested" : "build requested");
   BuildOwnMesh(stamp);
+}
+
+void* UploadMeshBuffer(const void* data, uint64_t size, uint32_t stride) {
+  if (data == nullptr || size == 0 || size > std::numeric_limits<size_t>::max()) return nullptr;
+  const auto* begin = static_cast<const uint8_t*>(data);
+  std::vector<uint8_t> bytes(begin, begin + static_cast<size_t>(size));
+  return UploadBuffer(size, stride, bytes);
 }

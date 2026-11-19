@@ -3,8 +3,12 @@
 #include <HookUtils.h>
 #include <safetyhook.hpp>
 
+#include <algorithm>
+
 #include "config.h"
 #include "d3d12_texture.h"
+#include "mesh_mods.h"
+#include "texture_replace.h"
 
 namespace {
 
@@ -115,6 +119,49 @@ void ReportD3D12Pointers(const char* label, uintptr_t object, size_t span) {
              static_cast<unsigned>(offset), static_cast<unsigned long long>(value),
              static_cast<unsigned long long>(vtable));
   }
+}
+
+struct ResourceDesc {
+  uint32_t dimension;
+  uint32_t reserved;
+  uint64_t alignment;
+  uint64_t width;
+  uint32_t height;
+  uint16_t depthOrArraySize;
+  uint16_t mipLevels;
+  uint32_t format;
+  uint32_t sampleCount;
+  uint32_t sampleQuality;
+  uint32_t layout;
+  uint32_t flags;
+};
+
+using FnResourceGetDesc = void (*)(void* self, ResourceDesc* desc);
+
+uintptr_t ResolveStreamingTexture(uintptr_t asset, ResourceDesc* desc, uintptr_t* resourceSlot) {
+  constexpr uint32_t kStreamingTexContextType = 0xAD57EBBA;
+  if (Read<uint32_t>(asset + 0x08) != kStreamingTexContextType) return 0;
+
+  // Verified on the live StreamingTexContext shell: the resource is the first field of the
+  // texture data reached through its pool entry. GetDesc below rejects buffers and stale pointers.
+  const uintptr_t object = Read<uintptr_t>(asset + kGameAssetObject);
+  const uintptr_t streamEntry = Read<uintptr_t>(object + 0x08);
+  const uintptr_t poolEntry = Read<uintptr_t>(streamEntry + 0x10);
+  const uintptr_t textureData = Read<uintptr_t>(poolEntry + 0x28);
+  const uintptr_t resource = Read<uintptr_t>(textureData + 0x00);
+  const uintptr_t vtable = Read<uintptr_t>(resource);
+  if (!IsD3D12Object(vtable)) return 0;
+
+  const uintptr_t getDescAddress = Read<uintptr_t>(vtable + 0x50);
+  if (!IsD3D12Object(getDescAddress)) return 0;
+  ResourceDesc local{};
+  auto getDesc = reinterpret_cast<FnResourceGetDesc>(getDescAddress);
+  getDesc(reinterpret_cast<void*>(resource), &local);
+  if (local.dimension != 2 && local.dimension != 3) return 0;
+  if (local.width == 0 || local.height == 0 || local.mipLevels == 0) return 0;
+  if (desc != nullptr) *desc = local;
+  if (resourceSlot != nullptr) *resourceSlot = textureData;
+  return resource;
 }
 
 // Linear probing. Plain 'hash % slots' silently dropped an entry whenever two hashes
@@ -306,51 +353,27 @@ void RunPendingAssetLookup() {
   if (!g_pending.exchange(false, std::memory_order_acq_rel)) return;
 
   try {
+    if (g_d3d12.start == 0) g_d3d12 = FindModule(L"D3D12Core.dll");
     const uintptr_t archive = g_archiveManager.load(std::memory_order_acquire);
-    _MESSAGE("%s: asset lookup - %u handlers seen, ArchiveManager=0x%llX", kPluginName,
-             g_handlerCount.load(std::memory_order_relaxed),
-             static_cast<unsigned long long>(archive));
+    _MESSAGE("%s: asset lookup - %u handlers seen, ArchiveManager=0x%llX, D3D12Core=0x%llX..0x%llX",
+             kPluginName, g_handlerCount.load(std::memory_order_relaxed),
+             static_cast<unsigned long long>(archive),
+             static_cast<unsigned long long>(g_d3d12.start),
+             static_cast<unsigned long long>(g_d3d12.end));
 
-    for (const uint32_t hash : g_config.textureHashes) {
-      // Pair the asset registration with the textures created right after it. A streaming
-      // texture is created by the loader that just registered it, so the first plausible
-      // texture after the registration tick is the one belonging to this hash.
-      const uint64_t registered = HandlerTick(hash);
-      uint32_t shown = 0;
-      if (registered == 0) {
-        _MESSAGE("%s: pair 0x%08X - no registration seen (hook installed after it loaded?)",
-                 kPluginName, hash);
-      }
-      for (uint32_t i = 0; i < TextureInventoryCount() && shown < 10; ++i) {
-        TextureInfo info;
-        if (!GetTextureInfo(i, &info)) continue;
-        if (registered == 0) continue;
-        if (info.tick + 2000 < registered || info.tick > registered + 20000) continue;
-        _MESSAGE("%s: pair 0x%08X (asset at t=%llu) -> tex %u 0x%llX %ux%u fmt %u mips %u t=%llu dt=%lld",
-                 kPluginName, hash, static_cast<unsigned long long>(registered), i,
-                 static_cast<unsigned long long>(info.resource), info.width, info.height,
-                 info.format, info.mips, static_cast<unsigned long long>(info.tick),
-                 static_cast<long long>(static_cast<int64_t>(info.tick) -
-                                        static_cast<int64_t>(registered)));
-        ++shown;
-      }
+    std::vector<uint32_t> hashes = g_config.textureHashes;
+    AppendMeshModTextureHashes(hashes);
+    std::sort(hashes.begin(), hashes.end());
+    hashes.erase(std::unique(hashes.begin(), hashes.end()), hashes.end());
 
-      const uintptr_t handler = FindHandler(hash);
-      if (handler != 0) {
-        _MESSAGE("%s: asset 0x%08X -> handler=0x%llX", kPluginName, hash,
-                 static_cast<unsigned long long>(handler));
-        ReportD3D12Pointers("handler", handler, 0x200);
-      }
-
+    for (const uint32_t hash : hashes) {
       if (archive == 0 || g_getResIdByFileKtid == nullptr || g_getResItemById == nullptr) continue;
       const uintptr_t idManager = archive + kArchiveAssetManager + kAssetManagerIdManager;
-      // Timed, because the whole lookup runs on the replay thread: if one of these engine
-      // calls blocks, the game freezes and the log has to say which stage it was.
       const uint64_t t0 = GetTickCount64();
       const uint32_t resId = g_getResIdByFileKtid(reinterpret_cast<void*>(idManager), hash);
       const uint64_t t1 = GetTickCount64();
       if (resId == 0) {
-        if (handler == 0) _MESSAGE("%s: asset 0x%08X - not loaded", kPluginName, hash);
+        _MESSAGE("%s: asset 0x%08X - not loaded", kPluginName, hash);
         continue;
       }
       const uintptr_t asset = reinterpret_cast<uintptr_t>(
@@ -363,7 +386,26 @@ void RunPendingAssetLookup() {
                static_cast<unsigned long long>(object),
                static_cast<unsigned long long>(t1 - t0),
                static_cast<unsigned long long>(t2 - t1));
-      if (object != 0) ReportD3D12Pointers("asset object", object, 0x200);
+
+      ResourceDesc desc{};
+      uintptr_t resourceSlot = 0;
+      const uintptr_t resource = ResolveStreamingTexture(asset, &desc, &resourceSlot);
+      if (resource != 0) {
+        _MESSAGE("%s: asset map 0x%08X -> resource=0x%llX | %llux%u fmt %u mips %u array %u",
+                 kPluginName, hash, static_cast<unsigned long long>(resource),
+                 static_cast<unsigned long long>(desc.width), desc.height, desc.format,
+                 desc.mipLevels, desc.depthOrArraySize);
+        ReplaceTextureFromDds(hash, resource, resourceSlot);
+      } else {
+        const uintptr_t streamEntry = Read<uintptr_t>(object + 0x08);
+        const uintptr_t poolEntry = Read<uintptr_t>(streamEntry + 0x10);
+        const uintptr_t textureData = Read<uintptr_t>(poolEntry + 0x28);
+        _MESSAGE("%s: asset map 0x%08X failed - chain 0x%llX -> 0x%llX -> 0x%llX -> 0x%llX",
+                 kPluginName, hash, static_cast<unsigned long long>(streamEntry),
+                 static_cast<unsigned long long>(poolEntry),
+                 static_cast<unsigned long long>(textureData),
+                 static_cast<unsigned long long>(Read<uintptr_t>(textureData)));
+      }
     }
   } catch (...) {
     _MESSAGE("%s: asset lookup raised - engine call aborted", kPluginName);

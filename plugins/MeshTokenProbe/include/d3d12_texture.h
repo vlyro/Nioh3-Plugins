@@ -1,9 +1,8 @@
 // Texture inventory: what the engine actually creates.
 //
-// Replacing a texture at run time needs its ID3D12Resource. The engine does not keep the
-// asset hash next to it (verified with CE: the hash only appears in the rdb asset tables),
-// so the only way in is the creation call itself: hook the device's
-// CreateCommittedResource, record every 2D texture it makes, and correlate afterwards.
+// Replacing a texture at run time needs its ID3D12Resource. This inventory hooks resource
+// creation to record its dimensions and lifetime; asset_index.cpp separately resolves a
+// configured StreamingTexContext hash to its resource.
 //
 // The device is not the GfxDevice the buffer factory receives - that one is the engine's
 // own wrapper and holds no D3D12 pointer at all. The reachable handle is the replay

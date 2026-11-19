@@ -26,6 +26,18 @@
 
 #include "plugin.h"
 
+struct MeshView {
+  alignas(16) uint8_t storage[2][0x100] = {};
+  std::atomic<uintptr_t> view{0};
+  std::atomic<uintptr_t> reference{0};
+  std::atomic<uintptr_t> buffer{0};
+  std::atomic<uint32_t> builds{0};
+  std::atomic<uint32_t> slot{0};
+};
+
+uintptr_t EnsureMeshView(MeshView& state, uintptr_t buffer, uintptr_t reference);
+uintptr_t EnsureMeshIbView(MeshView& state, uintptr_t buffer, uintptr_t reference);
+
 extern std::atomic<uint64_t> g_ownVbBytes;   // byte size of our vertex buffer
 extern std::atomic<uint64_t> g_ownIbBytes;   // byte size of our index buffer
 extern std::atomic<uint32_t> g_ownIbFormat;  // DXGI_FORMAT_R16_UINT / R32_UINT

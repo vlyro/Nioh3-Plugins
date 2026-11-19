@@ -31,3 +31,6 @@ void InstallBufferHooks();
 // Builds our buffers as soon as the device is known, and rebuilds them when `allowReload`
 // is set (the dump hotkey was pressed) and the two .bin files changed.
 void MaybeBuildOrReloadOwnMesh(bool allowReload);
+
+// Shared by Mesh_Mods parts. Runs on the worker thread; size/stride describe the raw buffer.
+void* UploadMeshBuffer(const void* data, uint64_t size, uint32_t stride);

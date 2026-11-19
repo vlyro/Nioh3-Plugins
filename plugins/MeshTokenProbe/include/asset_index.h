@@ -1,13 +1,12 @@
 // Asset index: the engine's own hash -> object lookup.
 //
-// The rdb asset tables only map a hash to a *file* record; the runtime object that a
-// hash produced is not stored next to it, so a hash cannot be turned into an
-// ID3D12Resource by reading memory alone. The engine can do it, though: its asset id
-// manager keeps a sorted fileKtid array plus the resolved items, and the two lookups
-// below are the engine's own functions for exactly that:
+// The asset id manager keeps a sorted fileKtid array plus the resolved items:
 //
 //   GetResIdByFileKtid(fileKtid) -> resId
 //   GetResItemById(resId)        -> GameAsset*   (its +0x10 is the created runtime object)
+//
+// StreamingTexContext then leads through +0x08 -> +0x10 -> +0x28 to a texture-data object
+// whose first field is the ID3D12Resource. The query validates that pointer with GetDesc.
 //
 // Both are resolved by signature (the same ones LooseFileLoader uses), so a rebuild that
 // moves them is survivable, and both are CALLS INTO THE ENGINE. They therefore only ever

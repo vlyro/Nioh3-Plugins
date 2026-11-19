@@ -7,6 +7,7 @@
 #include "d3d12_texture.h"
 #include "draw_table.h"
 #include "ktgl_views.h"
+#include "mesh_mods.h"
 #include "replacement.h"
 #include "texture_content.h"
 
@@ -116,7 +117,13 @@ void HookSetVertexBuffer(void* ctx, void** stream) {
     if (g_config.textureContentHash) InstallTextureContentHook();
   } catch (...) {
   }
-  if ((g_config.replaceEnabled || g_ownActive.load(std::memory_order_acquire)) &&
+  bool meshModApplied = false;
+  try {
+    meshModApplied = ApplyMeshModVertexBinding(reinterpret_cast<uint32_t*>(*stream));
+  } catch (...) {
+  }
+  if (!meshModApplied &&
+      (g_config.replaceEnabled || g_ownActive.load(std::memory_order_acquire)) &&
       g_config.ownSwapVb) {
     try {
       const uint32_t* payload = reinterpret_cast<const uint32_t*>(*stream);
@@ -152,7 +159,13 @@ void HookSetVertexBuffer(void* ctx, void** stream) {
 
 // tok 3D {hdr, u64 ib}: redirect the "from" index buffer.
 void HookSetIndexBuffer(void* ctx, void** stream) {
-  if ((g_config.replaceEnabled || g_ownActive.load(std::memory_order_acquire)) &&
+  bool meshModApplied = false;
+  try {
+    meshModApplied = ApplyMeshModIndexBinding(reinterpret_cast<uint32_t*>(*stream));
+  } catch (...) {
+  }
+  if (!meshModApplied &&
+      (g_config.replaceEnabled || g_ownActive.load(std::memory_order_acquire)) &&
       g_config.ownSwapIb) {
     try {
       const uint32_t* payload = reinterpret_cast<const uint32_t*>(*stream);

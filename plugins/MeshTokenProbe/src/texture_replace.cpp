@@ -1,0 +1,459 @@
+#include "texture_replace.h"
+
+#include <d3d12.h>
+
+#include <algorithm>
+#include <limits>
+
+#include "d3d12_texture.h"
+#include "mesh_mods.h"
+
+namespace {
+
+template <class T>
+struct ComPtr {
+  T* value = nullptr;
+  ~ComPtr() {
+    if (value != nullptr) value->Release();
+  }
+  T* operator->() const { return value; }
+  T* Detach() {
+    T* result = value;
+    value = nullptr;
+    return result;
+  }
+};
+
+std::vector<uintptr_t> g_ownedReplacementTextures;
+
+struct DdsInfo {
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint32_t mips = 1;
+  uint32_t arraySize = 1;
+  uint32_t format = 0;
+  size_t dataOffset = 0;
+};
+
+struct CopyInfo {
+  uint32_t subresource = 0;
+  uint64_t fileOffset = 0;
+  uint64_t fileBytes = 0;
+  uint64_t rowSize = 0;
+  uint32_t rows = 0;
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout{};
+};
+
+uint32_t Read32(const std::vector<uint8_t>& data, size_t offset) {
+  uint32_t value = 0;
+  if (offset + sizeof(value) <= data.size()) {
+    std::memcpy(&value, data.data() + offset, sizeof(value));
+  }
+  return value;
+}
+
+uint32_t CanonicalFormat(uint32_t format) {
+  switch (static_cast<DXGI_FORMAT>(format)) {
+    case DXGI_FORMAT_BC1_TYPELESS:
+    case DXGI_FORMAT_BC1_UNORM:
+    case DXGI_FORMAT_BC1_UNORM_SRGB:
+      return DXGI_FORMAT_BC1_TYPELESS;
+    case DXGI_FORMAT_BC2_TYPELESS:
+    case DXGI_FORMAT_BC2_UNORM:
+    case DXGI_FORMAT_BC2_UNORM_SRGB:
+      return DXGI_FORMAT_BC2_TYPELESS;
+    case DXGI_FORMAT_BC3_TYPELESS:
+    case DXGI_FORMAT_BC3_UNORM:
+    case DXGI_FORMAT_BC3_UNORM_SRGB:
+      return DXGI_FORMAT_BC3_TYPELESS;
+    case DXGI_FORMAT_BC4_TYPELESS:
+    case DXGI_FORMAT_BC4_UNORM:
+    case DXGI_FORMAT_BC4_SNORM:
+      return DXGI_FORMAT_BC4_TYPELESS;
+    case DXGI_FORMAT_BC5_TYPELESS:
+    case DXGI_FORMAT_BC5_UNORM:
+    case DXGI_FORMAT_BC5_SNORM:
+      return DXGI_FORMAT_BC5_TYPELESS;
+    case DXGI_FORMAT_BC6H_TYPELESS:
+    case DXGI_FORMAT_BC6H_UF16:
+    case DXGI_FORMAT_BC6H_SF16:
+      return DXGI_FORMAT_BC6H_TYPELESS;
+    case DXGI_FORMAT_BC7_TYPELESS:
+    case DXGI_FORMAT_BC7_UNORM:
+    case DXGI_FORMAT_BC7_UNORM_SRGB:
+      return DXGI_FORMAT_BC7_TYPELESS;
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+      return DXGI_FORMAT_R8G8B8A8_TYPELESS;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+      return DXGI_FORMAT_B8G8R8A8_TYPELESS;
+    default:
+      return format;
+  }
+}
+
+bool ParseDds(const std::vector<uint8_t>& data, DdsInfo& info, std::string& error) {
+  if (data.size() < 128 || Read32(data, 0) != 0x20534444) {
+    error = "not a DDS file";
+    return false;
+  }
+  if (Read32(data, 4) != 124 || Read32(data, 76) != 32) {
+    error = "invalid DDS header size";
+    return false;
+  }
+
+  info.height = Read32(data, 12);
+  info.width = Read32(data, 16);
+  info.mips = std::max(1u, Read32(data, 28));
+  info.dataOffset = 128;
+  const uint32_t fourCc = Read32(data, 84);
+  if (fourCc == 0x30315844) {  // DX10
+    if (data.size() < 148) {
+      error = "truncated DX10 header";
+      return false;
+    }
+    info.format = Read32(data, 128);
+    if (Read32(data, 132) != 3) {
+      error = "only 2D DDS textures are supported";
+      return false;
+    }
+    info.arraySize = std::max(1u, Read32(data, 140));
+    if ((Read32(data, 136) & 0x4) != 0) info.arraySize *= 6;
+    info.dataOffset = 148;
+  } else {
+    switch (fourCc) {
+      case 0x31545844:  // DXT1
+        info.format = DXGI_FORMAT_BC1_UNORM;
+        break;
+      case 0x33545844:  // DXT3
+        info.format = DXGI_FORMAT_BC2_UNORM;
+        break;
+      case 0x35545844:  // DXT5
+        info.format = DXGI_FORMAT_BC3_UNORM;
+        break;
+      case 0x31495441:  // ATI1
+      case 0x55344342:  // BC4U
+        info.format = DXGI_FORMAT_BC4_UNORM;
+        break;
+      case 0x32495441:  // ATI2
+      case 0x55354342:  // BC5U
+        info.format = DXGI_FORMAT_BC5_UNORM;
+        break;
+      default: {
+        const uint32_t flags = Read32(data, 80);
+        const uint32_t bits = Read32(data, 88);
+        if ((flags & 0x40) != 0 && bits == 32 &&
+            Read32(data, 92) == 0x00FF0000 && Read32(data, 96) == 0x0000FF00 &&
+            Read32(data, 100) == 0x000000FF && Read32(data, 104) == 0xFF000000) {
+          info.format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        } else if ((flags & 0x40) != 0 && bits == 32 &&
+                   Read32(data, 92) == 0x000000FF && Read32(data, 96) == 0x0000FF00 &&
+                   Read32(data, 100) == 0x00FF0000 && Read32(data, 104) == 0xFF000000) {
+          info.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        } else {
+          error = "unsupported legacy DDS pixel format";
+          return false;
+        }
+        break;
+      }
+    }
+  }
+
+  if (info.width == 0 || info.height == 0 || info.format == 0 || info.dataOffset >= data.size()) {
+    error = "DDS has no usable pixel payload";
+    return false;
+  }
+  return true;
+}
+
+bool ReadWholeFile(const std::filesystem::path& path, std::vector<uint8_t>& data) {
+  FILE* file = nullptr;
+  if (fopen_s(&file, path.string().c_str(), "rb") != 0 || file == nullptr) return false;
+  std::fseek(file, 0, SEEK_END);
+  const long size = std::ftell(file);
+  std::fseek(file, 0, SEEK_SET);
+  if (size <= 0) {
+    std::fclose(file);
+    return false;
+  }
+  data.resize(static_cast<size_t>(size));
+  const size_t read = std::fread(data.data(), 1, data.size(), file);
+  std::fclose(file);
+  return read == data.size();
+}
+
+HRESULT CreateBuffer(ID3D12Device* device, D3D12_HEAP_TYPE heapType, uint64_t size,
+                     D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& out) {
+  D3D12_HEAP_PROPERTIES heap{heapType, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                             D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
+  D3D12_RESOURCE_DESC desc{};
+  desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  desc.Width = size;
+  desc.Height = 1;
+  desc.DepthOrArraySize = 1;
+  desc.MipLevels = 1;
+  desc.Format = DXGI_FORMAT_UNKNOWN;
+  desc.SampleDesc.Count = 1;
+  desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  return device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
+                                         IID_PPV_ARGS(&out.value));
+}
+
+HRESULT CreateTexture(ID3D12Device* device, const DdsInfo& dds, ComPtr<ID3D12Resource>& out) {
+  D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                             D3D12_MEMORY_POOL_UNKNOWN, 0, 0};
+  D3D12_RESOURCE_DESC desc{};
+  desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  desc.Width = dds.width;
+  desc.Height = dds.height;
+  desc.DepthOrArraySize = static_cast<uint16_t>(dds.arraySize);
+  desc.MipLevels = static_cast<uint16_t>(dds.mips);
+  desc.Format = static_cast<DXGI_FORMAT>(CanonicalFormat(dds.format));
+  desc.SampleDesc.Count = 1;
+  desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+  return device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                         D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                         IID_PPV_ARGS(&out.value));
+}
+
+void Transition(ID3D12GraphicsCommandList* list, ID3D12Resource* resource,
+                D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+  D3D12_RESOURCE_BARRIER barrier{};
+  barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+  barrier.Transition.pResource = resource;
+  barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+  barrier.Transition.StateBefore = before;
+  barrier.Transition.StateAfter = after;
+  list->ResourceBarrier(1, &barrier);
+}
+
+}  // namespace
+
+bool ReplaceTextureFromDds(uint32_t assetHash, uintptr_t resourceAddress, uintptr_t resourceSlot) {
+  char fileName[32] = {};
+  std::snprintf(fileName, sizeof(fileName), "0x%08X.dds", assetHash);
+  std::filesystem::path path = FindMeshModTexture(assetHash);
+  if (path.empty()) {
+    path = PluginDirectory() / "MeshTokenProbe_textures" / std::filesystem::path(fileName);
+  }
+  std::error_code fileError;
+  if (!std::filesystem::exists(path, fileError)) return false;
+
+  auto fail = [&](const std::string& reason) {
+    _MESSAGE("%s: texture replace 0x%08X failed: %s (%s)", kPluginName, assetHash,
+             reason.c_str(), path.string().c_str());
+    return false;
+  };
+
+  try {
+    std::vector<uint8_t> data;
+    if (!ReadWholeFile(path, data)) return fail("cannot read DDS");
+    DdsInfo dds{};
+    std::string parseError;
+    if (!ParseDds(data, dds, parseError)) return fail(parseError);
+
+    auto* device = reinterpret_cast<ID3D12Device*>(D3D12Device());
+    auto* target = reinterpret_cast<ID3D12Resource*>(resourceAddress);
+    if (device == nullptr || target == nullptr) return fail("device or target is null");
+    D3D12_RESOURCE_DESC targetDesc = target->GetDesc();
+    if (targetDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+      return fail("target is not a 2D texture");
+    }
+
+    const bool differentLayout = targetDesc.Width != dds.width || targetDesc.Height != dds.height ||
+                                 targetDesc.MipLevels != dds.mips ||
+                                 targetDesc.DepthOrArraySize != dds.arraySize ||
+                                 CanonicalFormat(targetDesc.Format) != CanonicalFormat(dds.format);
+    ComPtr<ID3D12Resource> newTarget;
+    if (differentLayout) {
+      if (resourceSlot == 0) return fail("layout changed but the resource slot is unknown");
+      _MESSAGE("%s: texture replace 0x%08X creates a new resource: old %llux%u fmt %u mips %u "
+               "array %u -> new %ux%u fmt %u mips %u array %u",
+               kPluginName, assetHash, static_cast<unsigned long long>(targetDesc.Width),
+               targetDesc.Height, static_cast<uint32_t>(targetDesc.Format), targetDesc.MipLevels,
+               targetDesc.DepthOrArraySize, dds.width, dds.height, dds.format, dds.mips,
+               dds.arraySize);
+      const HRESULT createResult = CreateTexture(device, dds, newTarget);
+      if (FAILED(createResult)) return fail("CreateCommittedResource(new texture) failed");
+      target = newTarget.value;
+      targetDesc = target->GetDesc();
+    }
+
+    std::vector<CopyInfo> copies;
+    copies.reserve(static_cast<size_t>(dds.mips) * dds.arraySize);
+    uint64_t uploadBytes = 0;
+    uint64_t fileOffset = dds.dataOffset;
+    for (uint32_t layer = 0; layer < dds.arraySize; ++layer) {
+      for (uint32_t mip = 0; mip < dds.mips; ++mip) {
+        CopyInfo copy{};
+        copy.subresource = mip + layer * dds.mips;
+        uploadBytes = (uploadBytes + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1) &
+                      ~static_cast<uint64_t>(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1);
+        uint64_t totalBytes = 0;
+        device->GetCopyableFootprints(&targetDesc, copy.subresource, 1, uploadBytes, &copy.layout,
+                                      &copy.rows, &copy.rowSize, &totalBytes);
+        if (copy.layout.Footprint.RowPitch == 0 || copy.rowSize == 0 || copy.rows == 0 ||
+            copy.rowSize > std::numeric_limits<uint64_t>::max() / copy.rows) {
+          return fail("invalid subresource footprint");
+        }
+        copy.fileOffset = fileOffset;
+        copy.fileBytes = copy.rowSize * copy.rows;
+        if (copy.fileOffset > data.size() || copy.fileBytes > data.size() - copy.fileOffset) {
+          return fail("DDS pixel payload is truncated");
+        }
+        fileOffset += copy.fileBytes;
+        if (copy.layout.Offset > std::numeric_limits<uint64_t>::max() - totalBytes) {
+          return fail("upload buffer size overflow");
+        }
+        uploadBytes = copy.layout.Offset + totalBytes;
+        copies.push_back(copy);
+      }
+    }
+    if (copies.empty() || uploadBytes == 0) return fail("no subresources to copy");
+
+    ComPtr<ID3D12Resource> upload;
+    HRESULT hr = CreateBuffer(device, D3D12_HEAP_TYPE_UPLOAD, uploadBytes,
+                              D3D12_RESOURCE_STATE_GENERIC_READ, upload);
+    if (FAILED(hr)) return fail("CreateCommittedResource(upload) failed");
+
+    uint8_t* mapped = nullptr;
+    D3D12_RANGE noRead{0, 0};
+    hr = upload->Map(0, &noRead, reinterpret_cast<void**>(&mapped));
+    if (FAILED(hr) || mapped == nullptr) return fail("upload Map failed");
+    for (const CopyInfo& copy : copies) {
+      auto* destination = mapped + copy.layout.Offset;
+      const auto* source = data.data() + copy.fileOffset;
+      for (uint32_t row = 0; row < copy.rows; ++row) {
+        std::memcpy(destination + static_cast<uint64_t>(row) * copy.layout.Footprint.RowPitch,
+                    source + static_cast<uint64_t>(row) * copy.rowSize,
+                    static_cast<size_t>(copy.rowSize));
+      }
+    }
+    upload->Unmap(0, nullptr);
+
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT readbackLayout{};
+    uint32_t readbackRows = 0;
+    uint64_t readbackRowSize = 0;
+    uint64_t readbackBytes = 0;
+    device->GetCopyableFootprints(&targetDesc, 0, 1, 0, &readbackLayout, &readbackRows,
+                                  &readbackRowSize, &readbackBytes);
+    ComPtr<ID3D12Resource> readback;
+    hr = CreateBuffer(device, D3D12_HEAP_TYPE_READBACK, readbackBytes,
+                      D3D12_RESOURCE_STATE_COPY_DEST, readback);
+    if (FAILED(hr)) return fail("CreateCommittedResource(readback) failed");
+
+    D3D12_COMMAND_QUEUE_DESC queueDesc{};
+    queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    ComPtr<ID3D12CommandQueue> queue;
+    hr = device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue.value));
+    if (FAILED(hr)) return fail("CreateCommandQueue failed");
+
+    ComPtr<ID3D12CommandAllocator> allocator;
+    hr = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                        IID_PPV_ARGS(&allocator.value));
+    if (FAILED(hr)) return fail("CreateCommandAllocator failed");
+    ComPtr<ID3D12GraphicsCommandList> list;
+    hr = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.value, nullptr,
+                                   IID_PPV_ARGS(&list.value));
+    if (FAILED(hr)) return fail("CreateCommandList failed");
+
+    Transition(list.value, target, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    for (const CopyInfo& copy : copies) {
+      D3D12_TEXTURE_COPY_LOCATION destination{};
+      destination.pResource = target;
+      destination.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+      destination.SubresourceIndex = copy.subresource;
+      D3D12_TEXTURE_COPY_LOCATION source{};
+      source.pResource = upload.value;
+      source.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+      source.PlacedFootprint = copy.layout;
+      list->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
+    }
+
+    Transition(list.value, target, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    D3D12_TEXTURE_COPY_LOCATION verifyDestination{};
+    verifyDestination.pResource = readback.value;
+    verifyDestination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    verifyDestination.PlacedFootprint = readbackLayout;
+    D3D12_TEXTURE_COPY_LOCATION verifySource{};
+    verifySource.pResource = target;
+    verifySource.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    verifySource.SubresourceIndex = 0;
+    list->CopyTextureRegion(&verifyDestination, 0, 0, 0, &verifySource, nullptr);
+    Transition(list.value, target, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+
+    hr = list->Close();
+    if (FAILED(hr)) return fail("command list Close failed");
+    ID3D12CommandList* lists[] = {list.value};
+    queue->ExecuteCommandLists(1, lists);
+
+    ComPtr<ID3D12Fence> fence;
+    hr = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence.value));
+    if (FAILED(hr)) return fail("CreateFence failed");
+    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (event == nullptr) return fail("CreateEvent failed");
+    hr = queue->Signal(fence.value, 1);
+    if (FAILED(hr)) {
+      CloseHandle(event);
+      return fail("queue Signal failed");
+    }
+    if (fence->GetCompletedValue() < 1) {
+      hr = fence->SetEventOnCompletion(1, event);
+      if (FAILED(hr)) {
+        CloseHandle(event);
+        return fail("SetEventOnCompletion failed");
+      }
+      const DWORD wait = WaitForSingleObject(event, 30000);
+      if (wait != WAIT_OBJECT_0) {
+        CloseHandle(event);
+        return fail("GPU completion wait timed out");
+      }
+    }
+    CloseHandle(event);
+
+    const uint8_t* verify = nullptr;
+    D3D12_RANGE readRange{0, static_cast<SIZE_T>(readbackBytes)};
+    hr = readback->Map(0, &readRange, reinterpret_cast<void**>(const_cast<uint8_t**>(&verify)));
+    if (FAILED(hr) || verify == nullptr) return fail("readback Map failed");
+    bool same = readbackRows == copies[0].rows && readbackRowSize == copies[0].rowSize;
+    for (uint32_t row = 0; same && row < readbackRows; ++row) {
+      same = std::memcmp(verify + static_cast<uint64_t>(row) * readbackLayout.Footprint.RowPitch,
+                         data.data() + copies[0].fileOffset +
+                             static_cast<uint64_t>(row) * copies[0].rowSize,
+                         static_cast<size_t>(readbackRowSize)) == 0;
+    }
+    readback->Unmap(0, nullptr);
+    if (!same) return fail("mip 0 readback differs from the DDS");
+
+    if (newTarget.value != nullptr) {
+      uintptr_t current = 0;
+      std::memcpy(&current, reinterpret_cast<const void*>(resourceSlot), sizeof(current));
+      if (current != resourceAddress) {
+        return fail("streaming changed the resource slot before the swap");
+      }
+      const uintptr_t replacement = reinterpret_cast<uintptr_t>(newTarget.value);
+      std::memcpy(reinterpret_cast<void*>(resourceSlot), &replacement, sizeof(replacement));
+      g_ownedReplacementTextures.push_back(reinterpret_cast<uintptr_t>(newTarget.Detach()));
+      _MESSAGE("%s: texture resource slot 0x%llX: 0x%llX -> 0x%llX", kPluginName,
+               static_cast<unsigned long long>(resourceSlot),
+               static_cast<unsigned long long>(resourceAddress),
+               static_cast<unsigned long long>(replacement));
+    }
+
+    _MESSAGE("%s: texture replace 0x%08X -> resource=0x%llX succeeded: %u subresources, "
+             "%llu upload bytes, mip 0 readback ok (%s)",
+             kPluginName, assetHash,
+             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(target)),
+             static_cast<uint32_t>(copies.size()), static_cast<unsigned long long>(uploadBytes),
+             path.string().c_str());
+    MarkMeshModTextureApplied(assetHash);
+    return true;
+  } catch (const std::exception& exception) {
+    return fail(exception.what());
+  } catch (...) {
+    return fail("unknown exception");
+  }
+}

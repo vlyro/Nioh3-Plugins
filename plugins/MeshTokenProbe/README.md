@@ -112,6 +112,62 @@ target_compile_options(${PROJECT_NAME} PRIVATE /EHa)
 
 游戏更新后如果旧特征码失效（匹配数不是 1），插件会打一行日志并自动回退到第 2 级，不会崩。想重新生成，删掉 ini 里对应的 `Sig*` 键即可。
 
+## 纹理热替换
+
+1. 在 `MeshTokenProbe.ini` 的 `TextureHashes` 中填入资产哈希，例如 `0xC671A7F1`。
+2. 把同哈希的 DDS 放到 `plugins/MeshTokenProbe_textures/0xC671A7F1.dds`。
+3. 按 F9。插件会重新解析当前资源，并写入所有 mip 和数组层。
+
+同布局时直接写入原资源。宽、高、mip 数、数组层数或格式族发生变化时，插件会创建匹配的
+新 `ID3D12Resource`，上传并验证后替换资产对象中的资源槽；旧资源不会立即释放。
+资源的 TYPELESS 格式可与 DDS 的对应 UNORM/SRGB 格式匹配。支持 DX10 DDS，以及
+DXT1/DXT3/DXT5/ATI1/ATI2（BC4U/BC5U）等 legacy 压缩格式。
+
+写入使用独立 DIRECT 队列、上传缓冲和 fence；完成后回读 mip 0 并与 DDS 逐字节比较。
+日志出现 `mip 0 readback ok` 才表示 GPU 写入已验证。流式加载可能更换资源，因此每次 F9
+都会重新取当前资源，而不是缓存旧地址。可用 `g1t_tool_v3.py export <g1t/g1ts> <目录>`
+导出 DDS，再将目标文件重命名为 `0x<哈希>.dds`。
+
+## Mesh_Mods 多包加载（F9）
+
+不依赖 LooseFileLoader，也没有后台自动重载。把多个 mod 包放在游戏的 `Mesh_Mods` 下，
+扫描目录深度最多三层：
+
+```text
+Mesh_Mods/MyMod/MyMod.ini
+Mesh_Mods/MyMod/mesh/0.fmt
+Mesh_Mods/MyMod/mesh/0.vb
+Mesh_Mods/MyMod/mesh/0.ib
+Mesh_Mods/MyMod/textures/0x1F3C526E.dds
+```
+
+配置示例：
+
+```ini
+[MeshMod]
+Enabled=1
+Parts=0,1
+Textures=0x1F3C526E,0x27A9BBB6
+
+[Part0]
+Match=45711:56
+
+[Part1]
+Match=3312:52
+Format=mesh/1.fmt
+VertexBuffer=mesh/1.vb
+IndexBuffer=mesh/1.ib
+```
+
+`Match=原索引数:原stride[:原起始]` 选择要替换的原始 draw；`Format/VertexBuffer/IndexBuffer`
+可省略，默认分别是 `mesh/<Part编号>` 的对应后缀。`.fmt` 至少提供 `stride` 和
+`format: DXGI_FORMAT_R16_UINT/R32_UINT`。新 stride 必须与 Match 的 stride 一致。
+未填写 `Textures` 时会自动扫描包内 `textures/*.dds`，文件名必须是 `0x<哈希>.dds`。
+
+按 F9 会重新扫描所有包、上传新增或变化的 mesh，并处理包内纹理。每个部件都有独立的
+VB/IB 和 KTGL 视图；日志中的 `candidates/matched/draws/vb/ib` 可用于确认实际命中。
+移除包后按 F9 会停用其 mesh 替换。
+
 ## 限制
 
 - 只采样**索引/非索引绘制**，不采样 `ExecuteIndirect` / `DispatchMesh`。角色不走那两条。

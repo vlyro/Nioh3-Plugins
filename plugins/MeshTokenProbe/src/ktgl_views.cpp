@@ -28,20 +28,7 @@ FnKtglViewInit g_ktglViewInit = nullptr;
 // a rebuild lands on a different address: the 3C/3D handlers skip their work when the
 // token's pointer equals the one in the context, so reusing the same address after a
 // reload would leave the GPU bound to the previous buffer.
-struct OwnView {
-  alignas(16) uint8_t storage[2][0x100] = {};
-  std::atomic<uintptr_t> view{0};
-  // The engine's view the current one was derived from. The engine recreates a mesh's
-  // view objects while the game runs (observed: the same row moved to a different
-  // object), so the derived view has to be rebuilt when that pointer changes -
-  // otherwise it keeps pointing at a resource that has already been released.
-  std::atomic<uintptr_t> reference{0};
-  // Our buffer the view was built from; a reload replaces it, so a change here means
-  // the view has to be rebuilt too.
-  std::atomic<uintptr_t> buffer{0};
-  std::atomic<uint32_t> builds{0};
-  std::atomic<uint32_t> slot{0};
-};
+using OwnView = MeshView;
 
 OwnView g_ownView;
 
@@ -52,14 +39,7 @@ constexpr uintptr_t kViewCopiedFields[] = {0x48, 0x4C, 0x64, 0x65, 0x66, 0x68,
                                            0x6C, 0x70, 0x78, 0x80, 0x88, 0x90,
                                            0x98, 0xB0};
 
-struct OwnIbView {
-  alignas(16) uint8_t storage[2][0x100] = {};  // two slots, see OwnView
-  std::atomic<uintptr_t> view{0};
-  std::atomic<uintptr_t> reference{0};
-  std::atomic<uintptr_t> buffer{0};
-  std::atomic<uint32_t> builds{0};
-  std::atomic<uint32_t> slot{0};
-};
+using OwnIbView = MeshView;
 
 OwnIbView g_ownIbView;
 
@@ -91,7 +71,8 @@ uintptr_t CurrentOwnView() {
   return g_ownView.view.load(std::memory_order_acquire);
 }
 
-uintptr_t EnsureOwnView(uintptr_t buffer, uintptr_t reference) {
+uintptr_t EnsureMeshView(MeshView& state, uintptr_t buffer, uintptr_t reference) {
+  MeshView& g_ownView = state;
   const uintptr_t existing = g_ownView.view.load(std::memory_order_acquire);
   if (existing != 0 && g_ownView.reference.load(std::memory_order_acquire) == reference &&
       g_ownView.buffer.load(std::memory_order_acquire) == buffer) {
@@ -194,7 +175,8 @@ uintptr_t EnsureOwnView(uintptr_t buffer, uintptr_t reference) {
   }
 }
 
-uintptr_t EnsureOwnIbView(uintptr_t buffer, uintptr_t reference) {
+uintptr_t EnsureMeshIbView(MeshView& state, uintptr_t buffer, uintptr_t reference) {
+  MeshView& g_ownIbView = state;
   const uintptr_t existing = g_ownIbView.view.load(std::memory_order_acquire);
   if (existing != 0 && g_ownIbView.reference.load(std::memory_order_acquire) == reference &&
       g_ownIbView.buffer.load(std::memory_order_acquire) == buffer) {
@@ -263,4 +245,12 @@ uintptr_t EnsureOwnIbView(uintptr_t buffer, uintptr_t reference) {
   } catch (...) {
     return 0;
   }
+}
+
+uintptr_t EnsureOwnView(uintptr_t buffer, uintptr_t reference) {
+  return EnsureMeshView(g_ownView, buffer, reference);
+}
+
+uintptr_t EnsureOwnIbView(uintptr_t buffer, uintptr_t reference) {
+  return EnsureMeshIbView(g_ownIbView, buffer, reference);
 }

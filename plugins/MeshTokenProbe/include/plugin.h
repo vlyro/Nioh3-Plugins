@@ -7,6 +7,9 @@
 //   replacement.*     skip rules and the from/with buffer substitution
 //   ktgl_views.*      KTGL vertex / index views built around our own buffers
 //   own_mesh.*        GpuBufferCreate/MapMode hooks, upload and hot reload
+//   asset_index.*     asset hash -> StreamingTexContext -> ID3D12Resource
+//   mesh_mods.*       Mesh_Mods packages, per-part buffers/views and F9 reload
+//   texture_replace.* DDS upload, GPU completion and mip-0 readback verification
 //   tokens.*          the token handler hooks (3C/3D/6A/69 and the markers)
 //   main.cpp          plugin entry point and the background worker
 #pragma once

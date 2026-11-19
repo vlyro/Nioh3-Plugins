@@ -2,6 +2,7 @@
 
 #include "config.h"
 #include "ktgl_views.h"
+#include "mesh_mods.h"
 
 ReplacementState g_repl;
 std::atomic<bool> g_ownActive{false};
@@ -22,6 +23,7 @@ bool SkipMatches(uint32_t count, uint32_t stride, uint32_t start) {
 }
 
 bool ApplyReplacement(const DrawSample& sample, uint32_t count, uint32_t start, uint32_t* payload) {
+  if (ApplyMeshModReplacement(sample, count, start, payload)) return true;
   const bool ownActive = g_ownActive.load(std::memory_order_acquire);
   if (!(g_config.replaceEnabled || ownActive) || !sample.ok) return false;
   // Different strides mean a different vertex format; the shader would read the

@@ -1,8 +1,8 @@
 # Nioh 3 纹理热替换 —— 调查记录与交接（2026-11-19）
 
 > 目标：不重启游戏，按热键把改好的贴图写进已加载的纹理（对应 Nioh 2 那种 3DMigoto `t0/t1/...` 设计）。
-> 结果：**未完成**。网格替换已可用；纹理侧"哪张资源是这件衣服的"这一步没打通。
-> 本文档记录已验证事实、已排除路径、我（上一轮 agent）代码里最可疑的 bug、以及建议的下一步。
+> 结果：**资产哈希定位与 DDS → GPU 热写均已实现并运行验证**。网格替换已可用。
+> 本文档记录已验证事实、已排除路径、上一轮代码的问题，以及后续突破（见 §7）。
 
 ---
 
@@ -11,11 +11,11 @@
 | 能力 | 状态 |
 |---|---|
 | 网格替换（自有 VB/IB + F9 热重载） | ✅ 可用 |
-| 纹理清单（宽/高/格式/mips/堆类型，3200+ 条，含 committed/placed/reserved） | ✅ 可用 |
-| 资产哈希 → 引擎对象（`GetResIdByFileKtid` → `GetResItemById` → `GameAsset+0x10`） | ✅ 15 个哈希全部解出 |
+| 纹理清单（宽/高/格式/mips/堆类型，3200+ 条，含 committed/placed/reserved） | ✅ 可用，但旧记录可能在地址复用后过时 |
+| 资产哈希 → 引擎对象（`GetResIdByFileKtid` → `GetResItemById` → `GameAsset+0x10`） | ✅ 可用 |
 | 内容哈希（上传字节 → FNV-1a） | ⚠️ 算法正确（g1ts 与 DDS 哈希一致），但**只覆盖到 4~18 张无关纹理** |
-| **哈希 → 具体 `ID3D12Resource`** | ❌ **未完成（本任务卡点）** |
-| 描述符层换纹理槽（3DMigoto 路线） | ❌ 钩子已装但从未被调用（见 §4） |
+| **哈希 → 具体 `ID3D12Resource`** | ✅ **已完成，见 §7** |
+| 描述符层换纹理槽（3DMigoto 路线） | ❌ 不再需要用于资产映射；旧钩子从未被调用（见 §4） |
 
 ---
 
@@ -180,9 +180,96 @@ descriptor probe - 0 SetDescriptorHeaps, 0 SetGraphicsRootDescriptorTable   ← 
 
 ---
 
-## 7. 一句话交接
+## 7. 后续突破：资产哈希直接定位资源（已运行验证）
 
-引擎确实每帧按 draw 绑定描述符表（Nsight 3275 次），但我们的钩子明明补在了正确的虚表槽上
-（CE 逐槽核对）却一次都没进 —— **先把"虚表补丁是否真的生效 + 渲染器用哪张表"这两件事各用一条
-无条件日志确认，再谈描述符解析**。不要在"内容哈希"上再花时间：引擎的纹理填充路径不经过任何
-可观测的 `CopyTextureRegion`。
+不再需要从描述符反推资产归属。对 `typeInfoKtid == 0xAD57EBBA` 的 `StreamingTexContext`，
+本轮用 CE 逐层读取并确认了下面的链：
+
+```cpp
+object      = *(uintptr_t*)(asset + 0x10);
+streamEntry = *(uintptr_t*)(object + 0x08);
+poolEntry   = *(uintptr_t*)(streamEntry + 0x10);
+textureData = *(uintptr_t*)(poolEntry + 0x28);
+resource    = *(uintptr_t*)(textureData + 0x00);  // ID3D12Resource*
+```
+
+实现位于 `src/asset_index.cpp` 的 `ResolveStreamingTexture()`。它检查资源虚表是否位于
+`D3D12Core.dll`，再调用 `ID3D12Resource::GetDesc`（虚表 `+0x50`）验证维度和尺寸。
+F9 查询现在输出 `asset map <hash> -> resource=<address> | <GetDesc 信息>`。
+
+本轮重启后的两次查询（19:41:11 与 19:41:43）结果完全一致：
+
+| 资产哈希 | 本进程资源地址（重启会变化） | GetDesc |
+|---|---|---|
+| `0xC671A7F1` | `0x1943A260910` | 1024x1024，fmt 70，9 mips，1 层 |
+| `0xB1BAEE23` | `0x19427661140` | 512x512，fmt 97，5 mips，1 层 |
+| `0x91613994` | `0x19460CA0130` | 1024x1024，fmt 82，3 mips，3 层 |
+
+CE 直接读取三个资源的内部描述字段，与 `GetDesc` 输出一致。资源地址复用后，旧纹理清单的
+尺寸记录可能不再代表当前对象，因此映射结果以当次 `GetDesc` 为准。
+
+另一个实际 bug 是 `InstallAssetIndex()` 在 `D3D12Core.dll` 尚未加载时把模块范围缓存为
+`0..0`，导致旧的对象扫描永远不报告 D3D12 指针；现在会在查询时重新取得模块范围。
+
+GPU 写入已经在此基础上完成，见 §8；描述符钩子和上传阶段内容哈希不再是前置条件。
+
+---
+
+## 8. DDS → GPU 热写（已运行验证）
+
+新增 `src/texture_replace.cpp`。F9 解析出资源后，如果存在
+`plugins/MeshTokenProbe_textures/0x<资产哈希>.dds`，就执行热写：
+
+1. 解析 legacy 或 DX10 DDS，校验宽高、mip 数、数组层数及压缩格式族；允许目标 TYPELESS
+   与 DDS 的对应 UNORM/SRGB 变体。
+2. 用 `GetCopyableFootprints` 计算每个子资源的上传布局，将 DDS 行数据写入 UPLOAD 缓冲。
+3. 在自有 DIRECT 队列上执行 `COMMON → COPY_DEST`、逐子资源 `CopyTextureRegion`、
+   `COPY_DEST → COPY_SOURCE`，回读 mip 0，最后恢复 `COMMON`。
+4. fence 完成后逐字节比较 mip 0 回读内容与 DDS；只有一致才记录成功。
+
+运行实例 PID `25788` 中，`0xC671A7F1` 当前目标为 2048x2048、fmt 79（BC4）、10 mips。
+20:06:28 与 20:07:05 两次热写均成功：每次 10 个子资源、2801160 字节上传缓冲，
+并都出现 `mip 0 readback ok`。第二次成功同时确认状态恢复后能够重复热写。
+
+同布局时直接写原资源；布局变化时按 §9 创建并换入新资源。流式加载可能更换资源，因此每次
+F9 都重新解析地址。
+
+---
+
+## 9. 可变布局与 A/B 验证（2026-11-19 后续）
+
+`texture_replace.cpp` 现在允许 DDS 的宽高、格式族、mip 数和数组层数与原资源不同：
+创建 DEFAULT 堆上的新纹理，完成上传和 mip 0 回读后，再替换 `textureData+0x00` 的资源槽。
+替换前会检查槽仍指向预期旧资源；新资源由插件持续持有，旧资源不立即释放。
+
+使用 `mods/0x9BB06ED8` 的修改版 G1T 进行测试。RDB 原件与修改件的示例差异：
+`0x65BA3D68` 从 1024x1024 BC1/9 mips 改为 2048x2048 BC7/1 mip。
+资源创建、上传、回读、槽替换以及第二次同布局热写均成功。
+
+为排除 LooseFileLoader 的影响，先用 F2 关闭全部散文件 mod 并按 F10 恢复原版，再只启用
+MeshTokenProbe 的 DDS。对 `0x1F3C526E`，插件把 1024x1024/9 mips 的旧资源换成
+2048x2048 BC7/1 mip，回读成功；用户确认画面已生效。这证明资源槽替换会影响实际渲染，
+不是 LooseFileLoader 自身的加载效果。
+
+部分尚未完成流式初始化的资产会出现空资源链；此时映射失败且不会写入，需等资产就绪后重试。
+
+---
+
+## 10. Mesh_Mods 多包、多部件与 F9 重载
+
+为取代 LooseFileLoader 的手工外观刷新路径，新增 `mesh_mods.cpp`，扫描游戏目录下
+`Mesh_Mods`（最多三层）中的 ini、`mesh/*.fmt/*.vb/*.ib` 和 `textures/*.dds`。
+不做后台自动重载；只有 F9 才重新扫描并上传变化内容。
+
+每个 `[PartN]` 用 `Match=count:stride[:start]` 指定原始 draw。每个部件拥有独立的缓冲、
+KTGL VB/IB 视图和命中计数。`Textures=` 可显式列哈希，否则自动扫描包的 textures 目录。
+DDS 使用 §8/§9 的可变布局 GPU 路径，不调用 LooseFileLoader。
+
+实测两个独立包同时生效：
+- 包 1 的 `45711:56` 和包 2 的 `3312:52` 分别上传并完成 draw/VB/IB 替换；
+  第二轮分别出现 `candidates=matched=draws=3472` 以及 126372 次改写，计数独立。
+- 包 1 的 `textures/0x1F3C526E.dds` 和包 2 的 `textures/0x27A9BBB6.dds`
+  均从各自目录完成新资源创建/热写，并出现 `mip 0 readback ok`。
+- 旧 `TextureHashes` 为空时也能工作；F9 会合并旧列表与所有包纹理并去重。
+
+未就绪的流式资产会显示空资源链并跳过，不应误判为写成功。完整 ini 示例见 README。

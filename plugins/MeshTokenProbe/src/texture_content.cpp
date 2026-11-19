@@ -86,7 +86,7 @@ struct Derivation {
   uintptr_t dst;
   uintptr_t src;
 };
-constexpr uint32_t kMaxDerivations = 8192;
+constexpr uint32_t kMaxDerivations = 32768;  // one level's copies alone filled 8192
 Derivation g_derivations[kMaxDerivations];
 std::atomic<uint32_t> g_derivationCount{0};
 
@@ -625,6 +625,24 @@ long HookCreateDeviceViaIat(void* adapter, uint32_t minFeatureLevel, const Guid*
       if (createList != nullptr && d3d12.start != 0 && value >= d3d12.start && value < d3d12.end) {
         _MESSAGE("%s: texture content - device 0x%llX via IAT, CreateCommandList=%p", kPluginName,
                  static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(*device)), createList);
+        if (g_origCreatePlacedResource == nullptr) {
+          void* createPlaced = vtable[kVtableCreatePlacedResource / sizeof(void*)];
+          const uintptr_t placedValue = reinterpret_cast<uintptr_t>(createPlaced);
+          if (createPlaced != nullptr && d3d12.start != 0 && placedValue >= d3d12.start &&
+              placedValue < d3d12.end) {
+            g_origCreatePlacedResource = reinterpret_cast<FnCreatePlacedResource>(createPlaced);
+            DWORD placedPrevious = 0;
+            if (VirtualProtect(&vtable[kVtableCreatePlacedResource / sizeof(void*)], sizeof(void*),
+                               PAGE_READWRITE, &placedPrevious) != 0) {
+              vtable[kVtableCreatePlacedResource / sizeof(void*)] =
+                  reinterpret_cast<void*>(&HookCreatePlacedResource);
+              VirtualProtect(&vtable[kVtableCreatePlacedResource / sizeof(void*)], sizeof(void*),
+                             placedPrevious, &placedPrevious);
+              _MESSAGE("%s: texture content - CreatePlacedResource hooked at %p (IAT path)",
+                       kPluginName, createPlaced);
+            }
+          }
+        }
         if (g_origCreateCommandList == nullptr) {
           g_origCreateCommandList = reinterpret_cast<FnCreateCommandList>(createList);
           DWORD previous = 0;

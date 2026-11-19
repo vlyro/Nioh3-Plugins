@@ -183,6 +183,8 @@ void LoadConfig(const char* pluginsDirectory) {
         GetPrivateProfileIntA(kConfigSection, "ProbeIndexed", 1, iniPath.c_str()) != 0;
     g_config.probeNonIndexed =
         GetPrivateProfileIntA(kConfigSection, "ProbeNonIndexed", 0, iniPath.c_str()) != 0;
+    g_config.textureInventory =
+        GetPrivateProfileIntA(kConfigSection, "TextureInventory", 1, iniPath.c_str()) != 0;
 
     char hotkey[64] = {};
     GetPrivateProfileStringA(kConfigSection, "Hotkey", "F9", hotkey, sizeof(hotkey), iniPath.c_str());

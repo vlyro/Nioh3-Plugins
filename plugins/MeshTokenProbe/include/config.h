@@ -41,6 +41,10 @@ struct Config {
   // engine's own view, which points at the engine's resource and data. If 2 renders
   // and 1 does not, the view mechanism is fine and the problem is our buffer.
   int ownViewMode = 1;
+
+  // Diagnostic: record every 2D texture the engine creates and list them on the hotkey.
+  // This is the input for texture replacement, which needs the resource behind a texture.
+  bool textureInventory = true;
 };
 
 struct SkipRule {

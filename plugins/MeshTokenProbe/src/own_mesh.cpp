@@ -5,6 +5,7 @@
 #include <algorithm>
 
 #include "config.h"
+#include "d3d12_texture.h"
 #include "ktgl_views.h"
 #include "replacement.h"
 
@@ -159,7 +160,12 @@ namespace {
 // probing. This hook only runs at load time, so the cost is irrelevant.
 void* HookBufferCreate(void* device, uint64_t p2, uint64_t size, uint32_t stride, uint32_t usage,
                        uint32_t flags) {
+  const bool firstDevice = g_gfxDevice.load(std::memory_order_relaxed) == 0;
   g_gfxDevice.store(reinterpret_cast<uintptr_t>(device), std::memory_order_release);
+  // The device is only reachable from a real caller, so this is the earliest point at
+  // which the texture inventory can hook CreateCommittedResource - and it has to be
+  // early, otherwise the textures created during the first level load are missed.
+  if (firstDevice) MaybeInstallTextureInventory();
 
   void* result = g_origBufferCreate(device, p2, size, stride, usage, flags);
 

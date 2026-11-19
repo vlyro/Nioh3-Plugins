@@ -38,6 +38,7 @@
 #include <thread>
 
 #include "config.h"
+#include "d3d12_texture.h"
 #include "draw_table.h"
 #include "ktgl_views.h"
 #include "own_mesh.h"
@@ -101,6 +102,21 @@ void WorkerThread() {
         _MESSAGE("%s: own mesh reload failed: %s", kPluginName, exception.what());
       } catch (...) {
         _MESSAGE("%s: own mesh reload failed", kPluginName);
+      }
+
+      // Texture inventory: the hook is normally installed from the buffer factory, this
+      // is only the fallback for a session where no buffer was created yet. The full list
+      // is written on the hotkey (it is long), the summary on every dump.
+      try {
+        MaybeInstallTextureInventory();
+        if (g_config.textureInventory) {
+          LogTextureInventorySummary();
+          if (manual) LogTextureInventory();
+        }
+      } catch (const std::exception& exception) {
+        _MESSAGE("%s: texture inventory failed: %s", kPluginName, exception.what());
+      } catch (...) {
+        _MESSAGE("%s: texture inventory failed", kPluginName);
       }
     }
   } catch (const std::exception& exception) {

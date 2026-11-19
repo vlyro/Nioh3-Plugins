@@ -14,6 +14,8 @@ ModuleRange FindD3D12Range();
 // ID3D12GraphicsCommandList::CopyTextureRegion. The header order puts Close at 0x48,
 // Reset 0x50, ClearState 0x58, DrawInstanced 0x60 ... CopyTextureRegion 0x80.
 constexpr uintptr_t kVtableCopyTextureRegion = 0x80;
+constexpr uintptr_t kVtableCopyBufferRegion = 0x78;
+constexpr uintptr_t kVtableCopyResource = 0x88;
 
 // A mirror of D3D12_TEXTURE_COPY_LOCATION (only the fields used here). The union at +0x10
 // holds either a subresource index (Type 0) or a placed footprint (Type 1); the placed
@@ -33,6 +35,9 @@ struct CopyLocation {
 
 using FnCopyTextureRegion = void (*)(void* self, const void* dst, uint32_t dstX, uint32_t dstY,
                                      uint32_t dstZ, const void* src, const void* box);
+using FnCopyResource = void (*)(void* self, void* dst, void* src);
+using FnCopyBufferRegion = void (*)(void* self, void* dst, uint64_t dstOffset, void* src,
+                                    uint64_t srcOffset, uint64_t bytes);
 using FnMap = long (*)(void* self, uint32_t subresource, const void* readRange, void** data);
 using FnUnmap = void (*)(void* self, uint32_t subresource, const void* writtenRange);
 
@@ -45,6 +50,12 @@ constexpr uintptr_t kVtableResourceUnmap = 0x48;
 // CopyTextureRegion is called from several threads, and safetyhook makes the patch live
 // before it publishes the trampoline pointer).
 FnCopyTextureRegion g_origCopyTextureRegion = nullptr;
+// The other two copies carry no footprint, so they cannot be hashed - but they do tell us
+// that the destination came from the source, which links a hashed staging resource to the
+// texture a shader samples.
+FnCopyResource g_origCopyResource = nullptr;
+FnCopyBufferRegion g_origCopyBufferRegion = nullptr;
+std::atomic<uint32_t> g_copyResourceEdges{0};
 // Retries are allowed: the first attempts can run before the device is ready, and latching
 // on the first failure disabled the whole feature for the session.
 std::atomic<uint32_t> g_attempts{0};
@@ -303,6 +314,38 @@ void HookCapture(void* self, const void* dst, uint32_t dstX, uint32_t dstY, uint
   original(self, dst, dstX, dstY, dstZ, src, box);
 }
 
+// CopyResource / CopyBufferRegion. Neither carries a footprint, so they cannot be hashed,
+// but they do tell us that the destination came from the source - which is what links a
+// hashed staging resource to the texture a shader samples.
+void HookCopyResource(void* self, void* dst, void* src) {
+  const FnCopyResource original = g_origCopyResource;
+  if (original == nullptr) return;
+  try {
+    const uintptr_t dstResource = reinterpret_cast<uintptr_t>(dst);
+    if (InTextureSet(dstResource)) {
+      RecordDerivation(dstResource, reinterpret_cast<uintptr_t>(src));
+      g_copyResourceEdges.fetch_add(1, std::memory_order_relaxed);
+    }
+  } catch (...) {
+  }
+  original(self, dst, src);
+}
+
+void HookCopyBufferRegion(void* self, void* dst, uint64_t dstOffset, void* src, uint64_t srcOffset,
+                          uint64_t bytes) {
+  const FnCopyBufferRegion original = g_origCopyBufferRegion;
+  if (original == nullptr) return;
+  try {
+    const uintptr_t dstResource = reinterpret_cast<uintptr_t>(dst);
+    if (InTextureSet(dstResource)) {
+      RecordDerivation(dstResource, reinterpret_cast<uintptr_t>(src));
+      g_copyResourceEdges.fetch_add(1, std::memory_order_relaxed);
+    }
+  } catch (...) {
+  }
+  original(self, dst, dstOffset, src, srcOffset, bytes);
+}
+
 }  // namespace
 
 uint64_t HashTextureContent(const void* data, uint32_t width, uint32_t height, uint32_t format,
@@ -451,6 +494,27 @@ void PatchCommandListCopy(void* list) {
   if (VirtualProtect(&vtable[slot], sizeof(void*), PAGE_READWRITE, &previous) == 0) return;
   vtable[slot] = reinterpret_cast<void*>(&HookCapture);
   VirtualProtect(&vtable[slot], sizeof(void*), previous, &previous);
+  // Same treatment for the two copies that carry no footprint: they cannot be hashed but
+  // they do create the derivation edges used to follow a hash to its final texture.
+  auto patchSlot = [&](uintptr_t slotOffset, void* replacement, void** originalOut) {
+    void* fn = vtable[slotOffset / sizeof(void*)];
+    if (fn == nullptr || *originalOut != nullptr) return;
+    const uintptr_t value = reinterpret_cast<uintptr_t>(fn);
+    if (d3d12.start == 0 || value < d3d12.start || value >= d3d12.end) return;
+    *originalOut = fn;
+    DWORD old = 0;
+    if (VirtualProtect(&vtable[slotOffset / sizeof(void*)], sizeof(void*), PAGE_READWRITE,
+                       &old) == 0) {
+      return;
+    }
+    vtable[slotOffset / sizeof(void*)] = replacement;
+    VirtualProtect(&vtable[slotOffset / sizeof(void*)], sizeof(void*), old, &old);
+  };
+  patchSlot(kVtableCopyResource, reinterpret_cast<void*>(&HookCopyResource),
+            reinterpret_cast<void**>(&g_origCopyResource));
+  patchSlot(kVtableCopyBufferRegion, reinterpret_cast<void*>(&HookCopyBufferRegion),
+            reinterpret_cast<void**>(&g_origCopyBufferRegion));
+
   if (!g_listHooked.exchange(true, std::memory_order_acq_rel)) {
     _MESSAGE("%s: texture content - command list 0x%llX hooked at creation (CopyTextureRegion=%p)",
              kPluginName, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(list)),
@@ -851,10 +915,15 @@ void HashUploadHeapTextures() {
   uint32_t upload = 0;
   uint32_t hashed = 0;
   uint32_t mapFailed = 0;
+  uint32_t mapped_ok = 0;
   for (uint32_t i = 0; i < total; ++i) {
     TextureInfo info;
     if (!GetTextureInfo(i, &info)) continue;
-    if (info.heapType != 2 || info.resource == 0) continue;  // 2 = D3D12_HEAP_TYPE_UPLOAD
+    // Every texture is tried, not only the UPLOAD-heap ones: the engine fills most of them
+    // with resource-to-resource copies and only eight buffer uploads were ever seen, which
+    // fits a custom heap the CPU writes into directly. Map reports whether that is the case
+    // (it fails for a resource that is not CPU visible).
+    if (info.resource == 0) continue;
     ++upload;
     if (AlreadyRecorded(info.resource)) continue;
     if (BlockBytesForFormat(info.format) == 0) continue;
@@ -902,10 +971,17 @@ void HashUploadHeapTextures() {
                 sizeof(unmap));
     if (map == nullptr) continue;
     void* mapped = nullptr;
-    if (map(reinterpret_cast<void*>(info.resource), 0, nullptr, &mapped) < 0 || mapped == nullptr) {
+    const long mapResult = map(reinterpret_cast<void*>(info.resource), 0, nullptr, &mapped);
+    if (mapResult < 0 || mapped == nullptr) {
+      if (mapFailed < 6) {
+        _MESSAGE("%s: readback 0x%llX %ux%u fmt %u heap %u -> map hr=0x%08lX data=%p", kPluginName,
+                 static_cast<unsigned long long>(info.resource), info.width, info.height,
+                 info.format, info.heapType, static_cast<unsigned long>(mapResult), mapped);
+      }
       ++mapFailed;
       continue;
     }
+    ++mapped_ok;
     const uint64_t hash = HashTextureContent(static_cast<const uint8_t*>(mapped) + layout.offset,
                                              info.width, info.height, info.format,
                                              layout.footprint.rowPitch);
@@ -926,8 +1002,8 @@ void HashUploadHeapTextures() {
     }
   }
   if (upload != 0) {
-    _MESSAGE("%s: texture content - upload-heap readback: %u upload textures, %u hashed, %u map failed",
-             kPluginName, upload, hashed, mapFailed);
+    _MESSAGE("%s: texture content - readback: %u textures, %u mapped, %u hashed, %u map failed",
+             kPluginName, upload, mapped_ok, hashed, mapFailed);
   }
 }
 
@@ -987,8 +1063,8 @@ void LogTextureContentTable() {
       frontierSize = nextSize;
     }
   }
-  _MESSAGE("%s: texture content - %u derivations recorded, %u links from hashed textures",
-           kPluginName, derivations, linked);
+  _MESSAGE("%s: texture content - %u derivations recorded, %u links from hashed textures, %u copy-resource edges",
+           kPluginName, derivations, linked, g_copyResourceEdges.load(std::memory_order_relaxed));
 
   for (uint32_t i = 0; i < count; ++i) {
     const ContentEntry& entry = g_entries[i];

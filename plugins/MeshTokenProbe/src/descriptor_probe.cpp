@@ -137,7 +137,11 @@ void HookSetDescriptorHeaps(void* self, uint32_t count, void** heaps) {
       ++stored;
     }
     g_heapCount.store(stored, std::memory_order_release);
-    g_setHeapsCalls.fetch_add(1, std::memory_order_relaxed);
+    const uint32_t heapsCall = g_setHeapsCalls.fetch_add(1, std::memory_order_relaxed);
+    if (heapsCall < 2) {
+      _MESSAGE("%s: descriptor probe - SetDescriptorHeaps call #%u count=%u", kPluginName,
+               heapsCall + 1, count);
+    }
   } catch (...) {
   }
   if (g_origSetDescriptorHeaps != nullptr) g_origSetDescriptorHeaps(self, count, heaps);
@@ -183,6 +187,11 @@ void HookSetGraphicsRootDescriptorTable(void* self, uint32_t rootParameterIndex,
                                         uint64_t baseDescriptor) {
   try {
     const uint32_t call = g_setTableCalls.fetch_add(1, std::memory_order_relaxed);
+    if (call < 3) {
+      _MESSAGE("%s: descriptor probe - SetGraphicsRootDescriptorTable call #%u list=0x%llX root=%u gpu=0x%llX",
+               kPluginName, call + 1, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(self)),
+               rootParameterIndex, static_cast<unsigned long long>(baseDescriptor));
+    }
     if (call < 4000) InspectTable(rootParameterIndex, baseDescriptor);
   } catch (...) {
   }
@@ -244,6 +253,9 @@ void PatchDescriptorProbe(void** vtable, uintptr_t d3d12Start, uintptr_t d3d12En
     _MESSAGE("%s: descriptor probe - slot 0x%llX hooked (original %p)", kPluginName,
              static_cast<unsigned long long>(slotOffset), fn);
   };
+  _MESSAGE("%s: descriptor probe - our hooks: heaps=%p table=%p", kPluginName,
+           reinterpret_cast<void*>(&HookSetDescriptorHeaps),
+           reinterpret_cast<void*>(&HookSetGraphicsRootDescriptorTable));
   patch(kVtableSetDescriptorHeaps, reinterpret_cast<void*>(&HookSetDescriptorHeaps),
         reinterpret_cast<void**>(&g_origSetDescriptorHeaps));
   patch(kVtableSetGraphicsRootDescriptorTable,

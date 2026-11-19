@@ -59,6 +59,7 @@ struct ContentEntry {
   uint32_t height = 0;
   uint32_t format = 0;
   uint32_t mips = 0;
+  uint64_t tick = 0;
 };
 
 constexpr uint32_t kMaxEntries = 2048;
@@ -71,6 +72,13 @@ std::atomic<uint32_t> g_inSet{0};
 std::atomic<uint32_t> g_inSetType1{0};
 std::atomic<uint32_t> g_inSetSub0{0};
 std::atomic<uint32_t> g_inSetBc{0};
+std::atomic<uint32_t> g_srcType0{0};
+std::atomic<uint32_t> g_srcNull{0};
+std::atomic<uint32_t> g_partial{0};
+std::atomic<uint32_t> g_notKnown{0};
+std::atomic<uint32_t> g_hashZero{0};
+std::atomic<uint32_t> g_ok{0};
+std::atomic<uint32_t> g_geometryLogged{0};
 std::atomic<uint32_t> g_inSetTooBig{0};
 std::atomic<uint32_t> g_alreadyDone{0};
 std::atomic<uint64_t> g_hashedBytes{0};
@@ -175,32 +183,47 @@ void HookCapture(void* self, const void* dst, uint32_t dstX, uint32_t dstY, uint
       const auto* dstLocation = static_cast<const CopyLocation*>(dst);
       // A texture upload always targets a subresource; the placed-footprint form is used
       // for buffers, which are not interesting here.
-      const bool inSet = InTextureSet(reinterpret_cast<uintptr_t>(dstLocation->resource));
-      if (inSet) {
-        g_inSet.fetch_add(1, std::memory_order_relaxed);
-        if (dstLocation->type != 0) g_inSetType1.fetch_add(1, std::memory_order_relaxed);
-      }
-      if (dstLocation->type == 0 && inSet) {
+      const uintptr_t dstResource = reinterpret_cast<uintptr_t>(dstLocation->resource);
+      const bool inSet = InTextureSet(dstResource);
+      if (inSet) g_inSet.fetch_add(1, std::memory_order_relaxed);
+      if (inSet && dstLocation->type != 0) g_inSetType1.fetch_add(1, std::memory_order_relaxed);
+
+      if (inSet && dstLocation->type == 0) {
         const auto* srcLocation = static_cast<const CopyLocation*>(src);
         const uint32_t subresource =
             *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(dst) + 0x10);
-        const uintptr_t dstResource = reinterpret_cast<uintptr_t>(dstLocation->resource);
-
-        if (subresource == 0) g_inSetSub0.fetch_add(1, std::memory_order_relaxed);
-        else g_alreadyDone.fetch_add(1, std::memory_order_relaxed);
-        if (srcLocation->type == 1 && srcLocation->resource != nullptr && subresource == 0 &&
-            !AlreadyRecorded(dstResource)) {
+        if (subresource != 0) {
+          g_inSetSub0.fetch_add(1, std::memory_order_relaxed);
+        } else if (srcLocation->type != 1) {
+          g_srcType0.fetch_add(1, std::memory_order_relaxed);  // copy from another resource
+        } else if (srcLocation->resource == nullptr) {
+          g_srcNull.fetch_add(1, std::memory_order_relaxed);
+        } else if (AlreadyRecorded(dstResource)) {
+          g_alreadyDone.fetch_add(1, std::memory_order_relaxed);
+        } else {
           uint32_t width = 0, height = 0, mips = 0, format = 0;
           if (!IsKnownTexture(dstResource, &width, &height, &mips, &format)) {
-            g_alreadyDone.fetch_add(1, std::memory_order_relaxed);
+            g_notKnown.fetch_add(1, std::memory_order_relaxed);
           } else if (BlockBytesForFormat(format) == 0) {
             g_inSetBc.fetch_add(1, std::memory_order_relaxed);
+          } else if (g_geometryLogged.fetch_add(1, std::memory_order_relaxed) < 24) {
+            _MESSAGE("%s: copy dst=0x%llX %ux%u fmt %u mips %u | src %ux%u off=0x%llX pitch=%u sub=%u",
+                     kPluginName, static_cast<unsigned long long>(dstResource), width, height,
+                     format, mips, srcLocation->width, srcLocation->height,
+                     static_cast<unsigned long long>(srcLocation->offset), srcLocation->rowPitch,
+                     subresource);
+          }
+          if (srcLocation->width != width || srcLocation->height != height) {
+            // The engine splits a large upload into several copies (row bands or blocks).
+            // Hashing the first one would hash a fragment, so only a footprint that covers
+            // the whole mip 0 is accepted.
+            g_partial.fetch_add(1, std::memory_order_relaxed);
           } else {
             const uint64_t rowPitch = srcLocation->rowPitch;
-            const uint64_t rows = srcLocation->height;
-            const uint64_t span = rowPitch * rows;
-            if (span == 0 || span > kMaxHashBytes) g_inSetTooBig.fetch_add(1, std::memory_order_relaxed);
-            if (span != 0 && span <= kMaxHashBytes) {
+            const uint64_t span = rowPitch * srcLocation->height;
+            if (span == 0 || span > kMaxHashBytes) {
+              g_inSetTooBig.fetch_add(1, std::memory_order_relaxed);
+            } else {
               void* vtable = nullptr;
               std::memcpy(&vtable, srcLocation->resource, sizeof(vtable));
               FnMap map = nullptr;
@@ -233,9 +256,13 @@ void HookCapture(void* self, const void* dst, uint32_t dstX, uint32_t dstY, uint
                     entry.height = height;
                     entry.format = format;
                     entry.mips = mips;
+                    entry.tick = GetTickCount64();
                     entry.resource.store(dstResource, std::memory_order_release);
                     g_count.store(index + 1, std::memory_order_release);
                     g_hashedBytes.fetch_add(span, std::memory_order_relaxed);
+                    g_ok.fetch_add(1, std::memory_order_relaxed);
+                  } else {
+                    g_hashZero.fetch_add(1, std::memory_order_relaxed);
                   }
                 }
               }
@@ -519,20 +546,22 @@ void LogTextureContentTable() {
   _MESSAGE("%s: texture content - %u textures hashed (%llu bytes, %u copies seen)", kPluginName,
            count, static_cast<unsigned long long>(g_hashedBytes.load(std::memory_order_relaxed)),
            g_copies.load(std::memory_order_relaxed));
-  _MESSAGE("%s: texture content - dst in set=%u (type1=%u) sub0=%u nonSub0=%u nonBC=%u tooBig=%u notKnown=%u",
+  _MESSAGE("%s: texture content - dst in set=%u (type1=%u) mip0=%u srcType0=%u srcNull=%u partial=%u already=%u notKnown=%u nonBC=%u tooBig=%u hashZero=%u ok=%u",
            kPluginName, g_inSet.load(std::memory_order_relaxed),
            g_inSetType1.load(std::memory_order_relaxed),
            g_inSetSub0.load(std::memory_order_relaxed),
-           g_alreadyDone.load(std::memory_order_relaxed),
-           g_inSetBc.load(std::memory_order_relaxed),
-           g_inSetTooBig.load(std::memory_order_relaxed),
-           g_alreadyDone.load(std::memory_order_relaxed));
+           g_srcType0.load(std::memory_order_relaxed), g_srcNull.load(std::memory_order_relaxed),
+           g_partial.load(std::memory_order_relaxed),
+           g_alreadyDone.load(std::memory_order_relaxed), g_notKnown.load(std::memory_order_relaxed),
+           g_inSetBc.load(std::memory_order_relaxed), g_inSetTooBig.load(std::memory_order_relaxed),
+           g_hashZero.load(std::memory_order_relaxed), g_ok.load(std::memory_order_relaxed));
   for (uint32_t i = 0; i < count; ++i) {
     const ContentEntry& entry = g_entries[i];
-    _MESSAGE("%s: content 0x%016llX | res 0x%llX | %ux%u fmt %u mips %u", kPluginName,
+    _MESSAGE("%s: content 0x%016llX | res 0x%llX | %ux%u fmt %u mips %u | t=%llu", kPluginName,
              static_cast<unsigned long long>(entry.hash),
              static_cast<unsigned long long>(entry.resource.load(std::memory_order_relaxed)),
-             entry.width, entry.height, entry.format, entry.mips);
+             entry.width, entry.height, entry.format, entry.mips,
+             static_cast<unsigned long long>(entry.tick));
   }
 }
 

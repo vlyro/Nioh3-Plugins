@@ -111,6 +111,10 @@ void WorkerThread() {
       // is written on the hotkey (it is long), the summary on every dump.
       try {
         MaybeInstallTextureInventory();
+        // The content hook is applied here (worker), never from the replay thread: the
+        // patch goes live before the trampoline pointer is published.
+        EnsureTextureContentSet();
+        InstallTextureContentHook();
         if (g_config.textureInventory) {
           LogTextureInventorySummary();
           if (manual) {

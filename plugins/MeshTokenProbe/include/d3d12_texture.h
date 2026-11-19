@@ -34,6 +34,10 @@ bool TextureInventoryInstalled();
 bool IsKnownTexture(uintptr_t resource, uint32_t* width, uint32_t* height, uint32_t* mips,
                     uint32_t* format);
 
+// Number of recorded textures, and the resource of one of them.
+uint32_t TextureInventoryCount();
+bool GetTextureResource(uint32_t index, uintptr_t* resource);
+
 // One line: how many 2D textures were recorded / created in total.
 void LogTextureInventorySummary();
 

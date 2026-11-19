@@ -22,9 +22,15 @@
 
 #include "plugin.h"
 
-// Called from a token hook with the replay context's command list. The first call hooks
-// CopyTextureRegion; later calls cost one atomic read.
+// Called from a token hook with the replay context's command list. Only remembers the
+// pointer: the patch itself is applied by the worker, never from the replay thread.
 void ObserveCommandListForTextures(void* commandList);
+
+// Rebuilds the texture pointer set the hot path probes. Call from the worker.
+void EnsureTextureContentSet();
+
+// Applies the CopyTextureRegion hook once the command list is known. Call from the worker.
+void InstallTextureContentHook();
 
 // FNV-1a 64 over the block rows of a mip, in the layout the engine sees.
 uint64_t HashTextureContent(const void* data, uint32_t width, uint32_t height, uint32_t format,

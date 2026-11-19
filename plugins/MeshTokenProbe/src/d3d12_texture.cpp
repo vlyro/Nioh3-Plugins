@@ -215,6 +215,16 @@ bool IsKnownTexture(uintptr_t resource, uint32_t* width, uint32_t* height, uint3
   return false;
 }
 
+uint32_t TextureInventoryCount() {
+  return g_textureCount.load(std::memory_order_acquire);
+}
+
+bool GetTextureResource(uint32_t index, uintptr_t* resource) {
+  if (resource == nullptr || index >= g_textureCount.load(std::memory_order_acquire)) return false;
+  *resource = reinterpret_cast<uintptr_t>(g_textures[index].resource);
+  return true;
+}
+
 void LogTextureInventorySummary() {
   _MESSAGE("%s: texture inventory - %u recorded, %u 2D created, %u other resources%s", kPluginName,
            g_textureCount.load(std::memory_order_acquire),

@@ -186,6 +186,9 @@ void LoadConfig(const char* pluginsDirectory) {
     g_config.textureInventory =
         GetPrivateProfileIntA(kConfigSection, "TextureInventory", 1, iniPath.c_str()) != 0;
 
+    g_config.textureContentHash =
+        GetPrivateProfileIntA(kConfigSection, "TextureContentHash", 0, iniPath.c_str()) != 0;
+
     // TextureHashes=0x4DCA9955,0xB18E6DC7 - the assets to resolve on the hotkey.
     g_config.textureHashes.clear();
     char hashes[512] = {};

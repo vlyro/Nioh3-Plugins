@@ -1,5 +1,7 @@
 #include "texture_content.h"
 
+#include <HookUtils.h>
+
 #include "d3d12_texture.h"
 
 namespace {
@@ -95,6 +97,24 @@ void MixBytes(uint64_t& hash, const uint8_t* data, size_t size) {
     hash ^= data[i];
     hash *= 0x100000001B3ull;
   }
+}
+
+struct ModuleRange {
+  uintptr_t start = 0;
+  uintptr_t end = 0;
+};
+
+// Range of D3D12Core.dll: used to prove that a pointer is a real D3D12 object before it is
+// treated as one.
+ModuleRange FindD3D12Range() {
+  ModuleRange range;
+  const HMODULE module = GetModuleHandleW(L"D3D12Core.dll");
+  if (module == nullptr) return range;
+  const auto info = HookUtils::GetModuleSize(module);
+  if (!info.has_value()) return range;
+  range.start = reinterpret_cast<uintptr_t>(module);
+  range.end = range.start + *info;
+  return range;
 }
 
 bool InTextureSet(uintptr_t resource) {
@@ -228,11 +248,14 @@ uint64_t HashTextureContent(const void* data, uint32_t width, uint32_t height, u
 }
 
 void ObserveCommandListForTextures(void* commandList) {
-  // Only remembers the pointer: patching a function the copy queue is running has to
-  // happen from the worker, not from the replay thread in the middle of recording.
-  if (commandList != nullptr && g_commandList.load(std::memory_order_relaxed) == nullptr) {
-    g_commandList.store(commandList, std::memory_order_release);
-  }
+  // Only remembers the pointer: the patch is applied by the worker, never from the replay
+  // thread in the middle of recording. Kept up to date rather than latched, so a field that
+  // was still empty on the first token is not remembered as the answer.
+  if (commandList == nullptr) return;
+  void* vtable = nullptr;
+  std::memcpy(&vtable, commandList, sizeof(vtable));
+  if (vtable == nullptr) return;
+  g_commandList.store(commandList, std::memory_order_release);
 }
 
 void EnsureTextureContentSet() {
@@ -260,117 +283,60 @@ void EnsureTextureContentSet() {
 
 void InstallTextureContentHook() {
   if (g_origCopyTextureRegion != nullptr) return;  // already live
-  const uintptr_t device = D3D12Device();
-  if (device == 0) return;
+  void* commandList = g_commandList.load(std::memory_order_acquire);
+  if (commandList == nullptr) return;  // the token hook has not run yet
   if (g_attempts.fetch_add(1, std::memory_order_acq_rel) >= kMaxAttempts) return;
-  {
-    try {
-      struct Guid {
-        uint32_t data1;
-        uint16_t data2;
-        uint16_t data3;
-        uint8_t data4[8];
-      };
-      // IID_IUnknown {00000000-0000-0000-C000-000000000046}. The concrete interface ids
-      // are not needed: all this wants is the class vtable, and a virtual table in COM
-      // single inheritance always lives at offset 0 of the object regardless of which
-      // interface the query asked for. Asking for ID3D12CommandAllocator by its own iid
-      // came back E_NOINTERFACE (0x80004002), which is exactly what this avoids.
-      const Guid iidUnknown = {0x00000000, 0x0000, 0x0000,
-                               {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
-      using FnCreateAllocator = long (*)(void* self, uint32_t type, const Guid* iid, void** out);
-      using FnCreateList = long (*)(void* self, uint32_t nodeMask, uint32_t type, void* allocator,
-                                    void* initialState, const Guid* iid, void** out);
-
-      void** deviceVtable = nullptr;
-      std::memcpy(&deviceVtable, reinterpret_cast<const void*>(device), sizeof(deviceVtable));
-      if (deviceVtable == nullptr) {
-        _MESSAGE("%s: texture content - device has no vtable", kPluginName);
-        return;
-      }
-      FnCreateAllocator createAllocator = nullptr;
-      FnCreateList createList = nullptr;
-      std::memcpy(&createAllocator, reinterpret_cast<const uint8_t*>(deviceVtable) + 0x48,
-                  sizeof(createAllocator));
-      std::memcpy(&createList, reinterpret_cast<const uint8_t*>(deviceVtable) + 0x60,
-                  sizeof(createList));
-      if (createAllocator == nullptr || createList == nullptr) {
-        _MESSAGE("%s: texture content - device vtable slots missing", kPluginName);
-        return;
-      }
-
-      _MESSAGE("%s: texture content - device=0x%llX vtable=0x%llX allocator=%p list=%p",
-               kPluginName, static_cast<unsigned long long>(device),
-               static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(deviceVtable)),
-               reinterpret_cast<void*>(createAllocator), reinterpret_cast<void*>(createList));
-
-      // A command list of our own is only a handle on the class: its vtable is the shared
-      // D3D12Core one, so patching that slot covers every command list of the same class -
-      // including the engine's, whose pointer we could not locate in the replay context
-      // (ctx+0x580 turned out not to be a vtable object at all).
-      void* allocator = nullptr;
-      const long allocatorResult = createAllocator(reinterpret_cast<void*>(device), 0 /* DIRECT */,
-                                                   &iidUnknown, &allocator);
-      if (allocatorResult < 0 || allocator == nullptr) {
-        _MESSAGE("%s: texture content - command allocator failed hr=0x%08lX out=%p (attempt %u)",
-                 kPluginName, static_cast<unsigned long>(allocatorResult), allocator,
-                 g_attempts.load(std::memory_order_relaxed));
-        return;
-      }
-      void* list = nullptr;
-      const long result = createList(reinterpret_cast<void*>(device), 0, 0 /* DIRECT */, allocator,
-                                     nullptr, &iidUnknown, &list);
-      if (result < 0 || list == nullptr) {
-        _MESSAGE("%s: texture content - command list failed hr=0x%08lX out=%p", kPluginName,
-                 static_cast<unsigned long>(result), list);
-        return;
-      }
-
-      void** vtable = nullptr;
-      std::memcpy(&vtable, list, sizeof(vtable));
-      const uintptr_t slot = kVtableCopyTextureRegion / sizeof(void*);
-      if (vtable == nullptr || vtable[slot] == nullptr) {
-        _MESSAGE("%s: texture content - command list has no CopyTextureRegion", kPluginName);
-        return;
-      }
-      void* original = vtable[slot];
-      _MESSAGE("%s: texture content - list=0x%llX vtable=0x%llX slot=0x%llX original=%p",
-               kPluginName, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(list)),
-               static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(vtable)),
-               static_cast<unsigned long long>(kVtableCopyTextureRegion), original);
-
-      // The original is published before the slot is overwritten: the store below is what
-      // makes the hook reachable, so it must never be reachable with a null original.
-      g_origCopyTextureRegion = reinterpret_cast<FnCopyTextureRegion>(original);
-
-      DWORD previous = 0;
-      if (VirtualProtect(&vtable[slot], sizeof(void*), PAGE_READWRITE, &previous) == 0) {
-        _MESSAGE("%s: texture content - vtable not writable (%lu)", kPluginName, GetLastError());
-        return;
-      }
-      vtable[slot] = reinterpret_cast<void*>(&HookCapture);
-      VirtualProtect(&vtable[slot], sizeof(void*), previous, &previous);
-      _MESSAGE("%s: texture content - hook live via vtable (original %p)", kPluginName, original);
-
-      // The objects are not needed any more: the vtable lives in D3D12Core's read-only data,
-      // so it stays valid after the instances go away.
-      using FnRelease = unsigned long (*)(void* self);
-      FnRelease release = nullptr;
-      std::memcpy(&release, reinterpret_cast<const uint8_t*>(vtable) + 0x10, sizeof(release));
-      if (release != nullptr) {
-        release(list);
-        void** allocatorVtable = nullptr;
-        std::memcpy(&allocatorVtable, allocator, sizeof(allocatorVtable));
-        FnRelease releaseAllocator = nullptr;
-        if (allocatorVtable != nullptr) {
-          std::memcpy(&releaseAllocator, reinterpret_cast<const uint8_t*>(allocatorVtable) + 0x10,
-                      sizeof(releaseAllocator));
-        }
-        if (releaseAllocator != nullptr) releaseAllocator(allocator);
-      }
-    } catch (...) {
-      _MESSAGE("%s: texture content - install raised", kPluginName);
+  try {
+    // Verified against the engine's own bind handler (rva 0x116260):
+    //   mov rcx,[rbx+0x580] / mov rax,[rcx] / call qword ptr [rax+0x160]
+    // so the replay context really does hold the command list at +0x580.
+    void** vtable = nullptr;
+    std::memcpy(&vtable, commandList, sizeof(vtable));
+    if (vtable == nullptr) {
+      _MESSAGE("%s: texture content - command list 0x%llX has no vtable", kPluginName,
+               static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(commandList)));
+      return;
     }
+    // Only patch when this really is a D3D12 command list: slot 0x160 (IASetVertexBuffers)
+    // must be code inside D3D12Core. Patching a wrapper's table would redirect a method
+    // that is not CopyTextureRegion.
+    const ModuleRange d3d12 = FindD3D12Range();
+    void* setVertexBuffers = vtable[0x160 / sizeof(void*)];
+    if (d3d12.start == 0 || reinterpret_cast<uintptr_t>(setVertexBuffers) < d3d12.start ||
+        reinterpret_cast<uintptr_t>(setVertexBuffers) >= d3d12.end) {
+      _MESSAGE("%s: texture content - command list 0x%llX is not a D3D12 object (slot 0x160=%p)",
+               kPluginName, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(commandList)),
+               setVertexBuffers);
+      return;
+    }
+
+    const uintptr_t slot = kVtableCopyTextureRegion / sizeof(void*);
+    void* original = vtable[slot];
+    if (original == nullptr) {
+      _MESSAGE("%s: texture content - CommandList vtable slot 0x80 is empty", kPluginName);
+      return;
+    }
+    _MESSAGE("%s: texture content - commandList=0x%llX vtable=0x%llX slot160=%p slot80=%p",
+             kPluginName, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(commandList)),
+             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(vtable)), setVertexBuffers,
+             original);
+
+    // The original is published before the slot is overwritten: the store below is what
+    // makes the hook reachable, so it must never be reachable with a null original.
+    g_origCopyTextureRegion = reinterpret_cast<FnCopyTextureRegion>(original);
+
+    DWORD previous = 0;
+    if (VirtualProtect(&vtable[slot], sizeof(void*), PAGE_READWRITE, &previous) == 0) {
+      _MESSAGE("%s: texture content - vtable not writable (%lu)", kPluginName, GetLastError());
+      g_origCopyTextureRegion = nullptr;
+      return;
+    }
+    vtable[slot] = reinterpret_cast<void*>(&HookCapture);
+    VirtualProtect(&vtable[slot], sizeof(void*), previous, &previous);
+    _MESSAGE("%s: texture content - hook live via command list vtable (original %p)", kPluginName,
+             original);
+  } catch (...) {
+    _MESSAGE("%s: texture content - install raised", kPluginName);
   }
 }
 

@@ -48,6 +48,7 @@ struct TextureRecord {
   uint16_t mips = 0;
   uint16_t arraySize = 0;
   uint32_t heapType = 0;  // D3D12_HEAP_TYPE: 1 = DEFAULT, 2 = UPLOAD, 3 = READBACK
+  uint64_t tick = 0;      // GetTickCount64 at creation, for pairing with asset loads
 };
 
 constexpr uint32_t kMaxRecords = 4096;
@@ -90,6 +91,7 @@ long HookCreateCommittedResource(void* self, const void* heapProperties, uint32_
   // texture is written by the CPU and never uploaded with CopyTextureRegion, so the copy
   // hook can never see it - it has to be read back directly.
   record.heapType = heapProperties != nullptr ? *static_cast<const uint32_t*>(heapProperties) : 0;
+  record.tick = GetTickCount64();
   g_textureCount.store(index + 1, std::memory_order_release);
 
   // Announcing every texture would flood the log on a level load; the summary and the
@@ -243,6 +245,7 @@ bool GetTextureInfo(uint32_t index, TextureInfo* info) {
   info->mips = record.mips;
   info->format = record.format;
   info->heapType = record.heapType;
+  info->tick = record.tick;
   return true;
 }
 

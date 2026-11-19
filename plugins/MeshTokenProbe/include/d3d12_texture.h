@@ -42,6 +42,7 @@ struct TextureInfo {
   uint32_t mips = 0;
   uint32_t format = 0;
   uint32_t heapType = 0;  // 1 = DEFAULT, 2 = UPLOAD, 3 = READBACK
+  uint64_t tick = 0;      // GetTickCount64 at creation
 };
 
 // The real ID3D12Device, resolved from one of our own resources. 0 until a buffer exists.

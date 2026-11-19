@@ -4,6 +4,7 @@
 #include <safetyhook.hpp>
 
 #include "config.h"
+#include "d3d12_texture.h"
 
 namespace {
 
@@ -48,6 +49,7 @@ constexpr uint32_t kHandlerSlots = 4096;
 struct HandlerEntry {
   std::atomic<uint32_t> hash{0};
   std::atomic<uintptr_t> handler{0};
+  std::atomic<uint64_t> tick{0};
 };
 HandlerEntry g_handlers[kHandlerSlots];
 std::atomic<uint32_t> g_handlerCount{0};
@@ -115,6 +117,12 @@ void ReportD3D12Pointers(const char* label, uintptr_t object, size_t span) {
   }
 }
 
+uint64_t HandlerTick(uint32_t hash) {
+  HandlerEntry& entry = g_handlers[hash % kHandlerSlots];
+  if (entry.hash.load(std::memory_order_acquire) != hash) return 0;
+  return entry.tick.load(std::memory_order_acquire);
+}
+
 uintptr_t FindHandler(uint32_t hash) {
   HandlerEntry& entry = g_handlers[hash % kHandlerSlots];
   if (entry.hash.load(std::memory_order_acquire) != hash) return 0;
@@ -128,6 +136,7 @@ bool HookRegisterAssetHandler(void* archiveManager, uint32_t assetHash, void* as
   if (assetHash != 0 && assetHandler != nullptr) {
     HandlerEntry& entry = g_handlers[assetHash % kHandlerSlots];
     entry.handler.store(reinterpret_cast<uintptr_t>(assetHandler), std::memory_order_release);
+    entry.tick.store(GetTickCount64(), std::memory_order_release);
     entry.hash.store(assetHash, std::memory_order_release);
     g_handlerCount.fetch_add(1, std::memory_order_relaxed);
   }
@@ -184,6 +193,24 @@ void RunPendingAssetLookup() {
              static_cast<unsigned long long>(archive));
 
     for (const uint32_t hash : g_config.textureHashes) {
+      // Pair the asset registration with the textures created right after it. A streaming
+      // texture is created by the loader that just registered it, so the first plausible
+      // texture after the registration tick is the one belonging to this hash.
+      const uint64_t registered = HandlerTick(hash);
+      uint32_t shown = 0;
+      for (uint32_t i = 0; i < TextureInventoryCount() && shown < 6; ++i) {
+        TextureInfo info;
+        if (!GetTextureInfo(i, &info)) continue;
+        if (info.tick + 4000 < registered || info.tick > registered + 4000) continue;
+        _MESSAGE("%s: pair 0x%08X (asset at t=%llu) -> tex %u 0x%llX %ux%u fmt %u mips %u t=%llu dt=%lld",
+                 kPluginName, hash, static_cast<unsigned long long>(registered), i,
+                 static_cast<unsigned long long>(info.resource), info.width, info.height,
+                 info.format, info.mips, static_cast<unsigned long long>(info.tick),
+                 static_cast<long long>(static_cast<int64_t>(info.tick) -
+                                        static_cast<int64_t>(registered)));
+        ++shown;
+      }
+
       const uintptr_t handler = FindHandler(hash);
       if (handler != 0) {
         _MESSAGE("%s: asset 0x%08X -> handler=0x%llX", kPluginName, hash,

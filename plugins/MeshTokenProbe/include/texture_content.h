@@ -26,6 +26,10 @@
 // pointer: the patch itself is applied by the worker, never from the replay thread.
 void ObserveCommandListForTextures(void* commandList);
 
+// Hooks D3D12CreateDevice and, through it, every command list at creation, so the copy hook
+// is live before the first texture is uploaded. Must be called from plugin init.
+void InstallTextureContentAtDeviceCreation();
+
 // Rebuilds the texture pointer set the hot path probes. Call from the worker.
 void EnsureTextureContentSet();
 

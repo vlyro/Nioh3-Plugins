@@ -43,10 +43,14 @@ struct TextureInfo {
   uint32_t format = 0;
   uint32_t heapType = 0;  // 1 = DEFAULT, 2 = UPLOAD, 3 = READBACK
   uint64_t tick = 0;      // GetTickCount64 at creation
+  uint32_t assetHint = 0; // asset hash of the file opened just before creation
 };
 
 // The real ID3D12Device, resolved from one of our own resources. 0 until a buffer exists.
 uintptr_t D3D12Device();
+
+// Records the device discovered before the first resource exists (D3D12CreateDevice).
+void SetD3D12Device(uintptr_t device);
 
 // Number of recorded textures, and the resource of one of them.
 uint32_t TextureInventoryCount();

@@ -161,7 +161,108 @@ bool HookRegisterAssetHandler(void* archiveManager, uint32_t assetHash, void* as
   return g_origRegisterAssetHandler(archiveManager, assetHash, assetHandler);
 }
 
+// ---- file watch ----------------------------------------------------------
+// A g1ts file is named after the asset hash it holds, so opening it names the asset that is
+// about to be turned into a GPU texture. The registration table cannot do this (the game
+// registers type handlers there, not per-asset entries), and the content hash did not match
+// either, so the file name is the one place the hash is still visible at load time.
+constexpr uint32_t kRecentFiles = 8;
+struct RecentFile {
+  std::atomic<uint32_t> hash{0};
+  std::atomic<uint64_t> tick{0};
+  std::atomic<bool> claimed{false};
+};
+RecentFile g_recentFiles[kRecentFiles];
+std::atomic<uint32_t> g_recentIndex{0};
+std::atomic<bool> g_fileWatchInstalled{false};
+
+using FnCreateFileW = void* (*)(const wchar_t* path, uint32_t access, uint32_t share, void* sa,
+                                uint32_t disposition, uint32_t flags, void* templateFile);
+FnCreateFileW g_origCreateFileW = nullptr;
+
+// "0x1A2B3C4D.g1ts" -> 0x1A2B3C4D
+uint32_t HashFromFileName(const wchar_t* path) {
+  if (path == nullptr) return 0;
+  const wchar_t* name = path;
+  for (const wchar_t* p = path; *p != 0; ++p) {
+    if (*p == L'\\' || *p == L'/') name = p + 1;
+  }
+  if (name[0] != L'0' || (name[1] != L'x' && name[1] != L'X')) return 0;
+  uint32_t value = 0;
+  uint32_t digits = 0;
+  for (const wchar_t* p = name + 2; digits < 8; ++p, ++digits) {
+    const wchar_t c = *p;
+    uint32_t nibble = 0;
+    if (c >= L'0' && c <= L'9') nibble = static_cast<uint32_t>(c - L'0');
+    else if (c >= L'a' && c <= L'f') nibble = static_cast<uint32_t>(c - L'a' + 10);
+    else if (c >= L'A' && c <= L'F') nibble = static_cast<uint32_t>(c - L'A' + 10);
+    else break;
+    value = (value << 4) | nibble;
+  }
+  if (digits != 8) return 0;
+  // Only asset containers matter; a .dds or .ini next to them is not interesting.
+  const wchar_t* dot = name + 2 + digits;
+  if (*dot != L'.') return 0;
+  return value;
+}
+
+void* HookCreateFileW(const wchar_t* path, uint32_t access, uint32_t share, void* sa,
+                      uint32_t disposition, uint32_t flags, void* templateFile) {
+  const uint32_t hash = HashFromFileName(path);
+  if (hash != 0) {
+    const uint32_t slot = g_recentIndex.fetch_add(1, std::memory_order_relaxed) % kRecentFiles;
+    RecentFile& entry = g_recentFiles[slot];
+    entry.hash.store(hash, std::memory_order_release);
+    entry.tick.store(GetTickCount64(), std::memory_order_release);
+    entry.claimed.store(false, std::memory_order_release);
+  }
+  return g_origCreateFileW(path, access, share, sa, disposition, flags, templateFile);
+}
+
 }  // namespace
+
+void InstallFileWatch() {
+  if (g_fileWatchInstalled.exchange(true, std::memory_order_acq_rel)) return;
+  const HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
+  if (kernel == nullptr) return;
+  void* target = reinterpret_cast<void*>(GetProcAddress(kernel, "CreateFileW"));
+  if (target == nullptr) return;
+  SafetyHookInline hook = safetyhook::create_inline(target,
+                                                    reinterpret_cast<void*>(&HookCreateFileW));
+  if (hook) {
+    g_origCreateFileW = reinterpret_cast<FnCreateFileW>(hook.trampoline().address());
+    _MESSAGE("%s: file watch installed (CreateFileW=%p)", kPluginName, target);
+  } else {
+    _MESSAGE("%s: file watch failed to install", kPluginName);
+  }
+}
+
+uint32_t ClaimAssetHashForTexture() {
+  const uint64_t now = GetTickCount64();
+  uint32_t best = 0;
+  uint64_t bestTick = 0;
+  for (uint32_t i = 0; i < kRecentFiles; ++i) {
+    RecentFile& entry = g_recentFiles[i];
+    if (entry.hash.load(std::memory_order_acquire) == 0) continue;
+    if (entry.claimed.load(std::memory_order_acquire)) continue;
+    const uint64_t tick = entry.tick.load(std::memory_order_acquire);
+    if (tick + 2000 < now) continue;
+    if (tick > bestTick) {
+      bestTick = tick;
+      best = entry.hash.load(std::memory_order_acquire);
+    }
+  }
+  if (best == 0) return 0;
+  // Claim it, so a burst of textures after one file does not all take the same hash.
+  for (uint32_t i = 0; i < kRecentFiles; ++i) {
+    RecentFile& entry = g_recentFiles[i];
+    if (entry.hash.load(std::memory_order_acquire) == best) {
+      entry.claimed.store(true, std::memory_order_release);
+      break;
+    }
+  }
+  return best;
+}
 
 void InstallAssetIndex() {
   g_d3d12 = FindModule(L"D3D12Core.dll");

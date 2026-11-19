@@ -156,6 +156,8 @@ extern "C" __declspec(dllexport) bool nioh3_plugin_initialize(
     }
     InstallBufferHooks();
     InstallAssetIndex();
+    InstallFileWatch();
+    if (g_config.textureContentHash) InstallTextureContentAtDeviceCreation();
     InstallKtglViews();
     if (!InstallTokenHooks()) return false;
 

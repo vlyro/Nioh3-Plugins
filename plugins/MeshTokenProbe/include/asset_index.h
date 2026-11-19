@@ -22,6 +22,13 @@
 // Resolves the two lookups and the GameManager global. Called once at initialize.
 void InstallAssetIndex();
 
+// Watches file opens for asset names (0x<HEX>.g1t/.g1ts/.fdata) and remembers the hash
+// briefly, so the texture created right afterwards can be attributed to it.
+void InstallFileWatch();
+
+// The asset hash of the most recent file open that no texture has claimed yet, or 0.
+uint32_t ClaimAssetHashForTexture();
+
 // Marks "the hotkey was pressed": the next token hook runs the lookup.
 void RequestAssetLookup();
 

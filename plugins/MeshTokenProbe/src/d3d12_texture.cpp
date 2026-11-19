@@ -1,3 +1,4 @@
+#include "asset_index.h"
 #include "d3d12_texture.h"
 
 #include <safetyhook.hpp>
@@ -49,6 +50,7 @@ struct TextureRecord {
   uint16_t arraySize = 0;
   uint32_t heapType = 0;  // D3D12_HEAP_TYPE: 1 = DEFAULT, 2 = UPLOAD, 3 = READBACK
   uint64_t tick = 0;      // GetTickCount64 at creation, for pairing with asset loads
+  uint32_t assetHint = 0; // asset hash of the file opened just before this texture was made
 };
 
 constexpr uint32_t kMaxRecords = 4096;
@@ -92,6 +94,10 @@ long HookCreateCommittedResource(void* self, const void* heapProperties, uint32_
   // hook can never see it - it has to be read back directly.
   record.heapType = heapProperties != nullptr ? *static_cast<const uint32_t*>(heapProperties) : 0;
   record.tick = GetTickCount64();
+  // Which asset file was opened right before this texture was created. That is the only
+  // place the hash is still visible: the registration table holds type handlers, and the
+  // uploaded bytes did not match the exported .dds.
+  record.assetHint = ClaimAssetHashForTexture();
   g_textureCount.store(index + 1, std::memory_order_release);
 
   // Announcing every texture would flood the log on a level load; the summary and the
@@ -102,6 +108,9 @@ long HookCreateCommittedResource(void* self, const void* heapProperties, uint32_
              static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(record.resource)),
              static_cast<unsigned long long>(record.width), record.height, record.format,
              record.mips, record.arraySize);
+    if (record.assetHint != 0) {
+      _MESSAGE("%s: texture #%u belongs to asset 0x%08X", kPluginName, total, record.assetHint);
+    }
   }
   return result;
 }
@@ -195,10 +204,18 @@ void LogTextureInventory() {
            g_nonTextureTotal.load(std::memory_order_relaxed));
   for (uint32_t i = 0; i < count; ++i) {
     const TextureRecord& record = g_textures[i];
-    _MESSAGE("%s: tex %u | 0x%llX | %llux%u | fmt %u | mips %u | array %u", kPluginName, i,
-             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(record.resource)),
-             static_cast<unsigned long long>(record.width), record.height, record.format,
-             record.mips, record.arraySize);
+    if (record.assetHint != 0) {
+      _MESSAGE("%s: tex %u | 0x%llX | %llux%u | fmt %u | mips %u | array %u | asset 0x%08X",
+               kPluginName, i,
+               static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(record.resource)),
+               static_cast<unsigned long long>(record.width), record.height, record.format,
+               record.mips, record.arraySize, record.assetHint);
+    } else {
+      _MESSAGE("%s: tex %u | 0x%llX | %llux%u | fmt %u | mips %u | array %u", kPluginName, i,
+               static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(record.resource)),
+               static_cast<unsigned long long>(record.width), record.height, record.format,
+               record.mips, record.arraySize);
+    }
   }
 }
 
@@ -220,6 +237,10 @@ bool IsKnownTexture(uintptr_t resource, uint32_t* width, uint32_t* height, uint3
     return true;
   }
   return false;
+}
+
+void SetD3D12Device(uintptr_t device) {
+  if (device != 0) g_d3dDevice.store(device, std::memory_order_release);
 }
 
 uintptr_t D3D12Device() {
@@ -246,6 +267,7 @@ bool GetTextureInfo(uint32_t index, TextureInfo* info) {
   info->format = record.format;
   info->heapType = record.heapType;
   info->tick = record.tick;
+  info->assetHint = record.assetHint;
   return true;
 }
 

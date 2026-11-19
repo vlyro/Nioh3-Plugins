@@ -6,6 +6,9 @@
 
 namespace {
 
+struct ModuleRange;
+ModuleRange FindD3D12Range();
+
 // ID3D12GraphicsCommandList::CopyTextureRegion. The header order puts Close at 0x48,
 // Reset 0x50, ClearState 0x58, DrawInstanced 0x60 ... CopyTextureRegion 0x80.
 constexpr uintptr_t kVtableCopyTextureRegion = 0x80;
@@ -334,6 +337,135 @@ void EnsureTextureContentSet() {
   }
   g_setBuiltCount.store(known, std::memory_order_release);
   _MESSAGE("%s: texture content - set rebuilt with %u of %u textures", kPluginName, inserted, known);
+}
+
+namespace {
+
+// Hooking D3D12CreateDevice is what makes this work at all. Every other route to a command
+// list arrives after the level's textures have been uploaded (ctx+0x580 needs a draw token,
+// and creating a list out of the device failed), so the copies were never seen: the run
+// showed 14739 copies to mip 0 of known textures and only 11 uploads from a buffer.
+//
+// The device exists before anything else, and every command list is created through it, so:
+//   1. D3D12CreateDevice gives the ID3D12Device
+//   2. the device vtable slot 0x60 (CreateCommandList) is patched to catch each list
+//   3. each new list's slot 0x80 (CopyTextureRegion) is patched before it is ever used
+// Nothing is guessed: the slot numbers are the canonical ones, verified earlier against
+// this engine's own handler (call [rax+0x160] = SetVertexBuffers).
+struct Guid {
+  uint32_t data1;
+  uint16_t data2;
+  uint16_t data3;
+  uint8_t data4[8];
+};
+
+constexpr uintptr_t kVtableCreateCommandList = 0x60;
+
+using FnD3D12CreateDevice = long (*)(void* adapter, uint32_t minFeatureLevel, const Guid* iid,
+                                     void** device);
+using FnCreateCommandList = long (*)(void* self, uint32_t nodeMask, uint32_t type, void* allocator,
+                                     void* initialState, const Guid* iid, void** out);
+
+FnD3D12CreateDevice g_origCreateDevice = nullptr;
+FnCreateCommandList g_origCreateCommandList = nullptr;
+std::atomic<bool> g_deviceHooked{false};
+std::atomic<bool> g_listHooked{false};
+
+void PatchCommandListCopy(void* list);
+
+long HookCreateCommandList(void* self, uint32_t nodeMask, uint32_t type, void* allocator,
+                           void* initialState, const Guid* iid, void** out) {
+  const FnCreateCommandList original = g_origCreateCommandList;
+  if (original == nullptr) return -1;
+  const long result = original(self, nodeMask, type, allocator, initialState, iid, out);
+  if (result >= 0 && out != nullptr && *out != nullptr) {
+    PatchCommandListCopy(*out);  // patched before the engine can record anything into it
+  }
+  return result;
+}
+
+// Writes slot 0x80 of a command list's vtable. The original is published first, so the hook
+// is never reachable with a null original.
+void PatchCommandListCopy(void* list) {
+  if (list == nullptr) return;
+  void** vtable = nullptr;
+  std::memcpy(&vtable, list, sizeof(vtable));
+  if (vtable == nullptr) return;
+  const uintptr_t slot = kVtableCopyTextureRegion / sizeof(void*);
+  void* existing = vtable[slot];
+  if (existing == nullptr || existing == reinterpret_cast<void*>(&HookCapture)) return;
+  const ModuleRange d3d12 = FindD3D12Range();
+  const uintptr_t value = reinterpret_cast<uintptr_t>(existing);
+  if (d3d12.start == 0 || value < d3d12.start || value >= d3d12.end) return;
+
+  g_origCopyTextureRegion = reinterpret_cast<FnCopyTextureRegion>(existing);
+  DWORD previous = 0;
+  if (VirtualProtect(&vtable[slot], sizeof(void*), PAGE_READWRITE, &previous) == 0) return;
+  vtable[slot] = reinterpret_cast<void*>(&HookCapture);
+  VirtualProtect(&vtable[slot], sizeof(void*), previous, &previous);
+  if (!g_listHooked.exchange(true, std::memory_order_acq_rel)) {
+    _MESSAGE("%s: texture content - command list 0x%llX hooked at creation (CopyTextureRegion=%p)",
+             kPluginName, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(list)),
+             existing);
+  }
+}
+
+long HookD3D12CreateDevice(void* adapter, uint32_t minFeatureLevel, const Guid* iid,
+                           void** device) {
+  const FnD3D12CreateDevice original = g_origCreateDevice;
+  if (original == nullptr) return -1;
+  const long result = original(adapter, minFeatureLevel, iid, device);
+  if (result >= 0 && device != nullptr && *device != nullptr) {
+    void** vtable = nullptr;
+    std::memcpy(&vtable, *device, sizeof(vtable));
+    if (vtable != nullptr) {
+      void* createList = vtable[kVtableCreateCommandList / sizeof(void*)];
+      const ModuleRange d3d12 = FindD3D12Range();
+      const uintptr_t value = reinterpret_cast<uintptr_t>(createList);
+      if (createList != nullptr && d3d12.start != 0 && value >= d3d12.start && value < d3d12.end) {
+        _MESSAGE("%s: texture content - device 0x%llX from D3D12CreateDevice, CreateCommandList=%p",
+                 kPluginName, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(*device)),
+                 createList);
+        if (g_origCreateCommandList == nullptr) {
+          g_origCreateCommandList = reinterpret_cast<FnCreateCommandList>(createList);
+          DWORD previous = 0;
+          if (VirtualProtect(&vtable[kVtableCreateCommandList / sizeof(void*)], sizeof(void*),
+                             PAGE_READWRITE, &previous) != 0) {
+            vtable[kVtableCreateCommandList / sizeof(void*)] =
+                reinterpret_cast<void*>(&HookCreateCommandList);
+            VirtualProtect(&vtable[kVtableCreateCommandList / sizeof(void*)], sizeof(void*),
+                           previous, &previous);
+          }
+        }
+        SetD3D12Device(reinterpret_cast<uintptr_t>(*device));
+      }
+    }
+  }
+  return result;
+}
+
+}  // namespace
+
+void InstallTextureContentAtDeviceCreation() {
+  if (g_deviceHooked.exchange(true, std::memory_order_acq_rel)) return;
+  const HMODULE d3d12 = GetModuleHandleW(L"d3d12.dll");
+  if (d3d12 == nullptr) {
+    _MESSAGE("%s: texture content - d3d12.dll not loaded yet", kPluginName);
+    return;
+  }
+  void* target = reinterpret_cast<void*>(GetProcAddress(d3d12, "D3D12CreateDevice"));
+  if (target == nullptr) {
+    _MESSAGE("%s: texture content - D3D12CreateDevice not exported", kPluginName);
+    return;
+  }
+  SafetyHookInline hook =
+      safetyhook::create_inline(target, reinterpret_cast<void*>(&HookD3D12CreateDevice));
+  if (hook) {
+    g_origCreateDevice = reinterpret_cast<FnD3D12CreateDevice>(hook.trampoline().address());
+    _MESSAGE("%s: texture content - D3D12CreateDevice hooked (%p)", kPluginName, target);
+  } else {
+    _MESSAGE("%s: texture content - D3D12CreateDevice hook failed", kPluginName);
+  }
 }
 
 void InstallTextureContentHook() {

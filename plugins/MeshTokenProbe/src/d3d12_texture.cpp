@@ -215,6 +215,10 @@ bool IsKnownTexture(uintptr_t resource, uint32_t* width, uint32_t* height, uint3
   return false;
 }
 
+uintptr_t D3D12Device() {
+  return g_d3dDevice.load(std::memory_order_acquire);
+}
+
 uint32_t TextureInventoryCount() {
   return g_textureCount.load(std::memory_order_acquire);
 }

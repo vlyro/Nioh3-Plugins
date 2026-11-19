@@ -257,40 +257,104 @@ void EnsureTextureContentSet() {
 
 void InstallTextureContentHook() {
   if (g_installed.load(std::memory_order_acquire)) return;
-  void* commandList = g_commandList.load(std::memory_order_acquire);
-  if (commandList == nullptr) return;
+  const uintptr_t device = D3D12Device();
+  if (device == 0) return;
   if (!g_installed.exchange(true, std::memory_order_acq_rel)) {
     try {
+      struct Guid {
+        uint32_t data1;
+        uint16_t data2;
+        uint16_t data3;
+        uint8_t data4[8];
+      };
+      // {6102DEE4-AF59-4B09-BE09-3D1766F95187}
+      const Guid iidAllocator = {0x6102DEE4, 0xAF59, 0x4B09,
+                                 {0xBE, 0x09, 0x3D, 0x17, 0x66, 0xF9, 0x51, 0x87}};
+      // {5B160D0F-AC1B-4185-8B48-BAE42DB4B2B0}
+      const Guid iidList = {0x5B160D0F, 0xAC1B, 0x4185,
+                            {0x8B, 0x48, 0xBA, 0xE4, 0x2D, 0xB4, 0xB2, 0xB0}};
+      using FnCreateAllocator = long (*)(void* self, uint32_t type, const Guid* iid, void** out);
+      using FnCreateList = long (*)(void* self, uint32_t nodeMask, uint32_t type, void* allocator,
+                                    void* initialState, const Guid* iid, void** out);
+
+      void** deviceVtable = nullptr;
+      std::memcpy(&deviceVtable, reinterpret_cast<const void*>(device), sizeof(deviceVtable));
+      if (deviceVtable == nullptr) {
+        _MESSAGE("%s: texture content - device has no vtable", kPluginName);
+        return;
+      }
+      FnCreateAllocator createAllocator = nullptr;
+      FnCreateList createList = nullptr;
+      std::memcpy(&createAllocator, reinterpret_cast<const uint8_t*>(deviceVtable) + 0x48,
+                  sizeof(createAllocator));
+      std::memcpy(&createList, reinterpret_cast<const uint8_t*>(deviceVtable) + 0x60,
+                  sizeof(createList));
+      if (createAllocator == nullptr || createList == nullptr) {
+        _MESSAGE("%s: texture content - device vtable slots missing", kPluginName);
+        return;
+      }
+
+      // A command list of our own is only a handle on the class: its vtable is the shared
+      // D3D12Core one, so patching that slot covers every command list of the same class -
+      // including the engine's, whose pointer we could not locate in the replay context
+      // (ctx+0x580 turned out not to be a vtable object at all).
+      void* allocator = nullptr;
+      if (createAllocator(reinterpret_cast<void*>(device), 0 /* DIRECT */, &iidAllocator,
+                          &allocator) < 0 || allocator == nullptr) {
+        _MESSAGE("%s: texture content - could not create a command allocator", kPluginName);
+        return;
+      }
+      void* list = nullptr;
+      const long result = createList(reinterpret_cast<void*>(device), 0, 0 /* DIRECT */, allocator,
+                                     nullptr, &iidList, &list);
+      if (result < 0 || list == nullptr) {
+        _MESSAGE("%s: texture content - could not create a command list (0x%08lX)", kPluginName,
+                 static_cast<unsigned long>(result));
+        return;
+      }
+
       void** vtable = nullptr;
-      std::memcpy(&vtable, commandList, sizeof(vtable));
-      if (vtable == nullptr) {
-        _MESSAGE("%s: texture content - command list has no vtable", kPluginName);
-        return;
-      }
+      std::memcpy(&vtable, list, sizeof(vtable));
       const uintptr_t slot = kVtableCopyTextureRegion / sizeof(void*);
-      void* original = vtable[slot];
-      if (original == nullptr) {
-        _MESSAGE("%s: texture content - vtable slot 0x%llX is empty", kPluginName,
-                 static_cast<unsigned long long>(kVtableCopyTextureRegion));
+      if (vtable == nullptr || vtable[slot] == nullptr) {
+        _MESSAGE("%s: texture content - command list has no CopyTextureRegion", kPluginName);
         return;
       }
-      _MESSAGE("%s: texture content - commandList=0x%llX vtable=0x%llX slot=0x%llX original=%p",
-               kPluginName, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(commandList)),
+      void* original = vtable[slot];
+      _MESSAGE("%s: texture content - list=0x%llX vtable=0x%llX slot=0x%llX original=%p",
+               kPluginName, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(list)),
                static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(vtable)),
                static_cast<unsigned long long>(kVtableCopyTextureRegion), original);
 
-      // Publish the original first: the store below is what makes the hook reachable, and
-      // it must never be reachable with a null original.
+      // The original is published before the slot is overwritten: the store below is what
+      // makes the hook reachable, so it must never be reachable with a null original.
       g_origCopyTextureRegion = reinterpret_cast<FnCopyTextureRegion>(original);
 
       DWORD previous = 0;
       if (VirtualProtect(&vtable[slot], sizeof(void*), PAGE_READWRITE, &previous) == 0) {
-        _MESSAGE("%s: texture content - vtable is not writable (%lu)", kPluginName, GetLastError());
+        _MESSAGE("%s: texture content - vtable not writable (%lu)", kPluginName, GetLastError());
         return;
       }
       vtable[slot] = reinterpret_cast<void*>(&HookCapture);
       VirtualProtect(&vtable[slot], sizeof(void*), previous, &previous);
       _MESSAGE("%s: texture content - hook live via vtable (original %p)", kPluginName, original);
+
+      // The objects are not needed any more: the vtable lives in D3D12Core's read-only data,
+      // so it stays valid after the instances go away.
+      using FnRelease = unsigned long (*)(void* self);
+      FnRelease release = nullptr;
+      std::memcpy(&release, reinterpret_cast<const uint8_t*>(vtable) + 0x10, sizeof(release));
+      if (release != nullptr) {
+        release(list);
+        void** allocatorVtable = nullptr;
+        std::memcpy(&allocatorVtable, allocator, sizeof(allocatorVtable));
+        FnRelease releaseAllocator = nullptr;
+        if (allocatorVtable != nullptr) {
+          std::memcpy(&releaseAllocator, reinterpret_cast<const uint8_t*>(allocatorVtable) + 0x10,
+                      sizeof(releaseAllocator));
+        }
+        if (releaseAllocator != nullptr) releaseAllocator(allocator);
+      }
     } catch (...) {
       _MESSAGE("%s: texture content - install raised", kPluginName);
     }

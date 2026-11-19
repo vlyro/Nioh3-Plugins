@@ -44,6 +44,7 @@
 #include "draw_table.h"
 #include "ktgl_views.h"
 #include "mesh_mods.h"
+#include "mesh_walk.h"
 #include "own_mesh.h"
 #include "texture_content.h"
 #include "tokens.h"
@@ -58,6 +59,8 @@ std::thread g_worker;
 void WorkerThread() {
   try {
     bool wasDown = false;
+    bool wasWalkDown = false;
+    bool wasDumpDown = false;
     ULONGLONG lastDump = GetTickCount64();
     while (g_running.load(std::memory_order_relaxed)) {
       Sleep(50);
@@ -65,6 +68,26 @@ void WorkerThread() {
       const bool down = (GetAsyncKeyState(g_config.hotkey) & 0x8000) != 0;
       if (down && !wasDown) g_dumpRequested.store(true, std::memory_order_relaxed);
       wasDown = down;
+
+      // F8 hides the next candidate mesh, F7 writes the hidden one out with a ready .ini.
+      const bool walkDown = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
+      if (walkDown && !wasWalkDown) {
+        try {
+          MeshWalkStep();
+        } catch (...) {
+          _MESSAGE("%s: walk failed", kPluginName);
+        }
+      }
+      wasWalkDown = walkDown;
+      const bool dumpDown = (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
+      if (dumpDown && !wasDumpDown) {
+        try {
+          MeshWalkDump();
+        } catch (...) {
+          _MESSAGE("%s: dump failed", kPluginName);
+        }
+      }
+      wasDumpDown = dumpDown;
 
       const ULONGLONG now = GetTickCount64();
       const bool manual = g_dumpRequested.exchange(false, std::memory_order_relaxed);
@@ -74,6 +97,7 @@ void WorkerThread() {
         try {
           PollMeshMods(true);
           LogMeshMods();
+          MeshWalkLog();
         } catch (...) {
           _MESSAGE("%s: Mesh_Mods reload failed", kPluginName);
         }

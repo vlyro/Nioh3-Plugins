@@ -446,25 +446,91 @@ long HookD3D12CreateDevice(void* adapter, uint32_t minFeatureLevel, const Guid* 
 
 }  // namespace
 
-void InstallTextureContentAtDeviceCreation() {
-  if (g_deviceHooked.exchange(true, std::memory_order_acq_rel)) return;
-  const HMODULE d3d12 = GetModuleHandleW(L"d3d12.dll");
-  if (d3d12 == nullptr) {
-    _MESSAGE("%s: texture content - d3d12.dll not loaded yet", kPluginName);
-    return;
-  }
-  void* target = reinterpret_cast<void*>(GetProcAddress(d3d12, "D3D12CreateDevice"));
-  if (target == nullptr) {
-    _MESSAGE("%s: texture content - D3D12CreateDevice not exported", kPluginName);
-    return;
-  }
+// Installs the device hook for one already-loaded d3d12 module. Called as soon as the
+// module exists (from the loader hook) and again from the worker as a fallback.
+bool HookD3D12Module(void* module) {
+  if (module == nullptr || g_deviceHooked.load(std::memory_order_acquire)) return false;
+  void* target = reinterpret_cast<void*>(
+      GetProcAddress(reinterpret_cast<HMODULE>(module), "D3D12CreateDevice"));
+  if (target == nullptr) return false;
+  if (g_deviceHooked.exchange(true, std::memory_order_acq_rel)) return true;
   SafetyHookInline hook =
       safetyhook::create_inline(target, reinterpret_cast<void*>(&HookD3D12CreateDevice));
   if (hook) {
     g_origCreateDevice = reinterpret_cast<FnD3D12CreateDevice>(hook.trampoline().address());
-    _MESSAGE("%s: texture content - D3D12CreateDevice hooked (%p)", kPluginName, target);
+    _MESSAGE("%s: texture content - D3D12CreateDevice hooked in 0x%llX at %p", kPluginName,
+             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(module)), target);
+    return true;
+  }
+  _MESSAGE("%s: texture content - D3D12CreateDevice hook failed", kPluginName);
+  g_deviceHooked.store(false, std::memory_order_release);
+  return false;
+}
+
+// The plugin loads before d3d12.dll, so the device hook has to be armed from the loader:
+// polling would race the game's own call to D3D12CreateDevice right after the load.
+using FnLoadLibraryExW = void* (*)(const wchar_t* name, void* file, uint32_t flags);
+using FnLoadLibraryW = void* (*)(const wchar_t* name);
+FnLoadLibraryExW g_origLoadLibraryExW = nullptr;
+FnLoadLibraryW g_origLoadLibraryW = nullptr;
+std::atomic<bool> g_loaderHooked{false};
+
+bool LooksLikeD3D12(const wchar_t* name) {
+  if (name == nullptr) return false;
+  const wchar_t* base = name;
+  for (const wchar_t* p = name; *p != 0; ++p) {
+    if (*p == L'\\' || *p == L'/') base = p + 1;
+  }
+  return _wcsicmp(base, L"d3d12.dll") == 0;
+}
+
+void* HookLoadLibraryExW(const wchar_t* name, void* file, uint32_t flags) {
+  const FnLoadLibraryExW original = g_origLoadLibraryExW;
+  if (original == nullptr) return nullptr;
+  void* module = original(name, file, flags);
+  if (module != nullptr && LooksLikeD3D12(name)) HookD3D12Module(module);
+  return module;
+}
+
+void* HookLoadLibraryW(const wchar_t* name) {
+  const FnLoadLibraryW original = g_origLoadLibraryW;
+  if (original == nullptr) return nullptr;
+  void* module = original(name);
+  if (module != nullptr && LooksLikeD3D12(name)) HookD3D12Module(module);
+  return module;
+}
+
+void InstallLoaderWatch() {
+  if (g_loaderHooked.exchange(true, std::memory_order_acq_rel)) return;
+  const HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
+  if (kernel == nullptr) return;
+  if (void* target = reinterpret_cast<void*>(GetProcAddress(kernel, "LoadLibraryExW"))) {
+    SafetyHookInline hook = safetyhook::create_inline(target,
+                                                      reinterpret_cast<void*>(&HookLoadLibraryExW));
+    if (hook) {
+      g_origLoadLibraryExW = reinterpret_cast<FnLoadLibraryExW>(hook.trampoline().address());
+      _MESSAGE("%s: texture content - LoadLibraryExW watched", kPluginName);
+    }
+  }
+  if (void* target = reinterpret_cast<void*>(GetProcAddress(kernel, "LoadLibraryW"))) {
+    SafetyHookInline hook =
+        safetyhook::create_inline(target, reinterpret_cast<void*>(&HookLoadLibraryW));
+    if (hook) {
+      g_origLoadLibraryW = reinterpret_cast<FnLoadLibraryW>(hook.trampoline().address());
+      _MESSAGE("%s: texture content - LoadLibraryW watched", kPluginName);
+    }
+  }
+}
+
+void InstallTextureContentAtDeviceCreation() {
+  InstallLoaderWatch();
+  // d3d12.dll may already be there (or the hook may have missed it): try once now, and
+  // keep trying from the worker until the device is hooked.
+  HMODULE d3d12 = GetModuleHandleW(L"d3d12.dll");
+  if (d3d12 != nullptr) {
+    HookD3D12Module(d3d12);
   } else {
-    _MESSAGE("%s: texture content - D3D12CreateDevice hook failed", kPluginName);
+    _MESSAGE("%s: texture content - d3d12.dll not loaded yet, loader is watched", kPluginName);
   }
 }
 
@@ -671,6 +737,16 @@ void HashUploadHeapTextures() {
 }
 
 }  // namespace
+
+bool D3D12DeviceHookLive() {
+  return g_deviceHooked.load(std::memory_order_acquire) && g_origCreateDevice != nullptr;
+}
+
+void RetryDeviceHook() {
+  if (D3D12DeviceHookLive()) return;
+  HMODULE d3d12 = GetModuleHandleW(L"d3d12.dll");
+  if (d3d12 != nullptr) HookD3D12Module(d3d12);
+}
 
 void LogTextureContentTable() {
   HashUploadHeapTextures();

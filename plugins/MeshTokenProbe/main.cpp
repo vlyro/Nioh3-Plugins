@@ -116,6 +116,7 @@ void WorkerThread() {
         if (g_config.textureContentHash) {
           EnsureTextureContentSet();
           InstallTextureContentHook();
+          RetryDeviceHook();
         }
         if (g_config.textureInventory) {
           LogTextureInventorySummary();

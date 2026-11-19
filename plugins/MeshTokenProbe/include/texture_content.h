@@ -30,6 +30,13 @@ void ObserveCommandListForTextures(void* commandList);
 // is live before the first texture is uploaded. Must be called from plugin init.
 void InstallTextureContentAtDeviceCreation();
 
+// True once D3D12CreateDevice is hooked. The worker keeps retrying until it is.
+bool D3D12DeviceHookLive();
+
+// One retry from the worker, in case d3d12.dll appeared without going through a watched
+// loader call.
+void RetryDeviceHook();
+
 // Rebuilds the texture pointer set the hot path probes. Call from the worker.
 void EnsureTextureContentSet();
 

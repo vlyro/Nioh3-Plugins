@@ -2,6 +2,8 @@
 
 #include <HookUtils.h>
 
+#include <cstring>
+
 #include "d3d12_texture.h"
 
 namespace {
@@ -522,7 +524,118 @@ void InstallLoaderWatch() {
   }
 }
 
+namespace {
+
+// The game does not reach d3d12.dll through LoadLibrary (its loader call never fired for
+// it), and by the time the worker retried, the device already existed. The import table,
+// however, is in the exe from the first instruction: patching the D3D12CreateDevice thunk
+// gives the device at the exact call, before any resource exists. That is the only entry
+// point that is early enough for the copy hook to see a level's texture uploads.
+FnD3D12CreateDevice g_realCreateDevice = nullptr;
+
+FnD3D12CreateDevice ResolveRealCreateDevice() {
+  if (g_realCreateDevice != nullptr) return g_realCreateDevice;
+  HMODULE d3d12 = GetModuleHandleW(L"d3d12.dll");
+  if (d3d12 == nullptr) d3d12 = LoadLibraryW(L"d3d12.dll");
+  if (d3d12 == nullptr) return nullptr;
+  g_realCreateDevice =
+      reinterpret_cast<FnD3D12CreateDevice>(GetProcAddress(d3d12, "D3D12CreateDevice"));
+  return g_realCreateDevice;
+}
+
+long HookCreateDeviceViaIat(void* adapter, uint32_t minFeatureLevel, const Guid* iid,
+                            void** device) {
+  const FnD3D12CreateDevice original = ResolveRealCreateDevice();
+  if (original == nullptr) return -1;
+  const long result = original(adapter, minFeatureLevel, iid, device);
+  if (result >= 0 && device != nullptr && *device != nullptr) {
+    // Hand it to the same code path the inline hook uses.
+    HookD3D12Module(nullptr);  // no-op, keeps the state machine honest
+    g_origCreateDevice = original;
+    void** vtable = nullptr;
+    std::memcpy(&vtable, *device, sizeof(vtable));
+    const ModuleRange d3d12 = FindD3D12Range();
+    if (vtable != nullptr) {
+      void* createList = vtable[kVtableCreateCommandList / sizeof(void*)];
+      const uintptr_t value = reinterpret_cast<uintptr_t>(createList);
+      if (createList != nullptr && d3d12.start != 0 && value >= d3d12.start && value < d3d12.end) {
+        _MESSAGE("%s: texture content - device 0x%llX via IAT, CreateCommandList=%p", kPluginName,
+                 static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(*device)), createList);
+        if (g_origCreateCommandList == nullptr) {
+          g_origCreateCommandList = reinterpret_cast<FnCreateCommandList>(createList);
+          DWORD previous = 0;
+          if (VirtualProtect(&vtable[kVtableCreateCommandList / sizeof(void*)], sizeof(void*),
+                             PAGE_READWRITE, &previous) != 0) {
+            vtable[kVtableCreateCommandList / sizeof(void*)] =
+                reinterpret_cast<void*>(&HookCreateCommandList);
+            VirtualProtect(&vtable[kVtableCreateCommandList / sizeof(void*)], sizeof(void*),
+                           previous, &previous);
+          }
+        }
+        SetD3D12Device(reinterpret_cast<uintptr_t>(*device));
+      }
+    }
+  }
+  return result;
+}
+
+// Walks the import and delay-import tables of the main module and replaces the thunk whose
+// name matches. Returns how many slots were patched.
+uint32_t PatchImportSlot(const char* functionName, void* replacement) {
+  const HMODULE exe = GetModuleHandleW(nullptr);
+  if (exe == nullptr) return 0;
+  auto* base = reinterpret_cast<uint8_t*>(exe);
+  auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+  if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+  auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+  if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+
+  uint32_t patched = 0;
+  auto patchThunks = [&](IMAGE_THUNK_DATA* original, IMAGE_THUNK_DATA* iat) {
+    if (original == nullptr || iat == nullptr) return;
+    for (; original->u1.AddressOfData != 0; ++original, ++iat) {
+      if ((original->u1.Ordinal & IMAGE_ORDINAL_FLAG) != 0) continue;
+      auto* import = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + original->u1.AddressOfData);
+      if (import == nullptr || import->Name[0] == 0) continue;
+      if (std::strcmp(reinterpret_cast<const char*>(import->Name), functionName) != 0) continue;
+      DWORD previous = 0;
+      if (VirtualProtect(&iat->u1.Function, sizeof(void*), PAGE_READWRITE, &previous) == 0) continue;
+      iat->u1.Function = reinterpret_cast<uintptr_t>(replacement);
+      VirtualProtect(&iat->u1.Function, sizeof(void*), previous, &previous);
+      ++patched;
+    }
+  };
+
+  const auto& importDir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+  if (importDir.VirtualAddress != 0) {
+    auto* descriptor = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + importDir.VirtualAddress);
+    for (; descriptor->Name != 0; ++descriptor) {
+      auto* iat = reinterpret_cast<IMAGE_THUNK_DATA*>(base + descriptor->FirstThunk);
+      auto* names = reinterpret_cast<IMAGE_THUNK_DATA*>(
+          descriptor->OriginalFirstThunk != 0 ? base + descriptor->OriginalFirstThunk : nullptr);
+      patchThunks(names, iat);
+    }
+  }
+
+  const auto& delayDir =
+      nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT];
+  if (delayDir.VirtualAddress != 0) {
+    auto* descriptor = reinterpret_cast<IMAGE_DELAYLOAD_DESCRIPTOR*>(base + delayDir.VirtualAddress);
+    for (; descriptor->DllNameRVA != 0; ++descriptor) {
+      auto* iat = reinterpret_cast<IMAGE_THUNK_DATA*>(base + descriptor->ImportAddressTableRVA);
+      auto* names = reinterpret_cast<IMAGE_THUNK_DATA*>(base + descriptor->ImportNameTableRVA);
+      patchThunks(names, iat);
+    }
+  }
+  return patched;
+}
+
+}  // namespace
+
 void InstallTextureContentAtDeviceCreation() {
+  const uint32_t patched =
+      PatchImportSlot("D3D12CreateDevice", reinterpret_cast<void*>(&HookCreateDeviceViaIat));
+  _MESSAGE("%s: texture content - D3D12CreateDevice import slots patched: %u", kPluginName, patched);
   InstallLoaderWatch();
   // d3d12.dll may already be there (or the hook may have missed it): try once now, and
   // keep trying from the worker until the device is hooked.

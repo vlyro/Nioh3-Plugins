@@ -2,6 +2,7 @@
 
 #include <safetyhook.hpp>
 
+#include "asset_index.h"
 #include "config.h"
 #include "d3d12_texture.h"
 #include "draw_table.h"
@@ -186,6 +187,9 @@ void HookDraw(void* ctx, void** stream) {
 }
 
 void HookDrawIndexed(void* ctx, void** stream) {
+  // A hotkey asks for a texture hash to be resolved; the engine's asset lookups must run
+  // on this thread, so the request is serviced here.
+  RunPendingAssetLookup();
   if (g_config.enabled && g_config.probeIndexed) {
     try {
       const uint32_t* payload = reinterpret_cast<const uint32_t*>(*stream);

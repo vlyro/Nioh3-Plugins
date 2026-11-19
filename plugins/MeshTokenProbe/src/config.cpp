@@ -186,6 +186,28 @@ void LoadConfig(const char* pluginsDirectory) {
     g_config.textureInventory =
         GetPrivateProfileIntA(kConfigSection, "TextureInventory", 1, iniPath.c_str()) != 0;
 
+    // TextureHashes=0x4DCA9955,0xB18E6DC7 - the assets to resolve on the hotkey.
+    g_config.textureHashes.clear();
+    char hashes[512] = {};
+    GetPrivateProfileStringA(kConfigSection, "TextureHashes", "", hashes, sizeof(hashes),
+                             iniPath.c_str());
+    std::string token;
+    for (const char ch : std::string(hashes)) {
+      if (ch == ',' || ch == ';' || ch == ' ') {
+        if (!token.empty()) {
+          const auto value = ParseNumber(token);
+          if (value != 0) g_config.textureHashes.push_back(static_cast<uint32_t>(value));
+          token.clear();
+        }
+      } else {
+        token.push_back(ch);
+      }
+    }
+    if (!token.empty()) {
+      const auto value = ParseNumber(token);
+      if (value != 0) g_config.textureHashes.push_back(static_cast<uint32_t>(value));
+    }
+
     char hotkey[64] = {};
     GetPrivateProfileStringA(kConfigSection, "Hotkey", "F9", hotkey, sizeof(hotkey), iniPath.c_str());
     g_config.hotkey = ParseHotkey(hotkey);

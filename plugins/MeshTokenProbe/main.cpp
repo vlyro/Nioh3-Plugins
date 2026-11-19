@@ -37,6 +37,7 @@
 
 #include <thread>
 
+#include "asset_index.h"
 #include "config.h"
 #include "d3d12_texture.h"
 #include "draw_table.h"
@@ -118,6 +119,10 @@ void WorkerThread() {
       } catch (...) {
         _MESSAGE("%s: texture inventory failed", kPluginName);
       }
+
+      // Resolving a texture hash runs engine lookups, so it is handed to the replay
+      // thread: this only marks the request.
+      if (manual && !g_config.textureHashes.empty()) RequestAssetLookup();
     }
   } catch (const std::exception& exception) {
     _MESSAGE("%s: worker stopped: %s", kPluginName, exception.what());
@@ -140,6 +145,7 @@ extern "C" __declspec(dllexport) bool nioh3_plugin_initialize(
       return true;
     }
     InstallBufferHooks();
+    InstallAssetIndex();
     InstallKtglViews();
     if (!InstallTokenHooks()) return false;
 

@@ -45,6 +45,11 @@ struct Config {
   // Diagnostic: record every 2D texture the engine creates and list them on the hotkey.
   // This is the input for texture replacement, which needs the resource behind a texture.
   bool textureInventory = true;
+
+  // Texture assets to resolve on the hotkey (TextureHashes=0x4DCA9955,...). The engine's
+  // own asset lookup turns each into the object it created, and from there into the
+  // ID3D12Resource that the replacement would write into.
+  std::vector<uint32_t> textureHashes;
 };
 
 struct SkipRule {

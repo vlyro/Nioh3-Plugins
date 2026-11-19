@@ -1,5 +1,7 @@
 #include "descriptor_probe.h"
 
+#include <HookUtils.h>
+
 #include "d3d12_texture.h"
 
 namespace {
@@ -208,27 +210,137 @@ void HookSetGraphicsRootDescriptorTable(void* self, uint32_t rootParameterIndex,
 // Measured with CE on a live process: the original SetGraphicsRootDescriptorTable address
 // appears at four places, three of them vtables inside D3D12Core. So instead of guessing at
 // table shapes, this scans for the address itself and patches every slot that holds it.
-uint32_t PatchEverySlotHolding(uintptr_t functionValue, void* replacement, uintptr_t from,
-                               uintptr_t to) {
-  if (functionValue == 0) return 0;
+// Finds the sibling command list tables structurally instead of by scanning for a function
+// address: every table whose 0x68 slot holds the same DrawIndexedInstanced and whose
+// 0x158/0x160 slots are D3D12Core code is a command list interface. Scanning for the address
+// of an already-patched slot is what went wrong before - it can find our own hooks.
+uint32_t PatchSiblingTables(uintptr_t d3d12Start, uintptr_t d3d12End, uintptr_t drawIndexed,
+                            uintptr_t heapsOriginal, uintptr_t tableOriginal) {
+  if (drawIndexed == 0) return 0;
   uint32_t patched = 0;
-  for (uintptr_t address = from; address + sizeof(void*) <= to; address += sizeof(void*)) {
+  for (uintptr_t address = d3d12Start; address + sizeof(void*) <= d3d12End; address += sizeof(void*)) {
     uintptr_t value = 0;
     std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(value));
-    if (value != functionValue) continue;
-    DWORD previous = 0;
-    if (VirtualProtect(reinterpret_cast<void*>(address), sizeof(void*), PAGE_READWRITE,
-                       &previous) == 0) {
-      continue;
+    if (value != drawIndexed) continue;
+    if (address < 0x68) continue;
+    const uintptr_t table = address - 0x68;
+    // 0x158 (IASetIndexBuffer) and 0x160 (IASetVertexBuffers) must both be D3D12Core code.
+    bool plausible = true;
+    for (const uintptr_t slot : {uintptr_t{0x158}, uintptr_t{0x160}}) {
+      uintptr_t fn = 0;
+      std::memcpy(&fn, reinterpret_cast<const void*>(table + slot), sizeof(fn));
+      if (fn < d3d12Start || fn >= d3d12End) {
+        plausible = false;
+        break;
+      }
     }
-    *reinterpret_cast<void**>(address) = replacement;
-    VirtualProtect(reinterpret_cast<void*>(address), sizeof(void*), previous, &previous);
-    ++patched;
-    _MESSAGE("%s: descriptor probe - slot at 0x%llX patched (table 0x%llX)", kPluginName,
-             static_cast<unsigned long long>(address),
-             static_cast<unsigned long long>(address - kVtableSetGraphicsRootDescriptorTable));
+    if (!plausible) continue;
+
+    auto patchOne = [&](uintptr_t slotOffset, uintptr_t original, void* replacement,
+                        const char* name) {
+      void* current = *reinterpret_cast<void**>(table + slotOffset);
+      const uintptr_t currentValue = reinterpret_cast<uintptr_t>(current);
+      // Either it still holds the D3D12 original, or an earlier build left its own hook
+      // there. Anything else is not a command list table.
+      const bool holdsOriginal = original != 0 && currentValue == original;
+      const bool holdsOurCode = currentValue >= d3d12End;  // outside D3D12Core
+      if (!holdsOriginal && !holdsOurCode) return;
+      DWORD previous = 0;
+      if (VirtualProtect(reinterpret_cast<void*>(table + slotOffset), sizeof(void*),
+                         PAGE_READWRITE, &previous) == 0) {
+        return;
+      }
+      *reinterpret_cast<void**>(table + slotOffset) = replacement;
+      VirtualProtect(reinterpret_cast<void*>(table + slotOffset), sizeof(void*), previous,
+                     &previous);
+      ++patched;
+      _MESSAGE("%s: descriptor probe - table 0x%llX %s 0x%llX -> %p (was %p)", kPluginName,
+               static_cast<unsigned long long>(table), name,
+               static_cast<unsigned long long>(slotOffset), replacement, current);
+    };
+    patchOne(kVtableSetDescriptorHeaps, heapsOriginal,
+             reinterpret_cast<void*>(&HookSetDescriptorHeaps), "0xE0");
+    patchOne(kVtableSetGraphicsRootDescriptorTable, tableOriginal,
+             reinterpret_cast<void*>(&HookSetGraphicsRootDescriptorTable), "0x100");
   }
   return patched;
+}
+
+}  // namespace
+
+namespace {
+
+// Signature scan for the engine's own binding code.
+//
+// Fighting over D3D12's vtables did not work out: the hooks are provably in every command
+// list table and are still never called, so whatever the renderer calls is not reached that
+// way. The call sites themselves are visible as bytes though, and a signature is what this
+// codebase uses everywhere else - so the engine functions that issue these calls are located
+// here and reported, ready to be hooked directly.
+//
+// A call site only counts when the same function also calls slot 0x160 (IASetVertexBuffers)
+// within a short window: that is what makes it a command-list recording function rather than
+// one of the many other interfaces that happen to use offset 0x100.
+struct BindSites {
+  uint32_t callSites = 0;
+  uint32_t candidates = 0;
+};
+
+bool ByteIsSimpleCall(uintptr_t address, uintptr_t functionStart, uintptr_t functionEnd) {
+  return address >= functionStart && address < functionEnd;
+}
+
+BindSites ScanEngineBindSites() {
+  BindSites result;
+  const HMODULE module = GetModuleHandleW(nullptr);
+  if (module == nullptr) return result;
+  const auto text = HookUtils::GetModuleTextSectionRange(module);
+  if (!text.has_value()) return result;
+
+  const auto* bytes = reinterpret_cast<const uint8_t*>(text->start);
+  const size_t size = text->size;
+  // call qword ptr [rax+0x100]  /  [rcx+0x100]  /  [rdx+0x100]
+  const uint8_t kSlot100[][6] = {{0xFF, 0x90, 0x00, 0x01, 0x00, 0x00},
+                                 {0xFF, 0x91, 0x00, 0x01, 0x00, 0x00},
+                                 {0xFF, 0x92, 0x00, 0x01, 0x00, 0x00}};
+  const uint8_t kSlot160[][6] = {{0xFF, 0x90, 0x60, 0x01, 0x00, 0x00},
+                                 {0xFF, 0x91, 0x60, 0x01, 0x00, 0x00},
+                                 {0xFF, 0x92, 0x60, 0x01, 0x00, 0x00}};
+
+  for (size_t offset = 0; offset + 6 <= size; ++offset) {
+    bool isTable = false;
+    for (const auto& pattern : kSlot100) {
+      if (std::memcmp(bytes + offset, pattern, 6) == 0) {
+        isTable = true;
+        break;
+      }
+    }
+    if (!isTable) continue;
+    ++result.callSites;
+
+    // Look for the vertex-buffer call nearby, in either direction.
+    const size_t window = 0x800;
+    const size_t from = offset > window ? offset - window : 0;
+    const size_t to = (offset + window < size) ? offset + window : size - 6;
+    bool foundVertexBuffers = false;
+    for (size_t probe = from; probe <= to; ++probe) {
+      for (const auto& pattern : kSlot160) {
+        if (std::memcmp(bytes + probe, pattern, 6) == 0) {
+          foundVertexBuffers = true;
+          break;
+        }
+      }
+      if (foundVertexBuffers) break;
+    }
+    if (!foundVertexBuffers) continue;
+    ++result.candidates;
+    if (result.candidates <= 12) {
+      _MESSAGE("%s: bind site candidate at rva 0x%llX (module+0x%llX)", kPluginName,
+               static_cast<unsigned long long>(text->start + offset - reinterpret_cast<uintptr_t>(module)),
+               static_cast<unsigned long long>(text->start + offset));
+    }
+  }
+  return result;
 }
 
 }  // namespace
@@ -261,23 +373,22 @@ void PatchDescriptorProbe(void** vtable, uintptr_t d3d12Start, uintptr_t d3d12En
   patch(kVtableSetGraphicsRootDescriptorTable,
         reinterpret_cast<void*>(&HookSetGraphicsRootDescriptorTable),
         reinterpret_cast<void**>(&g_origSetGraphicsRootDescriptorTable));
-  // Patch every table that holds the same SetGraphicsRootDescriptorTable implementation -
-  // the base interface and its revisions are separate tables.
-  if (g_origSetGraphicsRootDescriptorTable != nullptr) {
-    const uint32_t extra = PatchEverySlotHolding(
-        reinterpret_cast<uintptr_t>(g_origSetGraphicsRootDescriptorTable),
-        reinterpret_cast<void*>(&HookSetGraphicsRootDescriptorTable), d3d12Start, d3d12End);
-    _MESSAGE("%s: descriptor probe - 0x100 slot also patched in %u extra tables", kPluginName,
-             extra);
-  }
-  if (g_origSetDescriptorHeaps != nullptr) {
-    const uint32_t extra =
-        PatchEverySlotHolding(reinterpret_cast<uintptr_t>(g_origSetDescriptorHeaps),
-                              reinterpret_cast<void*>(&HookSetDescriptorHeaps), d3d12Start,
-                              d3d12End);
-    _MESSAGE("%s: descriptor probe - 0xE0 slot also patched in %u extra tables", kPluginName,
-             extra);
-  }
+  // The command list interface and its 1..8 revisions are separate vtables. They are found
+  // structurally, anchored on the DrawIndexedInstanced slot that is never patched.
+  uintptr_t drawIndexed = 0;
+  std::memcpy(&drawIndexed, &vtable[0x68 / sizeof(void*)], sizeof(drawIndexed));
+  const uint32_t total =
+      PatchSiblingTables(d3d12Start, d3d12End, drawIndexed,
+                         reinterpret_cast<uintptr_t>(g_origSetDescriptorHeaps),
+                         reinterpret_cast<uintptr_t>(g_origSetGraphicsRootDescriptorTable));
+  _MESSAGE("%s: descriptor probe - %u sibling slots patched (anchor DrawIndexedInstanced=%p)",
+           kPluginName, total, reinterpret_cast<void*>(drawIndexed));
+
+  // Signature pass over the engine's own code: where the renderer really issues these calls.
+  const BindSites sites = ScanEngineBindSites();
+  _MESSAGE("%s: descriptor probe - engine scan: %u call sites to slot 0x100, %u in command-list "
+           "recording functions",
+           kPluginName, sites.callSites, sites.candidates);
 }
 
 void LogDescriptorProbe() {

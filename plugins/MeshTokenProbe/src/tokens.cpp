@@ -8,6 +8,7 @@
 #include "draw_table.h"
 #include "ktgl_views.h"
 #include "replacement.h"
+#include "texture_content.h"
 
 namespace {
 
@@ -103,6 +104,13 @@ void MarkerWideBody(void** stream, uint32_t op, std::atomic<uint64_t>& counter) 
 // [payload+8] (low dword) and [payload+12] (high dword) and compares it with
 // ctx->vb[(hdr>>16)&0x1F] at +260h.
 void HookSetVertexBuffer(void* ctx, void** stream) {
+  // The replay context holds the command list; its CopyTextureRegion is where a texture's
+  // uploaded bytes become visible (see texture_content.h). One atomic read after the first.
+  try {
+    ObserveCommandListForTextures(*reinterpret_cast<void**>(static_cast<uint8_t*>(ctx) +
+                                                            kCtxCommandList));
+  } catch (...) {
+  }
   if ((g_config.replaceEnabled || g_ownActive.load(std::memory_order_acquire)) &&
       g_config.ownSwapVb) {
     try {

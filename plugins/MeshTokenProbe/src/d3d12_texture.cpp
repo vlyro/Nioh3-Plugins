@@ -199,6 +199,22 @@ bool TextureInventoryInstalled() {
   return g_hookCreateCommitted ? true : false;
 }
 
+bool IsKnownTexture(uintptr_t resource, uint32_t* width, uint32_t* height, uint32_t* mips,
+                    uint32_t* format) {
+  if (resource == 0) return false;
+  const uint32_t count = g_textureCount.load(std::memory_order_acquire);
+  for (uint32_t i = 0; i < count; ++i) {
+    const TextureRecord& record = g_textures[i];
+    if (reinterpret_cast<uintptr_t>(record.resource) != resource) continue;
+    if (width) *width = static_cast<uint32_t>(record.width);
+    if (height) *height = record.height;
+    if (mips) *mips = record.mips;
+    if (format) *format = record.format;
+    return true;
+  }
+  return false;
+}
+
 void LogTextureInventorySummary() {
   _MESSAGE("%s: texture inventory - %u recorded, %u 2D created, %u other resources%s", kPluginName,
            g_textureCount.load(std::memory_order_acquire),

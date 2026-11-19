@@ -43,6 +43,7 @@
 #include "draw_table.h"
 #include "ktgl_views.h"
 #include "own_mesh.h"
+#include "texture_content.h"
 #include "tokens.h"
 
 namespace {
@@ -112,7 +113,10 @@ void WorkerThread() {
         MaybeInstallTextureInventory();
         if (g_config.textureInventory) {
           LogTextureInventorySummary();
-          if (manual) LogTextureInventory();
+          if (manual) {
+            LogTextureInventory();
+            LogTextureContentTable();
+          }
         }
       } catch (const std::exception& exception) {
         _MESSAGE("%s: texture inventory failed: %s", kPluginName, exception.what());

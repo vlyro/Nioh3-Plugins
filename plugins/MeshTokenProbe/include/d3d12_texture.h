@@ -29,6 +29,11 @@ void MaybeInstallTextureInventory();
 // created before this point are not recorded).
 bool TextureInventoryInstalled();
 
+// Looks a recorded texture up by its ID3D12Resource. Used to decide whether a
+// CopyTextureRegion destination is a texture worth hashing.
+bool IsKnownTexture(uintptr_t resource, uint32_t* width, uint32_t* height, uint32_t* mips,
+                    uint32_t* format);
+
 // One line: how many 2D textures were recorded / created in total.
 void LogTextureInventorySummary();
 

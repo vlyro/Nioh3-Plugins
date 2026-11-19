@@ -45,7 +45,7 @@ std::atomic<bool> g_pending{false};
 // hash -> asset handler, filled by the RegisterAssetHandler hook. A hash always lands in
 // the same slot, so two threads writing the same hash write the same value and no lock is
 // needed; the reader treats "the slot still holds my hash" as valid.
-constexpr uint32_t kHandlerSlots = 4096;
+constexpr uint32_t kHandlerSlots = 16384;  // 4x the assets a level registers, so probing is short
 struct HandlerEntry {
   std::atomic<uint32_t> hash{0};
   std::atomic<uintptr_t> handler{0};
@@ -117,16 +117,32 @@ void ReportD3D12Pointers(const char* label, uintptr_t object, size_t span) {
   }
 }
 
+// Linear probing. Plain 'hash % slots' silently dropped an entry whenever two hashes
+// landed in the same slot, and with 2158 registrations in 4096 slots that was most of them
+// (the log showed 2158 handlers seen but none of the requested hashes found).
+HandlerEntry* SlotFor(uint32_t hash, bool forInsert) {
+  uint32_t slot = hash % kHandlerSlots;
+  for (uint32_t probe = 0; probe < 32; ++probe) {
+    HandlerEntry& entry = g_handlers[slot];
+    const uint32_t stored = entry.hash.load(std::memory_order_acquire);
+    if (stored == hash) return &entry;
+    if (stored == 0 && forInsert) return &entry;
+    if (stored == 0) return nullptr;
+    slot = (slot + 1) % kHandlerSlots;
+  }
+  return nullptr;
+}
+
 uint64_t HandlerTick(uint32_t hash) {
-  HandlerEntry& entry = g_handlers[hash % kHandlerSlots];
-  if (entry.hash.load(std::memory_order_acquire) != hash) return 0;
-  return entry.tick.load(std::memory_order_acquire);
+  HandlerEntry* entry = SlotFor(hash, false);
+  if (entry == nullptr) return 0;
+  return entry->tick.load(std::memory_order_acquire);
 }
 
 uintptr_t FindHandler(uint32_t hash) {
-  HandlerEntry& entry = g_handlers[hash % kHandlerSlots];
-  if (entry.hash.load(std::memory_order_acquire) != hash) return 0;
-  return entry.handler.load(std::memory_order_acquire);
+  HandlerEntry* entry = SlotFor(hash, false);
+  if (entry == nullptr) return 0;
+  return entry->handler.load(std::memory_order_acquire);
 }
 
 bool HookRegisterAssetHandler(void* archiveManager, uint32_t assetHash, void* assetHandler) {
@@ -134,11 +150,13 @@ bool HookRegisterAssetHandler(void* archiveManager, uint32_t assetHash, void* as
     g_archiveManager.store(reinterpret_cast<uintptr_t>(archiveManager), std::memory_order_release);
   }
   if (assetHash != 0 && assetHandler != nullptr) {
-    HandlerEntry& entry = g_handlers[assetHash % kHandlerSlots];
-    entry.handler.store(reinterpret_cast<uintptr_t>(assetHandler), std::memory_order_release);
-    entry.tick.store(GetTickCount64(), std::memory_order_release);
-    entry.hash.store(assetHash, std::memory_order_release);
-    g_handlerCount.fetch_add(1, std::memory_order_relaxed);
+    HandlerEntry* entry = SlotFor(assetHash, true);
+    if (entry != nullptr) {
+      entry->handler.store(reinterpret_cast<uintptr_t>(assetHandler), std::memory_order_release);
+      entry->tick.store(GetTickCount64(), std::memory_order_release);
+      entry->hash.store(assetHash, std::memory_order_release);
+      g_handlerCount.fetch_add(1, std::memory_order_relaxed);
+    }
   }
   return g_origRegisterAssetHandler(archiveManager, assetHash, assetHandler);
 }
@@ -198,10 +216,15 @@ void RunPendingAssetLookup() {
       // texture after the registration tick is the one belonging to this hash.
       const uint64_t registered = HandlerTick(hash);
       uint32_t shown = 0;
-      for (uint32_t i = 0; i < TextureInventoryCount() && shown < 6; ++i) {
+      if (registered == 0) {
+        _MESSAGE("%s: pair 0x%08X - no registration seen (hook installed after it loaded?)",
+                 kPluginName, hash);
+      }
+      for (uint32_t i = 0; i < TextureInventoryCount() && shown < 10; ++i) {
         TextureInfo info;
         if (!GetTextureInfo(i, &info)) continue;
-        if (info.tick + 4000 < registered || info.tick > registered + 4000) continue;
+        if (registered == 0) continue;
+        if (info.tick + 2000 < registered || info.tick > registered + 20000) continue;
         _MESSAGE("%s: pair 0x%08X (asset at t=%llu) -> tex %u 0x%llX %ux%u fmt %u mips %u t=%llu dt=%lld",
                  kPluginName, hash, static_cast<unsigned long long>(registered), i,
                  static_cast<unsigned long long>(info.resource), info.width, info.height,

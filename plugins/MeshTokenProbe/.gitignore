@@ -4,3 +4,4 @@ _g1m_export/
 _orig_export/
 _tex_export/
 *.bin
+_verify_export/

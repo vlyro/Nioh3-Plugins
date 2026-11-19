@@ -1,0 +1,6 @@
+# Working directories: exported geometry/textures and the raw .bin payloads the
+# plugin loads at run time. All of it is regenerated from the game assets.
+_g1m_export/
+_orig_export/
+_tex_export/
+*.bin

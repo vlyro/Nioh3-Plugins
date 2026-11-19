@@ -919,11 +919,11 @@ void HashUploadHeapTextures() {
   for (uint32_t i = 0; i < total; ++i) {
     TextureInfo info;
     if (!GetTextureInfo(i, &info)) continue;
-    // Every texture is tried, not only the UPLOAD-heap ones: the engine fills most of them
-    // with resource-to-resource copies and only eight buffer uploads were ever seen, which
-    // fits a custom heap the CPU writes into directly. Map reports whether that is the case
-    // (it fails for a resource that is not CPU visible).
-    if (info.resource == 0) continue;
+    // Only UPLOAD-heap textures are mapped. Trying every texture was measured: a
+    // DEFAULT-heap resource returns E_INVALIDARG (0x80070057) for Map, and some placed
+    // resources in the inventory were already released, so dereferencing them raised inside
+    // this loop and aborted the whole dump.
+    if (info.heapType != 2 || info.resource == 0) continue;  // 2 = D3D12_HEAP_TYPE_UPLOAD
     ++upload;
     if (AlreadyRecorded(info.resource)) continue;
     if (BlockBytesForFormat(info.format) == 0) continue;

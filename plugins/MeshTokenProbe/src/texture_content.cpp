@@ -64,7 +64,7 @@ std::atomic<void*> g_commandList{nullptr};
 
 // Set of texture resources, so the hot path is one probe instead of a scan plus two
 // VirtualQuery calls. Rebuilt by the worker whenever the inventory grew.
-constexpr uint32_t kSetSlots = 8192;  // power of two, > 2x the expected texture count
+constexpr uint32_t kSetSlots = 65536;  // power of two; 8192 lost 22 of 3203 textures to probe depth
 std::atomic<uintptr_t> g_textureSet[kSetSlots];
 std::atomic<uint32_t> g_setBuiltCount{0xFFFFFFFFu};
 
@@ -181,7 +181,7 @@ bool CanReadKernel(uintptr_t address, size_t size) {
 bool InTextureSet(uintptr_t resource) {
   if (resource == 0) return false;
   uint32_t slot = static_cast<uint32_t>((resource >> 4) & (kSetSlots - 1));
-  for (uint32_t probe = 0; probe < 8; ++probe) {
+  for (uint32_t probe = 0; probe < 64; ++probe) {
     const uintptr_t value = g_textureSet[slot].load(std::memory_order_acquire);
     if (value == resource) return true;
     if (value == 0) return false;
@@ -392,13 +392,21 @@ void EnsureTextureContentSet() {
     uintptr_t resource = 0;
     if (!GetTextureResource(i, &resource) || resource == 0) continue;
     uint32_t slot = static_cast<uint32_t>((resource >> 4) & (kSetSlots - 1));
-    for (uint32_t probe = 0; probe < 8; ++probe) {
+    bool placed = false;
+    for (uint32_t probe = 0; probe < 64; ++probe) {
       if (g_textureSet[slot].load(std::memory_order_relaxed) == 0) {
         g_textureSet[slot].store(resource, std::memory_order_release);
         ++inserted;
+        placed = true;
         break;
       }
       slot = (slot + 1) & (kSetSlots - 1);
+    }
+    if (!placed) {
+      // Never silent: a texture missing from the set is a texture whose copies are never
+      // inspected, which is exactly the kind of gap that hides the one we are looking for.
+      _MESSAGE("%s: texture content - set is full, 0x%llX not inserted", kPluginName,
+               static_cast<unsigned long long>(resource));
     }
   }
   g_setBuiltCount.store(known, std::memory_order_release);

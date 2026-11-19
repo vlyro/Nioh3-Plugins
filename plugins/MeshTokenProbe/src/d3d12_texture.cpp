@@ -219,6 +219,24 @@ void LogTextureInventory() {
   }
 }
 
+void RecordTextureResource(void* resource, const void* resourceDesc, uint32_t heapType) {
+  if (resource == nullptr || resourceDesc == nullptr) return;
+  const auto* desc = static_cast<const ResourceDesc*>(resourceDesc);
+  if (desc->dimension != kDimensionTexture2D && desc->dimension != kDimensionTexture1D) return;
+  const uint32_t index = g_textureCount.load(std::memory_order_relaxed);
+  if (index >= kMaxRecords) return;
+  TextureRecord& record = g_textures[index];
+  record.resource = resource;
+  record.width = desc->width;
+  record.height = desc->height;
+  record.format = desc->format;
+  record.mips = desc->mipLevels;
+  record.arraySize = desc->depthOrArraySize;
+  record.heapType = heapType;
+  record.tick = GetTickCount64();
+  g_textureCount.store(index + 1, std::memory_order_release);
+}
+
 bool TextureInventoryInstalled() {
   return g_hookCreateCommitted ? true : false;
 }

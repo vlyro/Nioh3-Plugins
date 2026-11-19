@@ -78,6 +78,26 @@ std::atomic<uint32_t> g_inSetType1{0};
 std::atomic<uint32_t> g_inSetSub0{0};
 std::atomic<uint32_t> g_inSetBc{0};
 std::atomic<uint32_t> g_srcType0{0};
+
+// Resource-to-resource copies: dst <- src. The data chain for a texture is
+// buffer -> staging texture -> the texture the shader samples, so knowing who copied from
+// whom is what turns a hashed staging texture into the final resource.
+struct Derivation {
+  uintptr_t dst;
+  uintptr_t src;
+};
+constexpr uint32_t kMaxDerivations = 8192;
+Derivation g_derivations[kMaxDerivations];
+std::atomic<uint32_t> g_derivationCount{0};
+
+void RecordDerivation(uintptr_t dst, uintptr_t src) {
+  if (dst == 0 || src == 0 || dst == src) return;
+  const uint32_t index = g_derivationCount.load(std::memory_order_relaxed);
+  if (index >= kMaxDerivations) return;
+  g_derivations[index].dst = dst;
+  g_derivations[index].src = src;
+  g_derivationCount.store(index + 1, std::memory_order_release);
+}
 std::atomic<uint32_t> g_srcNull{0};
 std::atomic<uint32_t> g_partial{0};
 std::atomic<uint32_t> g_notKnown{0};
@@ -201,6 +221,7 @@ void HookCapture(void* self, const void* dst, uint32_t dstX, uint32_t dstY, uint
           g_inSetSub0.fetch_add(1, std::memory_order_relaxed);
         } else if (srcLocation->type != 1) {
           g_srcType0.fetch_add(1, std::memory_order_relaxed);  // copy from another resource
+          RecordDerivation(dstResource, reinterpret_cast<uintptr_t>(srcLocation->resource));
         } else if (srcLocation->resource == nullptr) {
           g_srcNull.fetch_add(1, std::memory_order_relaxed);
         } else if (AlreadyRecorded(dstResource)) {
@@ -375,6 +396,31 @@ std::atomic<bool> g_listHooked{false};
 
 void PatchCommandListCopy(void* list);
 
+// CreatePlacedResource. The inventory only recorded CreateCommittedResource, yet 31375 of the
+// copies into known textures take their data from another resource and only 9 ever came from
+// a buffer - so the staging textures the data is uploaded into are created some other way,
+// and placed resources are the constructor that was missing.
+constexpr uintptr_t kVtableCreatePlacedResource = 0xE8;
+
+using FnCreatePlacedResource = long (*)(void* self, void* heap, uint64_t heapOffset,
+                                        const void* desc, uint32_t initialState,
+                                        const void* optimizedClearValue, const Guid* iid,
+                                        void** out);
+FnCreatePlacedResource g_origCreatePlacedResource = nullptr;
+
+long HookCreatePlacedResource(void* self, void* heap, uint64_t heapOffset, const void* desc,
+                              uint32_t initialState, const void* optimizedClearValue,
+                              const Guid* iid, void** out) {
+  const FnCreatePlacedResource original = g_origCreatePlacedResource;
+  if (original == nullptr) return -1;
+  const long result = original(self, heap, heapOffset, desc, initialState, optimizedClearValue, iid,
+                               out);
+  if (result >= 0 && out != nullptr && *out != nullptr && desc != nullptr) {
+    RecordTextureResource(*out, desc, 1 /* DEFAULT heap */);
+  }
+  return result;
+}
+
 long HookCreateCommandList(void* self, uint32_t nodeMask, uint32_t type, void* allocator,
                            void* initialState, const Guid* iid, void** out) {
   const FnCreateCommandList original = g_origCreateCommandList;
@@ -428,6 +474,24 @@ long HookD3D12CreateDevice(void* adapter, uint32_t minFeatureLevel, const Guid* 
         _MESSAGE("%s: texture content - device 0x%llX from D3D12CreateDevice, CreateCommandList=%p",
                  kPluginName, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(*device)),
                  createList);
+        if (g_origCreatePlacedResource == nullptr) {
+          void* createPlaced = vtable[kVtableCreatePlacedResource / sizeof(void*)];
+          const uintptr_t placedValue = reinterpret_cast<uintptr_t>(createPlaced);
+          if (createPlaced != nullptr && d3d12.start != 0 && placedValue >= d3d12.start &&
+              placedValue < d3d12.end) {
+            g_origCreatePlacedResource = reinterpret_cast<FnCreatePlacedResource>(createPlaced);
+            DWORD placedPrevious = 0;
+            if (VirtualProtect(&vtable[kVtableCreatePlacedResource / sizeof(void*)], sizeof(void*),
+                               PAGE_READWRITE, &placedPrevious) != 0) {
+              vtable[kVtableCreatePlacedResource / sizeof(void*)] =
+                  reinterpret_cast<void*>(&HookCreatePlacedResource);
+              VirtualProtect(&vtable[kVtableCreatePlacedResource / sizeof(void*)], sizeof(void*),
+                             placedPrevious, &placedPrevious);
+              _MESSAGE("%s: texture content - CreatePlacedResource hooked at %p", kPluginName,
+                       createPlaced);
+            }
+          }
+        }
         if (g_origCreateCommandList == nullptr) {
           g_origCreateCommandList = reinterpret_cast<FnCreateCommandList>(createList);
           DWORD previous = 0;
@@ -876,6 +940,38 @@ void LogTextureContentTable() {
            g_alreadyDone.load(std::memory_order_relaxed), g_notKnown.load(std::memory_order_relaxed),
            g_inSetBc.load(std::memory_order_relaxed), g_inSetTooBig.load(std::memory_order_relaxed),
            g_hashZero.load(std::memory_order_relaxed), g_ok.load(std::memory_order_relaxed));
+  // Follow each hashed resource forward through the copy graph (up to three steps): the hash
+  // identifies whatever the bytes were uploaded into, and the texture the shader samples is
+  // the end of the chain that was copied from it.
+  uint32_t linked = 0;
+  const uint32_t derivations = g_derivationCount.load(std::memory_order_acquire);
+  for (uint32_t i = 0; i < count; ++i) {
+    const uintptr_t seed = g_entries[i].resource.load(std::memory_order_relaxed);
+    uintptr_t frontier[16] = {seed};
+    uint32_t frontierSize = 1;
+    for (uint32_t depth = 1; depth <= 3 && frontierSize != 0; ++depth) {
+      uintptr_t next[16] = {};
+      uint32_t nextSize = 0;
+      for (uint32_t f = 0; f < frontierSize; ++f) {
+        for (uint32_t d = 0; d < derivations; ++d) {
+          if (g_derivations[d].src != frontier[f]) continue;
+          const uintptr_t target = g_derivations[d].dst;
+          uint32_t width = 0, height = 0, mips = 0, format = 0;
+          if (!IsKnownTexture(target, &width, &height, &mips, &format)) continue;
+          _MESSAGE("%s: derived 0x%016llX -> res 0x%llX | %ux%u fmt %u mips %u | step %u",
+                   kPluginName, static_cast<unsigned long long>(g_entries[i].hash),
+                   static_cast<unsigned long long>(target), width, height, format, mips, depth);
+          ++linked;
+          if (nextSize < 16) next[nextSize++] = target;
+        }
+      }
+      for (uint32_t n = 0; n < nextSize; ++n) frontier[n] = next[n];
+      frontierSize = nextSize;
+    }
+  }
+  _MESSAGE("%s: texture content - %u derivations recorded, %u links from hashed textures",
+           kPluginName, derivations, linked);
+
   for (uint32_t i = 0; i < count; ++i) {
     const ContentEntry& entry = g_entries[i];
     _MESSAGE("%s: content 0x%016llX | res 0x%llX | %ux%u fmt %u mips %u | t=%llu", kPluginName,

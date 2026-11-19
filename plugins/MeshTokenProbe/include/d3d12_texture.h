@@ -46,6 +46,10 @@ struct TextureInfo {
   uint32_t assetHint = 0; // asset hash of the file opened just before creation
 };
 
+// Records a texture created outside CreateCommittedResource (placed resource), so the
+// inventory covers the staging textures too.
+void RecordTextureResource(void* resource, const void* resourceDesc, uint32_t heapType);
+
 // The real ID3D12Device, resolved from one of our own resources. 0 until a buffer exists.
 uintptr_t D3D12Device();
 

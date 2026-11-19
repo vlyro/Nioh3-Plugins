@@ -100,8 +100,12 @@ bool IsD3D12Object(uintptr_t address) {
 // how a texture's ID3D12Resource is located without knowing the class layout; nothing is
 // dereferenced beyond the vtable check.
 void ReportD3D12Pointers(const char* label, uintptr_t object, size_t span) {
+  // One readability probe for the whole window: this used to call VirtualQuery per field,
+  // i.e. ~64 syscalls per object, on the replay thread.
+  if (!Readable(reinterpret_cast<const void*>(object), span)) return;
   for (uintptr_t offset = 0; offset + sizeof(uintptr_t) <= span; offset += sizeof(uintptr_t)) {
-    const uintptr_t value = Read<uintptr_t>(object + offset);
+    uintptr_t value = 0;
+    std::memcpy(&value, reinterpret_cast<const void*>(object + offset), sizeof(value));
     if (value == 0) continue;
     const uintptr_t vtable = Read<uintptr_t>(value);
     if (!IsD3D12Object(vtable)) continue;
@@ -189,17 +193,25 @@ void RunPendingAssetLookup() {
 
       if (archive == 0 || g_getResIdByFileKtid == nullptr || g_getResItemById == nullptr) continue;
       const uintptr_t idManager = archive + kArchiveAssetManager + kAssetManagerIdManager;
+      // Timed, because the whole lookup runs on the replay thread: if one of these engine
+      // calls blocks, the game freezes and the log has to say which stage it was.
+      const uint64_t t0 = GetTickCount64();
       const uint32_t resId = g_getResIdByFileKtid(reinterpret_cast<void*>(idManager), hash);
+      const uint64_t t1 = GetTickCount64();
       if (resId == 0) {
         if (handler == 0) _MESSAGE("%s: asset 0x%08X - not loaded", kPluginName, hash);
         continue;
       }
       const uintptr_t asset = reinterpret_cast<uintptr_t>(
           g_getResItemById(reinterpret_cast<void*>(idManager), resId));
+      const uint64_t t2 = GetTickCount64();
       if (asset == 0) continue;
       const uintptr_t object = Read<uintptr_t>(asset + kGameAssetObject);
-      _MESSAGE("%s: asset 0x%08X -> resId 0x%X item=0x%llX object=0x%llX", kPluginName, hash, resId,
-               static_cast<unsigned long long>(asset), static_cast<unsigned long long>(object));
+      _MESSAGE("%s: asset 0x%08X -> resId 0x%X item=0x%llX object=0x%llX (resId %llu ms, item %llu ms)",
+               kPluginName, hash, resId, static_cast<unsigned long long>(asset),
+               static_cast<unsigned long long>(object),
+               static_cast<unsigned long long>(t1 - t0),
+               static_cast<unsigned long long>(t2 - t1));
       if (object != 0) ReportD3D12Pointers("asset object", object, 0x200);
     }
   } catch (...) {

@@ -38,7 +38,10 @@ constexpr uintptr_t kVtableResourceUnmap = 0x48;
 // CopyTextureRegion is called from several threads, and safetyhook makes the patch live
 // before it publishes the trampoline pointer).
 FnCopyTextureRegion g_origCopyTextureRegion = nullptr;
-std::atomic<bool> g_installed{false};
+// Retries are allowed: the first attempts can run before the device is ready, and latching
+// on the first failure disabled the whole feature for the session.
+std::atomic<uint32_t> g_attempts{0};
+constexpr uint32_t kMaxAttempts = 40;
 std::atomic<void*> g_commandList{nullptr};
 
 // Set of texture resources, so the hot path is one probe instead of a scan plus two
@@ -256,10 +259,11 @@ void EnsureTextureContentSet() {
 }
 
 void InstallTextureContentHook() {
-  if (g_installed.load(std::memory_order_acquire)) return;
+  if (g_origCopyTextureRegion != nullptr) return;  // already live
   const uintptr_t device = D3D12Device();
   if (device == 0) return;
-  if (!g_installed.exchange(true, std::memory_order_acq_rel)) {
+  if (g_attempts.fetch_add(1, std::memory_order_acq_rel) >= kMaxAttempts) return;
+  {
     try {
       struct Guid {
         uint32_t data1;
@@ -267,12 +271,13 @@ void InstallTextureContentHook() {
         uint16_t data3;
         uint8_t data4[8];
       };
-      // {6102DEE4-AF59-4B09-BE09-3D1766F95187}
-      const Guid iidAllocator = {0x6102DEE4, 0xAF59, 0x4B09,
-                                 {0xBE, 0x09, 0x3D, 0x17, 0x66, 0xF9, 0x51, 0x87}};
-      // {5B160D0F-AC1B-4185-8B48-BAE42DB4B2B0}
-      const Guid iidList = {0x5B160D0F, 0xAC1B, 0x4185,
-                            {0x8B, 0x48, 0xBA, 0xE4, 0x2D, 0xB4, 0xB2, 0xB0}};
+      // IID_IUnknown {00000000-0000-0000-C000-000000000046}. The concrete interface ids
+      // are not needed: all this wants is the class vtable, and a virtual table in COM
+      // single inheritance always lives at offset 0 of the object regardless of which
+      // interface the query asked for. Asking for ID3D12CommandAllocator by its own iid
+      // came back E_NOINTERFACE (0x80004002), which is exactly what this avoids.
+      const Guid iidUnknown = {0x00000000, 0x0000, 0x0000,
+                               {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
       using FnCreateAllocator = long (*)(void* self, uint32_t type, const Guid* iid, void** out);
       using FnCreateList = long (*)(void* self, uint32_t nodeMask, uint32_t type, void* allocator,
                                     void* initialState, const Guid* iid, void** out);
@@ -294,22 +299,30 @@ void InstallTextureContentHook() {
         return;
       }
 
+      _MESSAGE("%s: texture content - device=0x%llX vtable=0x%llX allocator=%p list=%p",
+               kPluginName, static_cast<unsigned long long>(device),
+               static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(deviceVtable)),
+               reinterpret_cast<void*>(createAllocator), reinterpret_cast<void*>(createList));
+
       // A command list of our own is only a handle on the class: its vtable is the shared
       // D3D12Core one, so patching that slot covers every command list of the same class -
       // including the engine's, whose pointer we could not locate in the replay context
       // (ctx+0x580 turned out not to be a vtable object at all).
       void* allocator = nullptr;
-      if (createAllocator(reinterpret_cast<void*>(device), 0 /* DIRECT */, &iidAllocator,
-                          &allocator) < 0 || allocator == nullptr) {
-        _MESSAGE("%s: texture content - could not create a command allocator", kPluginName);
+      const long allocatorResult = createAllocator(reinterpret_cast<void*>(device), 0 /* DIRECT */,
+                                                   &iidUnknown, &allocator);
+      if (allocatorResult < 0 || allocator == nullptr) {
+        _MESSAGE("%s: texture content - command allocator failed hr=0x%08lX out=%p (attempt %u)",
+                 kPluginName, static_cast<unsigned long>(allocatorResult), allocator,
+                 g_attempts.load(std::memory_order_relaxed));
         return;
       }
       void* list = nullptr;
       const long result = createList(reinterpret_cast<void*>(device), 0, 0 /* DIRECT */, allocator,
-                                     nullptr, &iidList, &list);
+                                     nullptr, &iidUnknown, &list);
       if (result < 0 || list == nullptr) {
-        _MESSAGE("%s: texture content - could not create a command list (0x%08lX)", kPluginName,
-                 static_cast<unsigned long>(result));
+        _MESSAGE("%s: texture content - command list failed hr=0x%08lX out=%p", kPluginName,
+                 static_cast<unsigned long>(result), list);
         return;
       }
 

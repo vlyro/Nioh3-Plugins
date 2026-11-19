@@ -5,5 +5,3 @@ _orig_export/
 _tex_export/
 *.bin
 _verify_export/
-_capture/
-Agent.md

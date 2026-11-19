@@ -8,7 +8,6 @@
 #include "draw_table.h"
 #include "ktgl_views.h"
 #include "mesh_mods.h"
-#include "mesh_walk.h"
 #include "replacement.h"
 #include "texture_content.h"
 
@@ -202,12 +201,8 @@ void HookDraw(void* ctx, void** stream) {
         const uint32_t startVertex = payload[1];
         const uint32_t vertexCount = payload[2];
         const DrawSample sample = RecordDraw(2, ctx, topology, startVertex, vertexCount);
-        MeshWalkObserve(sample, vertexCount, startVertex);
         if (sample.ok && vertexCount != 0 && SkipMatches(vertexCount, sample.stride, startVertex)) {
           const_cast<uint32_t*>(payload)[2] = 0;  // this frame only
-        }
-        if (sample.ok && vertexCount != 0 && MeshWalkShouldHide(sample, vertexCount, startVertex)) {
-          const_cast<uint32_t*>(payload)[2] = 0;
         }
       }
     } catch (...) {
@@ -229,18 +224,11 @@ void HookDrawIndexed(void* ctx, void** stream) {
         const uint32_t startIndex = payload[3];
         const uint32_t indexCount = payload[4];
         const DrawSample sample = RecordDraw(1, ctx, topology, startIndex, indexCount);
-        MeshWalkObserve(sample, indexCount, startIndex);
         const bool replaced =
             ApplyReplacement(sample, indexCount, startIndex, const_cast<uint32_t*>(payload));
         if (!replaced && sample.ok && indexCount != 0 &&
             SkipMatches(indexCount, sample.stride, startIndex)) {
           const_cast<uint32_t*>(payload)[4] = 0;  // this frame only
-        }
-        // The walk hides one candidate so the part it draws disappears: the only signal
-        // that says "this is the mesh I want" without a debugger.
-        if (!replaced && sample.ok && indexCount != 0 &&
-            MeshWalkShouldHide(sample, indexCount, startIndex)) {
-          const_cast<uint32_t*>(payload)[4] = 0;
         }
       }
     } catch (...) {

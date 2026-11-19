@@ -48,3 +48,8 @@ std::filesystem::path PluginDirectory();
 bool InsideText(uintptr_t address);
 uintptr_t Resolve(uintptr_t rva, const char* name);
 uintptr_t ResolveFn(const char* name, const char* pattern, uintptr_t rva);
+
+// Same, but for a pattern that matches a `call` instruction: the rva fallback then names
+// the callee while the signature names a call site, and the returned pointer is the
+// callee either way.
+uintptr_t ResolveCall(uintptr_t rva, const char* pattern, const char* name);

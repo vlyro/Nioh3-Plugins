@@ -34,12 +34,23 @@ bool TextureInventoryInstalled();
 bool IsKnownTexture(uintptr_t resource, uint32_t* width, uint32_t* height, uint32_t* mips,
                     uint32_t* format);
 
+// One recorded texture, for callers that need more than the resource pointer.
+struct TextureInfo {
+  uintptr_t resource = 0;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint32_t mips = 0;
+  uint32_t format = 0;
+  uint32_t heapType = 0;  // 1 = DEFAULT, 2 = UPLOAD, 3 = READBACK
+};
+
 // The real ID3D12Device, resolved from one of our own resources. 0 until a buffer exists.
 uintptr_t D3D12Device();
 
 // Number of recorded textures, and the resource of one of them.
 uint32_t TextureInventoryCount();
 bool GetTextureResource(uint32_t index, uintptr_t* resource);
+bool GetTextureInfo(uint32_t index, TextureInfo* info);
 
 // One line: how many 2D textures were recorded / created in total.
 void LogTextureInventorySummary();

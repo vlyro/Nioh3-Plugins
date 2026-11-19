@@ -47,6 +47,7 @@ struct TextureRecord {
   uint32_t format = 0;
   uint16_t mips = 0;
   uint16_t arraySize = 0;
+  uint32_t heapType = 0;  // D3D12_HEAP_TYPE: 1 = DEFAULT, 2 = UPLOAD, 3 = READBACK
 };
 
 constexpr uint32_t kMaxRecords = 4096;
@@ -85,6 +86,10 @@ long HookCreateCommittedResource(void* self, const void* heapProperties, uint32_
   record.format = desc->format;
   record.mips = desc->mipLevels;
   record.arraySize = desc->depthOrArraySize;
+  // D3D12_HEAP_PROPERTIES::Type: 1 = DEFAULT, 2 = UPLOAD, 3 = READBACK. A UPLOAD-heap
+  // texture is written by the CPU and never uploaded with CopyTextureRegion, so the copy
+  // hook can never see it - it has to be read back directly.
+  record.heapType = heapProperties != nullptr ? *static_cast<const uint32_t*>(heapProperties) : 0;
   g_textureCount.store(index + 1, std::memory_order_release);
 
   // Announcing every texture would flood the log on a level load; the summary and the
@@ -226,6 +231,18 @@ uint32_t TextureInventoryCount() {
 bool GetTextureResource(uint32_t index, uintptr_t* resource) {
   if (resource == nullptr || index >= g_textureCount.load(std::memory_order_acquire)) return false;
   *resource = reinterpret_cast<uintptr_t>(g_textures[index].resource);
+  return true;
+}
+
+bool GetTextureInfo(uint32_t index, TextureInfo* info) {
+  if (info == nullptr || index >= g_textureCount.load(std::memory_order_acquire)) return false;
+  const TextureRecord& record = g_textures[index];
+  info->resource = reinterpret_cast<uintptr_t>(record.resource);
+  info->width = static_cast<uint32_t>(record.width);
+  info->height = record.height;
+  info->mips = record.mips;
+  info->format = record.format;
+  info->heapType = record.heapType;
   return true;
 }
 

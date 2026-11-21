@@ -131,7 +131,41 @@ DXT1/DXT3/DXT5/ATI1/ATI2（BC4U/BC5U）等 legacy 压缩格式。
 ## Mesh_Mods 多包加载（F9）
 
 不依赖 LooseFileLoader，也没有后台自动重载。把多个 mod 包放在游戏的 `Mesh_Mods` 下，
-扫描目录深度最多三层：
+扫描目录深度最多三层。
+
+### 直接加载完整 G1M（推荐）
+
+```text
+Mesh_Mods/MyMod/g1m/0xED9B4309.g1m
+Mesh_Mods/MyMod/g1m/0x191382D3.g1m
+```
+
+**`g1m/` 完整模型不需要 ini。** 文件名给出原资产哈希，插件直接解析 G1M/G1MG 的 VB、IB、
+顶点布局和 submesh 表，按部件序号接入 `ModelData` 映射；不需要 `Model`、`Parts`、`Match`，
+也不需要先导出 `.fmt/.vb/.ib`。同一目录可放多个 `.g1m`，各部件独立上传和绑定。
+
+新增、修改或删除文件后按 F9。文件未变时复用解析缓存；变化时重新解析并上传。解析失败会
+保留上一份可用版本。可选的包内 ini 仍可用 `[MeshMod] Enabled=0` 停用整个包。
+同一包内若显式 `Model + mesh/` 配置与 G1M 指向同一资产、同一 submesh，显式配置优先；
+日志会记录覆盖关系，删除显式配置后按一次 F9 即恢复由 G1M 接管。
+
+### 直接加载 G1T/G1TS（实验性）
+
+```text
+Mesh_Mods/MyMod/g1t/0x1F3C526E.g1t
+Mesh_Mods/MyMod/g1t/0xC671A7F1.g1ts
+```
+
+无需 ini 或 Python。插件在内存中解码流式 zlib chunk、还原 DX12 tiled BC 数据并生成 DDS，
+再复用纹理上传与 mip 0 回读。当前只接受单纹理、单层 2D BC 图像；多纹理、数组、
+立方体、3D 和未知格式会报错。G1T/G1TS 总是创建新资源，不在原资源上原地写入；
+文件指纹和资源地址均未变化时，重复 F9 会跳过 GPU 上传。
+
+同包 `textures/0x<哈希>.dds` 覆盖对应的 G1T/G1TS；删除 DDS 后按一次 F9 恢复容器来源。
+六个旧 mod 参考文件的 DDS CRC 均与 Python 参考实现一致；新资源、同布局重载及重复 F9
+跳过已实机验证，详见调查记录第 11 节。未就绪的流式资产会安全跳过。
+
+### 兼容的原始缓冲配置
 
 ```text
 Mesh_Mods/MyMod/MyMod.ini
@@ -160,7 +194,7 @@ IndexBuffer=mesh/1.ib
 ```
 
 `Match=原索引数:原stride[:原起始]` 是旧的调试匹配方式；同索引数和 stride 的无关部件也会命中，
-不能作为可靠的资产身份。推荐使用 `Model` 自动定位：
+不能作为可靠的资产身份。原始缓冲文件也推荐使用 `Model` 自动定位：
 
 ```ini
 [MeshMod]
@@ -186,7 +220,7 @@ VB/IB 和 KTGL 视图；日志中的 `candidates/matched/draws/vb/ib` 可用于�
 ## 限制
 
 - `Model` 自动绑定目前只接管单顶点流部件；多流部件会跳过。若原 VB/IB 还被其他绘制范围使用，插件会拒绝自动绑定，避免误替换。该保护依赖当前 draw 表，不能证明所有未出现过的共享情况。
-- 目前仍读取导出的 `.fmt/.vb/.ib`；`Model` 解决的是资产定位，不代表已经实现直接解析整个 `.g1m`。
+- 完整 G1M 模式替换的是其中的**几何缓冲**。新文件的材质、骨骼、布料物理等配置不会整体热加载；空部件、多流或不支持的部件会跳过，新 stride 必须与原部件一致。
 - 只采样**索引/非索引绘制**，不采样 `ExecuteIndirect` / `DispatchMesh`。角色不走那两条。
 - 标记只记录"最近一次设置的 marker"，没有做嵌套栈。同一个 marker 下多个 pass 会混在一起——对 hunting 够用。
 - **这个版本 marker 全为 0**（A0..A4 计数都是 0），说明 release 版没有启用 token 标记通道。要做 pass 归属，得改成 hook D3D12 的 `BeginEvent`。

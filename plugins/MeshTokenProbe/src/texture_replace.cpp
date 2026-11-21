@@ -6,6 +6,7 @@
 #include <limits>
 
 #include "d3d12_texture.h"
+#include "g1t_texture.h"
 #include "mesh_mods.h"
 
 namespace {
@@ -93,6 +94,76 @@ uint32_t CanonicalFormat(uint32_t format) {
     default:
       return format;
   }
+}
+
+bool ReadableTarget(uintptr_t address, size_t size) {
+  if (address == 0) return false;
+  MEMORY_BASIC_INFORMATION info{};
+  if (VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) == 0 ||
+      info.State != MEM_COMMIT) return false;
+  const DWORD protect = info.Protect & 0xFF;
+  if (protect == PAGE_NOACCESS || protect == PAGE_EXECUTE) return false;
+  const uintptr_t begin = reinterpret_cast<uintptr_t>(info.BaseAddress);
+  return address >= begin && address - begin + size <= info.RegionSize;
+}
+
+uintptr_t ReadTargetPointer(uintptr_t address) {
+  if (!ReadableTarget(address, sizeof(uintptr_t))) return 0;
+  uintptr_t value = 0;
+  std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(value));
+  return value;
+}
+
+void SelectPackedTextureTarget(uint32_t assetHash, const DdsInfo& dds, uintptr_t& resourceAddress,
+                               uintptr_t& resourceSlot) {
+  struct Candidate {
+    TextureInfo info;
+    uintptr_t slot;
+  };
+  std::vector<Candidate> candidates;
+  const uint32_t count = TextureInventoryCount();
+  for (uintptr_t offset = 0; offset < 0x400; offset += sizeof(uintptr_t)) {
+    const uintptr_t address = ReadTargetPointer(resourceSlot + offset);
+    if (address == 0 || address == resourceAddress) continue;
+    for (uint32_t i = 0; i < count; ++i) {
+      TextureInfo info{};
+      if (!GetTextureInfo(i, &info) || info.resource != address || info.heapType != 4) continue;
+      const auto existing = std::find_if(candidates.begin(), candidates.end(),
+                                         [&](const Candidate& item) { return item.info.resource == address; });
+      if (existing == candidates.end()) candidates.push_back({info, resourceSlot + offset});
+      break;
+    }
+  }
+
+  const Candidate* exact = nullptr;
+  uint32_t exactCount = 0;
+  for (const Candidate& candidate : candidates) {
+    const TextureInfo& info = candidate.info;
+    const bool matches = info.width == dds.width && info.height == dds.height &&
+                         info.mips == dds.mips && info.arraySize == dds.arraySize &&
+                         CanonicalFormat(info.format) == CanonicalFormat(dds.format);
+    _MESSAGE("%s: texture target 0x%08X textureData+0x%03X -> reserved resource=0x%llX | "
+             "%ux%u fmt %u mips %u array %u%s", kPluginName, assetHash,
+             static_cast<unsigned>(candidate.slot - resourceSlot),
+             static_cast<unsigned long long>(info.resource), info.width, info.height, info.format,
+             info.mips, info.arraySize, matches ? " exact" : "");
+    if (matches) {
+      exact = &candidate;
+      ++exactCount;
+    }
+  }
+
+  const Candidate* selected = exactCount == 1 ? exact : (candidates.size() == 1 ? &candidates[0] : nullptr);
+  if (selected == nullptr) {
+    _MESSAGE("%s: texture target 0x%08X has no unique reserved resource in textureData (%u found)",
+             kPluginName, assetHash, static_cast<uint32_t>(candidates.size()));
+    return;
+  }
+  resourceAddress = selected->info.resource;
+  resourceSlot = selected->slot;
+  _MESSAGE("%s: texture target 0x%08X selected reserved resource=0x%llX slot=0x%llX",
+           kPluginName, assetHash, static_cast<unsigned long long>(selected->info.resource),
+           static_cast<unsigned long long>(resourceSlot));
 }
 
 bool ParseDds(const std::vector<uint8_t>& data, DdsInfo& info, std::string& error) {
@@ -230,9 +301,43 @@ void Transition(ID3D12GraphicsCommandList* list, ID3D12Resource* resource,
   list->ResourceBarrier(1, &barrier);
 }
 
+void UpdateTextureDescriptor(uint32_t assetHash, ID3D12Device* device, ID3D12Resource* resource,
+                             const DdsInfo& dds, uintptr_t resourceSlot) {
+  const uintptr_t handle = ReadTargetPointer(resourceSlot + 0x18);
+  if (handle == 0 || (handle & 7) != 0 || !ReadableTarget(handle, 32)) {
+    _MESSAGE("%s: texture 0x%08X has no readable SRV descriptor at resourceSlot+0x18",
+             kPluginName, assetHash);
+    return;
+  }
+
+  D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+  view.Format = static_cast<DXGI_FORMAT>(dds.format);
+  view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  if (dds.arraySize == 1) {
+    view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    view.Texture2D.MostDetailedMip = 0;
+    view.Texture2D.MipLevels = dds.mips;
+    view.Texture2D.PlaneSlice = 0;
+    view.Texture2D.ResourceMinLODClamp = 0.0f;
+  } else {
+    view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+    view.Texture2DArray.MostDetailedMip = 0;
+    view.Texture2DArray.MipLevels = dds.mips;
+    view.Texture2DArray.FirstArraySlice = 0;
+    view.Texture2DArray.ArraySize = dds.arraySize;
+    view.Texture2DArray.PlaneSlice = 0;
+    view.Texture2DArray.ResourceMinLODClamp = 0.0f;
+  }
+  device->CreateShaderResourceView(resource, &view, D3D12_CPU_DESCRIPTOR_HANDLE{handle});
+  _MESSAGE("%s: texture 0x%08X updated SRV descriptor=0x%llX -> resource=0x%llX", kPluginName,
+           assetHash, static_cast<unsigned long long>(handle),
+           static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(resource)));
+}
+
 }  // namespace
 
-bool ReplaceTextureFromDds(uint32_t assetHash, uintptr_t resourceAddress, uintptr_t resourceSlot) {
+bool ReplaceTextureFromDds(uint32_t assetHash, uintptr_t resourceAddress, uintptr_t resourceSlot,
+                           uintptr_t streamEntry) {
   char fileName[32] = {};
   std::snprintf(fileName, sizeof(fileName), "0x%08X.dds", assetHash);
   std::filesystem::path path = FindMeshModTexture(assetHash);
@@ -250,9 +355,15 @@ bool ReplaceTextureFromDds(uint32_t assetHash, uintptr_t resourceAddress, uintpt
 
   try {
     std::vector<uint8_t> data;
-    if (!ReadWholeFile(path, data)) return fail("cannot read DDS");
-    DdsInfo dds{};
     std::string parseError;
+    const std::string extension = path.extension().string();
+    const bool packedSource = extension == ".g1t" || extension == ".g1ts";
+    if (packedSource) {
+      if (!ReadG1tAsDds(path, data, parseError)) return fail(parseError);
+    } else if (!ReadWholeFile(path, data)) {
+      return fail("cannot read DDS");
+    }
+    DdsInfo dds{};
     if (!ParseDds(data, dds, parseError)) return fail(parseError);
 
     auto* device = reinterpret_cast<ID3D12Device*>(D3D12Device());
@@ -262,14 +373,25 @@ bool ReplaceTextureFromDds(uint32_t assetHash, uintptr_t resourceAddress, uintpt
     if (targetDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
       return fail("target is not a 2D texture");
     }
+    if (packedSource && resourceSlot != 0) {
+      SelectPackedTextureTarget(assetHash, dds, resourceAddress, resourceSlot);
+      target = reinterpret_cast<ID3D12Resource*>(resourceAddress);
+      targetDesc = target->GetDesc();
+    }
+    if (!MeshModTextureNeedsApply(assetHash, resourceAddress)) {
+      _MESSAGE("%s: texture replace 0x%08X skipped: packed file and resource are unchanged",
+               kPluginName, assetHash);
+      return false;
+    }
 
-    const bool differentLayout = targetDesc.Width != dds.width || targetDesc.Height != dds.height ||
-                                 targetDesc.MipLevels != dds.mips ||
-                                 targetDesc.DepthOrArraySize != dds.arraySize ||
-                                 CanonicalFormat(targetDesc.Format) != CanonicalFormat(dds.format);
+    const bool needsNewResource = packedSource || targetDesc.Width != dds.width ||
+                                  targetDesc.Height != dds.height ||
+                                  targetDesc.MipLevels != dds.mips ||
+                                  targetDesc.DepthOrArraySize != dds.arraySize ||
+                                  CanonicalFormat(targetDesc.Format) != CanonicalFormat(dds.format);
     ComPtr<ID3D12Resource> newTarget;
-    if (differentLayout) {
-      if (resourceSlot == 0) return fail("layout changed but the resource slot is unknown");
+    if (needsNewResource) {
+      if (resourceSlot == 0) return fail("new resource requested but the resource slot is unknown");
       _MESSAGE("%s: texture replace 0x%08X creates a new resource: old %llux%u fmt %u mips %u "
                "array %u -> new %ux%u fmt %u mips %u array %u",
                kPluginName, assetHash, static_cast<unsigned long long>(targetDesc.Width),
@@ -436,6 +558,7 @@ bool ReplaceTextureFromDds(uint32_t assetHash, uintptr_t resourceAddress, uintpt
       }
       const uintptr_t replacement = reinterpret_cast<uintptr_t>(newTarget.value);
       std::memcpy(reinterpret_cast<void*>(resourceSlot), &replacement, sizeof(replacement));
+      UpdateTextureDescriptor(assetHash, device, newTarget.value, dds, resourceSlot);
       g_ownedReplacementTextures.push_back(reinterpret_cast<uintptr_t>(newTarget.Detach()));
       _MESSAGE("%s: texture resource slot 0x%llX: 0x%llX -> 0x%llX", kPluginName,
                static_cast<unsigned long long>(resourceSlot),
@@ -449,7 +572,7 @@ bool ReplaceTextureFromDds(uint32_t assetHash, uintptr_t resourceAddress, uintpt
              static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(target)),
              static_cast<uint32_t>(copies.size()), static_cast<unsigned long long>(uploadBytes),
              path.string().c_str());
-    MarkMeshModTextureApplied(assetHash);
+    MarkMeshModTextureApplied(assetHash, reinterpret_cast<uintptr_t>(target));
     return true;
   } catch (const std::exception& exception) {
     return fail(exception.what());

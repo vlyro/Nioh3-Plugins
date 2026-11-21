@@ -5,8 +5,9 @@
 //   GetResIdByFileKtid(fileKtid) -> resId
 //   GetResItemById(resId)        -> GameAsset*   (its +0x10 is the created runtime object)
 //
-// StreamingTexContext then leads through +0x08 -> +0x10 -> +0x28 to a texture-data object
-// whose first field is the ID3D12Resource. The query validates that pointer with GetDesc.
+// StreamingTexContext leads through +0x08 -> +0x10 -> +0x28 to a texture-data object.
+// Its first field is only the base resource; a packed texture may instead use a reserved
+// resource in the same object. The query validates the base pointer with GetDesc.
 //
 // Both are resolved by signature (the same ones LooseFileLoader uses), so a rebuild that
 // moves them is survivable, and both are CALLS INTO THE ENGINE. They therefore only ever

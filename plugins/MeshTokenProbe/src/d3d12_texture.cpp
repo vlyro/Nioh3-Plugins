@@ -219,7 +219,8 @@ void LogTextureInventory() {
   }
 }
 
-void RecordTextureResource(void* resource, const void* resourceDesc, uint32_t heapType) {
+void RecordTextureResource(void* resource, const void* resourceDesc, uint32_t heapType,
+                           uintptr_t resourceSlot) {
   if (resource == nullptr || resourceDesc == nullptr) return;
   const auto* desc = static_cast<const ResourceDesc*>(resourceDesc);
   if (desc->dimension != kDimensionTexture2D && desc->dimension != kDimensionTexture1D) return;
@@ -235,6 +236,13 @@ void RecordTextureResource(void* resource, const void* resourceDesc, uint32_t he
   record.heapType = heapType;
   record.tick = GetTickCount64();
   g_textureCount.store(index + 1, std::memory_order_release);
+  if (heapType == 4) {
+    _MESSAGE("%s: reserved texture 0x%llX slot=0x%llX | %llux%u fmt=%u mips=%u array=%u",
+             kPluginName, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(resource)),
+             static_cast<unsigned long long>(resourceSlot),
+             static_cast<unsigned long long>(record.width), record.height, record.format,
+             record.mips, record.arraySize);
+  }
 }
 
 bool TextureInventoryInstalled() {
@@ -283,6 +291,7 @@ bool GetTextureInfo(uint32_t index, TextureInfo* info) {
   info->height = record.height;
   info->mips = record.mips;
   info->format = record.format;
+  info->arraySize = record.arraySize;
   info->heapType = record.heapType;
   info->tick = record.tick;
   info->assetHint = record.assetHint;

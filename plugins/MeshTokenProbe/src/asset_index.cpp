@@ -139,12 +139,11 @@ struct ResourceDesc {
 
 using FnResourceGetDesc = void (*)(void* self, ResourceDesc* desc);
 
-uintptr_t ResolveStreamingTexture(uintptr_t asset, ResourceDesc* desc, uintptr_t* resourceSlot) {
+uintptr_t ResolveStreamingTexture(uintptr_t asset, ResourceDesc* desc, uintptr_t* resourceSlot,
+                                  uintptr_t* streamRoot) {
   constexpr uint32_t kStreamingTexContextType = 0xAD57EBBA;
   if (Read<uint32_t>(asset + 0x08) != kStreamingTexContextType) return 0;
 
-  // Verified on the live StreamingTexContext shell: the resource is the first field of the
-  // texture data reached through its pool entry. GetDesc below rejects buffers and stale pointers.
   const uintptr_t object = Read<uintptr_t>(asset + kGameAssetObject);
   const uintptr_t streamEntry = Read<uintptr_t>(object + 0x08);
   const uintptr_t poolEntry = Read<uintptr_t>(streamEntry + 0x10);
@@ -162,6 +161,7 @@ uintptr_t ResolveStreamingTexture(uintptr_t asset, ResourceDesc* desc, uintptr_t
   if (local.width == 0 || local.height == 0 || local.mipLevels == 0) return 0;
   if (desc != nullptr) *desc = local;
   if (resourceSlot != nullptr) *resourceSlot = textureData;
+  if (streamRoot != nullptr) *streamRoot = streamEntry;
   return resource;
 }
 
@@ -410,13 +410,14 @@ void RunPendingAssetLookup() {
 
       ResourceDesc desc{};
       uintptr_t resourceSlot = 0;
-      const uintptr_t resource = ResolveStreamingTexture(asset, &desc, &resourceSlot);
+      uintptr_t streamRoot = 0;
+      const uintptr_t resource = ResolveStreamingTexture(asset, &desc, &resourceSlot, &streamRoot);
       if (resource != 0) {
         _MESSAGE("%s: asset map 0x%08X -> resource=0x%llX | %llux%u fmt %u mips %u array %u",
                  kPluginName, hash, static_cast<unsigned long long>(resource),
                  static_cast<unsigned long long>(desc.width), desc.height, desc.format,
                  desc.mipLevels, desc.depthOrArraySize);
-        ReplaceTextureFromDds(hash, resource, resourceSlot);
+        ReplaceTextureFromDds(hash, resource, resourceSlot, streamRoot);
       } else {
         const uintptr_t streamEntry = Read<uintptr_t>(object + 0x08);
         const uintptr_t poolEntry = Read<uintptr_t>(streamEntry + 0x10);

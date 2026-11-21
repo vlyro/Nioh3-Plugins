@@ -4,6 +4,8 @@
 > 大小 `0x18`，保存 `StartIndex/IndexCount/IB`；VB 项大小 `0x28`，保存 stride、
 > 三个 VB 流槽和顶点数。这些值与 draw 表中的真实 VB/IB 对逐项一致，不再依赖
 > `count:stride` 猜资产。代码见 `src/mesh_asset.cpp`，自动替换接入 `src/mesh_mods.cpp`。
+> 同日完成 `src/g1m_mesh.cpp`：无 ini 的 `g1m/0x<哈希>.g1m` 可直接解析并自动展开部件。
+> 实测两个完整文件共 8 个部件同时上传、映射和绘制；修改文件后 F9 只重载变化的文件。
 >
 > **以下是原设计记录，保留用于说明探索过程；其中 GpuBufferCreate 关联方案后来被实测否定。**
 

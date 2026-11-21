@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <limits>
+#include <memory>
 
 #include "asset_index.h"
+#include "g1m_mesh.h"
 #include "ktgl_views.h"
 #include "own_mesh.h"
 
@@ -18,9 +20,12 @@ struct TextureMod {
   std::atomic<bool> seen{false};
   std::atomic<uint32_t> hash{0};
   std::filesystem::path path;
+  std::filesystem::path packageRoot;
   std::string key;
+  bool packed = false;
   std::atomic<uint64_t> stamp{0};
   std::atomic<uint64_t> appliedStamp{0};
+  std::atomic<uintptr_t> appliedResource{0};
   std::atomic<uint64_t> lastAttempt{0};
 };
 
@@ -31,9 +36,12 @@ struct MeshMod {
   std::atomic<bool> seen{false};
   std::atomic<bool> assetMapped{false};
   std::string key;
+  std::filesystem::path packageRoot;
   std::filesystem::path fmtPath;
   std::filesystem::path vbPath;
   std::filesystem::path ibPath;
+  std::filesystem::path g1mPath;
+  std::shared_ptr<const G1mModel> g1m;
   std::atomic<uint32_t> assetHash{0};
   std::atomic<uint32_t> assetPart{0};
   std::atomic<uint32_t> fromCount{0};
@@ -41,6 +49,7 @@ struct MeshMod {
   std::atomic<uint32_t> fromStart{0};
   std::atomic<uint32_t> stride{0};
   std::atomic<bool> index32{false};
+  std::atomic<uint32_t> topology{0};
   std::atomic<uint64_t> stamp{0};
   std::atomic<uint64_t> loadedStamp{0};
   std::atomic<uintptr_t> vb{0};
@@ -195,7 +204,8 @@ void ResetMeshRuntime(MeshMod& slot) {
   ResetView(slot.ibView);
 }
 
-void ConfigureTexture(const std::filesystem::path& path, uint32_t hash, bool enabled) {
+void ConfigureTexture(const std::filesystem::path& path, uint32_t hash, bool enabled,
+                      const std::filesystem::path& packageRoot, bool packed) {
   const std::string key = path.string();
   TextureMod* slot = nullptr;
   for (auto& candidate : g_textures) {
@@ -213,12 +223,15 @@ void ConfigureTexture(const std::filesystem::path& path, uint32_t hash, bool ena
     }
   }
   if (slot == nullptr) return;
-  if (slot->key != key) {
+  if (slot->key != key || slot->packageRoot != packageRoot || slot->packed != packed) {
     slot->configured.store(false, std::memory_order_release);
     slot->path = path;
+    slot->packageRoot = packageRoot;
     slot->key = key;
+    slot->packed = packed;
     slot->hash.store(hash, std::memory_order_release);
     slot->appliedStamp.store(0, std::memory_order_release);
+    slot->appliedResource.store(0, std::memory_order_release);
     slot->lastAttempt.store(0, std::memory_order_release);
   }
   slot->stamp.store(FileStamp(path), std::memory_order_release);
@@ -276,16 +289,20 @@ void ConfigureMesh(const std::filesystem::path& ini, const std::string& part, bo
   const bool matchChanged = assetHash == 0 &&
                             (slot->fromCount.load() != count || slot->fromStride.load() != stride ||
                              slot->fromStart.load() != start);
-  const bool changed = slot->key != key || slot->fmtPath != fmt || slot->vbPath != vb ||
-                       slot->ibPath != ib || slot->assetHash.load() != assetHash ||
+  const bool changed = slot->key != key || slot->packageRoot != root || slot->fmtPath != fmt ||
+                       slot->vbPath != vb || slot->ibPath != ib ||
+                       slot->assetHash.load() != assetHash ||
                        slot->assetPart.load() != assetPart || matchChanged;
   if (changed) {
     slot->configured.store(false, std::memory_order_release);
     ResetMeshRuntime(*slot);
     slot->key = key;
+    slot->packageRoot = root;
     slot->fmtPath = fmt;
     slot->vbPath = vb;
     slot->ibPath = ib;
+    slot->g1mPath.clear();
+    slot->g1m.reset();
     slot->assetHash.store(assetHash, std::memory_order_release);
     slot->assetPart.store(assetPart, std::memory_order_release);
     slot->fromCount.store(count, std::memory_order_release);
@@ -296,6 +313,178 @@ void ConfigureMesh(const std::filesystem::path& ini, const std::string& part, bo
   slot->enabled.store(enabled, std::memory_order_release);
   slot->seen.store(true, std::memory_order_release);
   slot->configured.store(true, std::memory_order_release);
+}
+
+MeshMod* FindMeshSlot(const std::string& key) {
+  for (auto& candidate : g_meshes) {
+    if (candidate.configured.load(std::memory_order_acquire) && candidate.key == key) {
+      return &candidate;
+    }
+  }
+  for (auto& candidate : g_meshes) {
+    if (!candidate.configured.load(std::memory_order_acquire)) return &candidate;
+  }
+  return nullptr;
+}
+
+void ConfigureG1mPart(const std::filesystem::path& path, uint32_t assetHash,
+                      const std::shared_ptr<const G1mModel>& model, const G1mPart& part,
+                      uint64_t stamp, bool enabled) {
+  const std::string key = path.string() + "|" + std::to_string(part.index);
+  const std::filesystem::path packageRoot = path.parent_path().parent_path();
+  MeshMod* slot = FindMeshSlot(key);
+  if (slot == nullptr) {
+    _MESSAGE("%s: g1m skipped, mesh slot limit reached: %s", kPluginName, path.string().c_str());
+    return;
+  }
+  const bool changed = slot->key != key || slot->packageRoot != packageRoot ||
+                       slot->g1mPath != path || slot->g1m != model ||
+                       slot->assetHash.load() != assetHash ||
+                       slot->assetPart.load() != part.index;
+  if (changed) {
+    slot->configured.store(false, std::memory_order_release);
+    ResetMeshRuntime(*slot);
+    slot->key = key;
+    slot->packageRoot = packageRoot;
+    slot->fmtPath.clear();
+    slot->vbPath.clear();
+    slot->ibPath.clear();
+    slot->g1mPath = path;
+    slot->g1m = model;
+    slot->assetHash.store(assetHash, std::memory_order_release);
+    slot->assetPart.store(part.index, std::memory_order_release);
+    slot->fromCount.store(0, std::memory_order_release);
+    slot->fromStride.store(0, std::memory_order_release);
+    slot->fromStart.store(0, std::memory_order_release);
+  }
+  slot->stamp.store(stamp, std::memory_order_release);
+  slot->enabled.store(enabled, std::memory_order_release);
+  slot->seen.store(true, std::memory_order_release);
+  slot->configured.store(true, std::memory_order_release);
+}
+
+void ConfigureG1mFile(const std::filesystem::path& path, bool enabled) {
+  const uint32_t assetHash = ParseHash(path.stem().string());
+  if (assetHash == 0) {
+    _MESSAGE("%s: g1m filename must be 0x<asset hash>: %s", kPluginName, path.string().c_str());
+    return;
+  }
+  const uint64_t stamp = FileStamp(path);
+  if (stamp == 0) return;
+
+  std::shared_ptr<const G1mModel> model;
+  for (auto& candidate : g_meshes) {
+    if (candidate.configured.load(std::memory_order_acquire) && candidate.g1mPath == path &&
+        candidate.stamp.load(std::memory_order_acquire) == stamp && candidate.g1m != nullptr) {
+      model = candidate.g1m;
+      break;
+    }
+  }
+  if (model == nullptr) {
+    auto parsed = std::make_shared<G1mModel>();
+    std::string error;
+    if (!ParseG1mMesh(path, *parsed, error)) {
+      _MESSAGE("%s: g1m parse failed: %s | %s", kPluginName, path.string().c_str(), error.c_str());
+      for (auto& candidate : g_meshes) {
+        if (candidate.configured.load(std::memory_order_acquire) && candidate.g1mPath == path) {
+          candidate.seen.store(true, std::memory_order_release);
+        }
+      }
+      return;
+    }
+    model = std::move(parsed);
+    _MESSAGE("%s: g1m parsed: %s | %zu submeshes", kPluginName, path.string().c_str(),
+             model->parts.size());
+  }
+
+  const std::filesystem::path packageRoot = path.parent_path().parent_path();
+  for (const G1mPart& part : model->parts) {
+    if (!part.error.empty()) {
+      _MESSAGE("%s: g1m part skipped: %s part %u | %s", kPluginName, path.string().c_str(),
+               part.index, part.error.c_str());
+      continue;
+    }
+    bool overridden = false;
+    for (const auto& candidate : g_meshes) {
+      if (candidate.configured.load(std::memory_order_acquire) &&
+          candidate.seen.load(std::memory_order_acquire) && candidate.g1m == nullptr &&
+          candidate.packageRoot == packageRoot &&
+          candidate.assetHash.load(std::memory_order_acquire) == assetHash &&
+          candidate.assetPart.load(std::memory_order_acquire) == part.index) {
+        _MESSAGE("%s: g1m part overridden by explicit mesh config: %s part %u | %s", kPluginName,
+                 path.string().c_str(), part.index, candidate.key.c_str());
+        overridden = true;
+        break;
+      }
+    }
+    if (!overridden) ConfigureG1mPart(path, assetHash, model, part, stamp, enabled);
+  }
+}
+
+bool PackageEnabled(const std::filesystem::path& root) {
+  std::error_code error;
+  for (const auto& entry : std::filesystem::directory_iterator(root, error)) {
+    if (entry.is_regular_file(error) && entry.path().extension() == ".ini") {
+      return GetPrivateProfileIntA("MeshMod", "Enabled", 1, entry.path().string().c_str()) != 0;
+    }
+  }
+  return true;
+}
+
+void ScanG1mFiles(const std::filesystem::path& root) {
+  std::error_code error;
+  std::filesystem::recursive_directory_iterator iterator(root, error);
+  const std::filesystem::recursive_directory_iterator end;
+  while (!error && iterator != end) {
+    const auto& entry = *iterator;
+    if (entry.is_directory(error) && iterator.depth() >= 3) {
+      iterator.disable_recursion_pending();
+    }
+    if (entry.is_regular_file(error) && entry.path().extension() == ".g1m" &&
+        entry.path().parent_path().filename() == "g1m") {
+      ConfigureG1mFile(entry.path(), PackageEnabled(entry.path().parent_path().parent_path()));
+    }
+    iterator.increment(error);
+  }
+}
+
+void ConfigureG1tFile(const std::filesystem::path& path, bool enabled) {
+  const uint32_t hash = ParseHash(path.stem().string());
+  if (hash == 0) {
+    _MESSAGE("%s: g1t filename must be 0x<asset hash>: %s", kPluginName, path.string().c_str());
+    return;
+  }
+  const std::filesystem::path packageRoot = path.parent_path().parent_path();
+  for (const auto& candidate : g_textures) {
+    if (candidate.configured.load(std::memory_order_acquire) &&
+        candidate.seen.load(std::memory_order_acquire) && !candidate.packed &&
+        candidate.packageRoot == packageRoot &&
+        candidate.hash.load(std::memory_order_acquire) == hash) {
+      _MESSAGE("%s: g1t overridden by explicit DDS: %s | %s", kPluginName,
+               path.string().c_str(), candidate.path.string().c_str());
+      return;
+    }
+  }
+  ConfigureTexture(path, hash, enabled, packageRoot, true);
+}
+
+void ScanG1tFiles(const std::filesystem::path& root) {
+  std::error_code error;
+  std::filesystem::recursive_directory_iterator iterator(root, error);
+  const std::filesystem::recursive_directory_iterator end;
+  while (!error && iterator != end) {
+    const auto& entry = *iterator;
+    if (entry.is_directory(error) && iterator.depth() >= 3) {
+      iterator.disable_recursion_pending();
+    }
+    if (entry.is_regular_file(error) && entry.path().parent_path().filename() == "g1t") {
+      const std::string extension = entry.path().extension().string();
+      if (extension == ".g1t" || extension == ".g1ts") {
+        ConfigureG1tFile(entry.path(), PackageEnabled(entry.path().parent_path().parent_path()));
+      }
+    }
+    iterator.increment(error);
+  }
 }
 
 void ScanMeshMods() {
@@ -336,7 +525,7 @@ void ScanMeshMods() {
                              char text[16] = {};
                              std::snprintf(text, sizeof(text), "%08X", hash);
                              return std::string(text);
-                           }() + ".dds"), hash, enabled);
+                           }() + ".dds"), hash, enabled, ini.parent_path(), false);
         }
 
         std::vector<std::string> parts = SplitList(ReadIni(ini, "MeshMod", "Parts"));
@@ -359,6 +548,8 @@ void ScanMeshMods() {
       iterator.increment(error);
     }
   }
+  ScanG1mFiles(root);
+  ScanG1tFiles(root);
 
   uint32_t meshCount = 0;
   for (auto& slot : g_meshes) {
@@ -366,6 +557,8 @@ void ScanMeshMods() {
         !slot.seen.load(std::memory_order_acquire)) {
       slot.configured.store(false, std::memory_order_release);
       ResetMeshRuntime(slot);
+      slot.g1m.reset();
+      slot.g1mPath.clear();
     }
     if (slot.configured.load(std::memory_order_acquire)) ++meshCount;
   }
@@ -390,42 +583,70 @@ void BuildMesh(MeshMod& slot) {
   if (g_gfxDevice.load(std::memory_order_acquire) == 0) return;
 
   uint32_t stride = 0;
+  uint32_t indexCount = 0;
+  uint32_t topology = 0;
   bool index32 = false;
-  if (!ParseFmt(slot.fmtPath, stride, index32)) {
-    _MESSAGE("%s: mesh mod fmt invalid: %s", kPluginName, slot.fmtPath.string().c_str());
-    return;
+  const uint8_t* vbData = nullptr;
+  const uint8_t* ibData = nullptr;
+  size_t vbSize = 0;
+  size_t ibSize = 0;
+  std::vector<uint8_t> vb;
+  std::vector<uint8_t> ib;
+
+  if (slot.g1m != nullptr) {
+    const uint32_t wanted = slot.assetPart.load(std::memory_order_acquire);
+    const auto found = std::find_if(slot.g1m->parts.begin(), slot.g1m->parts.end(),
+                                    [wanted](const G1mPart& part) { return part.index == wanted; });
+    if (found == slot.g1m->parts.end() || !found->error.empty()) return;
+    stride = found->stride;
+    indexCount = found->indexCount;
+    topology = found->topology;
+    index32 = found->index32;
+    vbData = found->vb;
+    ibData = found->ib;
+    vbSize = found->vbBytes;
+    ibSize = found->ibBytes;
+  } else {
+    if (!ParseFmt(slot.fmtPath, stride, index32)) {
+      _MESSAGE("%s: mesh mod fmt invalid: %s", kPluginName, slot.fmtPath.string().c_str());
+      return;
+    }
+    if (!ReadWholeFile(slot.vbPath, vb) || !ReadWholeFile(slot.ibPath, ib)) return;
+    const uint32_t indexBytes = index32 ? 4 : 2;
+    indexCount = static_cast<uint32_t>(ib.size() / indexBytes);
+    vbData = vb.data();
+    ibData = ib.data();
+    vbSize = vb.size();
+    ibSize = ib.size();
   }
+  if (indexCount == 0 || vbData == nullptr || ibData == nullptr || vbSize == 0 || ibSize == 0) return;
+
   const uint32_t expectedStride = slot.fromStride.load(std::memory_order_acquire);
   if (expectedStride != 0 && stride != expectedStride) {
     _MESSAGE("%s: mesh mod stride mismatch: %s has %u, source requires %u", kPluginName,
              slot.key.c_str(), stride, expectedStride);
     return;
   }
-
-  std::vector<uint8_t> vb;
-  std::vector<uint8_t> ib;
-  if (!ReadWholeFile(slot.vbPath, vb) || !ReadWholeFile(slot.ibPath, ib)) return;
   const uint32_t indexBytes = index32 ? 4 : 2;
-  const uint32_t indexCount = static_cast<uint32_t>(ib.size() / indexBytes);
-  if (indexCount == 0) return;
-
-  void* vertexBuffer = UploadMeshBuffer(vb.data(), vb.size(), stride);
-  void* indexBuffer = UploadMeshBuffer(ib.data(), ib.size(), indexBytes);
+  void* vertexBuffer = UploadMeshBuffer(vbData, vbSize, stride);
+  void* indexBuffer = UploadMeshBuffer(ibData, ibSize, indexBytes);
   if (vertexBuffer == nullptr || indexBuffer == nullptr) {
     _MESSAGE("%s: mesh mod buffer creation failed: %s", kPluginName, slot.key.c_str());
     return;
   }
   slot.vb.store(reinterpret_cast<uintptr_t>(vertexBuffer), std::memory_order_release);
   slot.ib.store(reinterpret_cast<uintptr_t>(indexBuffer), std::memory_order_release);
-  slot.vbBytes.store(vb.size(), std::memory_order_release);
-  slot.ibBytes.store(ib.size(), std::memory_order_release);
+  slot.vbBytes.store(vbSize, std::memory_order_release);
+  slot.ibBytes.store(ibSize, std::memory_order_release);
   slot.indexCount.store(indexCount, std::memory_order_release);
   slot.stride.store(stride, std::memory_order_release);
   slot.index32.store(index32, std::memory_order_release);
+  slot.topology.store(topology, std::memory_order_release);
   slot.loadedStamp.store(stamp, std::memory_order_release);
   slot.ready.store(true, std::memory_order_release);
-  _MESSAGE("%s: mesh mod ready: %s | %u indices, stride %u", kPluginName, slot.key.c_str(),
-           indexCount, stride);
+  _MESSAGE("%s: mesh mod ready: %s | %u indices, stride %u, topology %u, vb %zu bytes, "
+           "ib %zu bytes", kPluginName, slot.key.c_str(), indexCount, stride, topology, vbSize,
+           ibSize);
 }
 
 }  // namespace
@@ -480,6 +701,8 @@ bool ApplyMeshModReplacement(const DrawSample& sample, uint32_t count, uint32_t 
       }
     }
     slot.matchedDraws.fetch_add(1, std::memory_order_relaxed);
+    const uint32_t topology = slot.topology.load(std::memory_order_acquire);
+    if (topology != 0) payload[0] = (payload[0] & 0xFFFFu) | (topology << 16);
     payload[3] = 0;
     payload[4] = slot.indexCount.load(std::memory_order_acquire);
     slot.swappedDraws.fetch_add(1, std::memory_order_relaxed);
@@ -628,10 +851,27 @@ void AppendMeshModTextureHashes(std::vector<uint32_t>& hashes) {
   }
 }
 
-void MarkMeshModTextureApplied(uint32_t assetHash) {
+bool MeshModTextureNeedsApply(uint32_t assetHash, uintptr_t resource) {
+  bool packedFound = false;
+  for (const auto& slot : g_textures) {
+    if (!slot.configured.load(std::memory_order_acquire) ||
+        !slot.enabled.load(std::memory_order_acquire) || !slot.packed ||
+        slot.hash.load(std::memory_order_acquire) != assetHash) continue;
+    packedFound = true;
+    if (slot.appliedStamp.load(std::memory_order_acquire) !=
+            slot.stamp.load(std::memory_order_acquire) ||
+        slot.appliedResource.load(std::memory_order_acquire) != resource) {
+      return true;
+    }
+  }
+  return !packedFound ? true : false;
+}
+
+void MarkMeshModTextureApplied(uint32_t assetHash, uintptr_t resource) {
   for (auto& slot : g_textures) {
     if (slot.configured.load(std::memory_order_acquire) &&
         slot.hash.load(std::memory_order_acquire) == assetHash) {
+      slot.appliedResource.store(resource, std::memory_order_release);
       slot.appliedStamp.store(slot.stamp.load(std::memory_order_acquire), std::memory_order_release);
     }
   }

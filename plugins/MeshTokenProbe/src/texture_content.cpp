@@ -461,9 +461,7 @@ using FnCreatePlacedResource = long (*)(void* self, void* heap, uint64_t heapOff
                                         void** out);
 FnCreatePlacedResource g_origCreatePlacedResource = nullptr;
 
-// CreateReservedResource: the tiled form a streaming texture is likely created with. Those
-// resources never appeared in the inventory, which is consistent with the fact that no
-// buffer upload into a known texture was ever observed.
+// Streaming textures use reserved resources with separately mapped tile storage.
 using FnCreateReservedResource = long (*)(void* self, const void* desc, uint32_t initialState,
                                           const void* optimizedClearValue, const Guid* iid,
                                           void** out);
@@ -475,7 +473,7 @@ long HookCreateReservedResource(void* self, const void* desc, uint32_t initialSt
   if (original == nullptr) return -1;
   const long result = original(self, desc, initialState, optimizedClearValue, iid, out);
   if (result >= 0 && out != nullptr && *out != nullptr && desc != nullptr) {
-    RecordTextureResource(*out, desc, 4 /* reserved */);
+    RecordTextureResource(*out, desc, 4 /* reserved */, reinterpret_cast<uintptr_t>(out));
   }
   return result;
 }
@@ -539,8 +537,6 @@ void PatchCommandListCopy(void* list) {
     vtable[slotOffset / sizeof(void*)] = replacement;
     VirtualProtect(&vtable[slotOffset / sizeof(void*)], sizeof(void*), old, &old);
   };
-  patchSlot(kVtableCreateReservedResource, reinterpret_cast<void*>(&HookCreateReservedResource),
-            reinterpret_cast<void**>(&g_origCreateReservedResource));
   patchSlot(kVtableCopyResource, reinterpret_cast<void*>(&HookCopyResource),
             reinterpret_cast<void**>(&g_origCopyResource));
   patchSlot(kVtableCopyBufferRegion, reinterpret_cast<void*>(&HookCopyBufferRegion),
@@ -556,12 +552,38 @@ void PatchCommandListCopy(void* list) {
   }
 }
 
+void PatchReservedResource(void* device) {
+  if (device == nullptr || g_origCreateReservedResource != nullptr) return;
+  void** vtable = nullptr;
+  std::memcpy(&vtable, device, sizeof(vtable));
+  if (vtable == nullptr) return;
+  const ModuleRange d3d12 = FindD3D12Range();
+  void* target = vtable[kVtableCreateReservedResource / sizeof(void*)];
+  const uintptr_t value = reinterpret_cast<uintptr_t>(target);
+  if (target == nullptr || d3d12.start == 0 || value < d3d12.start || value >= d3d12.end) return;
+
+  g_origCreateReservedResource = reinterpret_cast<FnCreateReservedResource>(target);
+  DWORD previous = 0;
+  if (VirtualProtect(&vtable[kVtableCreateReservedResource / sizeof(void*)], sizeof(void*),
+                     PAGE_READWRITE, &previous) == 0) {
+    g_origCreateReservedResource = nullptr;
+    return;
+  }
+  vtable[kVtableCreateReservedResource / sizeof(void*)] =
+      reinterpret_cast<void*>(&HookCreateReservedResource);
+  VirtualProtect(&vtable[kVtableCreateReservedResource / sizeof(void*)], sizeof(void*), previous,
+                 &previous);
+  _MESSAGE("%s: texture content - CreateReservedResource hooked on device at %p", kPluginName,
+           target);
+}
+
 long HookD3D12CreateDevice(void* adapter, uint32_t minFeatureLevel, const Guid* iid,
                            void** device) {
   const FnD3D12CreateDevice original = g_origCreateDevice;
   if (original == nullptr) return -1;
   const long result = original(adapter, minFeatureLevel, iid, device);
   if (result >= 0 && device != nullptr && *device != nullptr) {
+    PatchReservedResource(*device);
     void** vtable = nullptr;
     std::memcpy(&vtable, *device, sizeof(vtable));
     if (vtable != nullptr) {
@@ -714,6 +736,7 @@ long HookCreateDeviceViaIat(void* adapter, uint32_t minFeatureLevel, const Guid*
     // Hand it to the same code path the inline hook uses.
     HookD3D12Module(nullptr);  // no-op, keeps the state machine honest
     g_origCreateDevice = original;
+    PatchReservedResource(*device);
     void** vtable = nullptr;
     std::memcpy(&vtable, *device, sizeof(vtable));
     const ModuleRange d3d12 = FindD3D12Range();

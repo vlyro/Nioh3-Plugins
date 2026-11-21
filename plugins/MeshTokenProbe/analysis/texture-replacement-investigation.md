@@ -1,7 +1,7 @@
 # Nioh 3 纹理热替换 —— 调查记录与交接（2026-11-19）
 
 > 目标：不重启游戏，按热键把改好的贴图写进已加载的纹理（对应 Nioh 2 那种 3DMigoto `t0/t1/...` 设计）。
-> 结果：**资产哈希定位与 DDS → GPU 热写均已实现并运行验证**。网格替换已可用。
+> 状态：网格替换、G1T/G1TS → GPU 热写和 SRV 重绑定均已验证；`0xC671A7F1` 已显示预期的 mod 衣服样式。资源定位过程见 §13–14。
 > 本文档记录已验证事实、已排除路径、上一轮代码的问题，以及后续突破（见 §7）。
 
 ---
@@ -14,8 +14,8 @@
 | 纹理清单（宽/高/格式/mips/堆类型，3200+ 条，含 committed/placed/reserved） | ✅ 可用，但旧记录可能在地址复用后过时 |
 | 资产哈希 → 引擎对象（`GetResIdByFileKtid` → `GetResItemById` → `GameAsset+0x10`） | ✅ 可用 |
 | 内容哈希（上传字节 → FNV-1a） | ⚠️ 算法正确（g1ts 与 DDS 哈希一致），但**只覆盖到 4~18 张无关纹理** |
-| **哈希 → 具体 `ID3D12Resource`** | ✅ **已完成，见 §7** |
-| 描述符层换纹理槽（3DMigoto 路线） | ❌ 不再需要用于资产映射；旧钩子从未被调用（见 §4） |
+| **哈希 → 实际渲染纹理** | ✅ 资产链到 `resourceSlot+0x18`，新资源更新该 SRV；画面已验证（§14） |
+| 描述符/抓帧资源核对 | ✅ 已用 API Inspector 找到 `Resource_33811`；旧钩子从未被调用（见 §4） |
 
 ---
 
@@ -273,3 +273,114 @@ DDS 使用 §8/§9 的可变布局 GPU 路径，不调用 LooseFileLoader。
 - 旧 `TextureHashes` 为空时也能工作；F9 会合并旧列表与所有包纹理并去重。
 
 未就绪的流式资产会显示空资源链并跳过，不应误判为写成功。完整 ini 示例见 README。
+
+---
+
+## 11. G1T/G1TS 原文件兼容与重复写入风险（2026-11-21）
+
+新增 `g1t_texture.cpp` 和 `g1t/` 包扫描。首版只解码单纹理、单层 2D BC 格式，支持流式
+zlib/raw-deflate chunk、DX12 64KB tiled BC 还原，以及 legacy/DX10 DDS 生成。显式
+`textures/0x<hash>.dds` 在同包内覆盖容器文件。
+
+对旧 mod 的六个原文件（两个 `.g1t`、四个 `.g1ts`）进行验证，C++ 生成的 DDS 长度和 CRC32
+全部与 `g1t_tool_v3.py` 的 `build_dds()` 完全一致。第一次 GPU 测试中五个资源完成上传和
+mip 0 回读；`0xB1BAEE23` 是同布局原资源写入，回读不一致。第二次 F9 时，第一次创建的
+新资源也进入同布局原地写入路径，随后游戏卡死并由用户强制结束。测试文件已删除。
+
+因此不能把解码 CRC 正确等同于 GPU 路径安全。修正版改为：所有 G1T/G1TS 即使同布局也创建
+新资源并交换资源槽；记录成功时的文件指纹和资源地址，两者不变则跳过重复 GPU 上传。
+旧 DDS 路径保持原行为。
+
+修正版随后在 PID `23916` 中重新验证：`0xB1BAEE23` 首次上传及回读成功，第二次 F9 明确
+记录 `unchanged skipped`；触碰文件后，旧、新资源均为 2048x2048 BC1/10 mips，日志仍确认
+创建新资源并成功回读，没有原地写。`0x1F3C526E`、`0x4DCA9955`、`0xB18E6DC7` 和
+`0xC671A7F1` 也分别完成新资源上传。全量重复 F9 时这五个已就绪资产全部跳过，游戏保持响应，
+draw 计数持续增长。`0x27A9BBB6` 本轮资源链未就绪而跳过，其解码 CRC 与上一轮 GPU 上传已验证。
+测试包最终移除并回到 `0 textures`。上述结论仅覆盖已测试的单层 2D BC 文件，不外推到其他容器类型。
+
+---
+
+## 12. StreamingTexContext 的多资源槽问题（2026-11-21）
+
+用户实测 `0xED9B4309` 的 mesh 已变化，但其 `0xC671A7F1.g1ts` 衣服贴图没有变化；此前的
+`mip 0 readback ok` 因而不能作为画面生效的充分条件。该次查询中 `textureData+0x00` 的原资源仅为
+256x256、单 mip，明显不是完整衣服纹理。CE 只读扫描同一 `textureData` 发现至少三份 D3D12 资源：
+`+0x00`、`+0xC0`、`+0x180`，而旧代码始终只替换第一项。
+
+不再使用 CE 远程调用 GetDesc（未取得有效结果且进程随后退出）。修正版在插件原有 replay 线程上传前，
+以 `0xC0` 为步长枚举连续资源项，通过 COM `GetDesc` 记录尺寸，优先选择与源 DDS 的宽高、格式、
+mip 和数组布局完全匹配的项，其次选择格式匹配且 mip/面积更完整的项。缓存判断移到目标选择之后，
+资源槽交换也使用选中的槽。部署后的候选日志和衣服画面 A/B 仍待验证，不能提前宣称映射已修正。
+
+补充：把 CE 指针图与插件纹理清单按资源地址关联后，在当前 `streamEntry` 子树中找到一份
+2048x2048、BC7、10 mips、单层的完整资源，路径为
+`streamEntry+0xF0 → +0x10 → +0x198 → +0x10`。另一份同规格候选位于对象其它全局分支，不能选用。
+固定 `0xC0` 数组假设因此已放弃，改为当前 `streamEntry` 可写堆子树的有界 BFS（最多 256 节点），
+只接受与已知资源虚表一致的对象并优先完整布局匹配。该版本已编译，画面验证待重启。
+
+BFS 版本在 F9 后再次卡住，日志停在解码之后、候选输出之前，故已完全删除堆扫描。当前版本只做
+`streamEntry+0xF0 → +0x10 → +0x198 → +0x10` 四次固定指针读取，在插件原线程调用 GetDesc，
+匹配完整布局或更高完整度后才替换对应槽；不再枚举对象图。该版本已构建部署，尚待新的画面验证。
+
+直接路径验证结果：`streamEntry+0xF0 → +0x10 → +0x198 → +0x10` 的候选资源实际为
+1024x1024、fmt 79（BC5）、9 mips，并非 C671 的 BC7 完整纹理。选择器因格式不匹配而未替换该槽；
+低清槽仍被写入，所以此路径也不能解决衣服无变化。Nsight 对当前 PID 的附加抓帧返回
+`Cannot find process`，尚未取得真实 draw 的纹理绑定。后续结论必须等待真实画面/绑定证据。
+
+
+---
+
+## 13. 抓帧确认实际资源与 reserved 路径（2026-11-21 后续）
+
+对下面两份真实抓帧做了离线分析：
+
+```text
+原版：D:/NVIDIA Nsight Graphics/GraphicsCaptures/Nioh3_2026_11_21_19_31_06.ngfx-capture
+修改：D:/NVIDIA Nsight Graphics/GraphicsCaptures/Nioh3_2026_11_21_19_32_47.ngfx-capture
+事件：D:/NVIDIA Nsight Graphics/Nioh3_2026_11_21_19_32_47.ngfx-capture_EventList.csv
+```
+
+修改抓帧的事件 `12187` 是 `IndexCountPerInstance=132081` 的衣服 draw。其 root 11 为
+`DescriptorHeap_1943 @ 534983 B`；事件 936 从 `Heap1941@304` 复制两项，事件 930 又将
+`Heap57@10582` 复制到该槽。Nsight Graphics Debugger 的 API Inspector 在 PS/Textures 中显示
+实际资源为 `Resource_33811`，格式 `BC7_UNORM_SRGB`，mips `[0-9]`。对象索引还明确记录它由
+`ID3D12Device_CreateReservedResource` 创建。这与 C671 的 BC7/10-mip 源文件吻合，证明此前
+写入的低清资源不是这个 draw 使用的资源；但 UID 本身不是游戏进程中的资源地址。
+
+检查代码还发现：`texture_content.cpp` 曾把设备槽 `0xF0` 当成命令列表槽打补丁。命令列表的
+`0xF0` 实际是 `SetGraphicsRootSignature`，不能用来观察 `CreateReservedResource`。当前版本已
+删除该错误补丁，改在真实设备的 `0xF0` 安装钩子，并记录 reserved 资源地址、创建时输出槽及
+布局。命令列表的 `0x80/0x88/0x78` 拷贝钩子保持不变。
+
+`SelectPackedTextureTarget` 不再走 §12 已证伪的固定指针路径，也不恢复卡死过的 BFS。它只读
+当前 `textureData` 的 `[0, 0x400)` 固定窗口，将指针与创建时已登记的 reserved 资源精确比较；
+不调用未知对象的 `GetDesc`。只有一个候选，或只有一个与源 DDS 完整匹配的候选时才选择它，
+否则保留原目标并记录歧义。创建清单可能存在地址复用，后续需以当前进程实测为准。
+
+该版本已构建并部署，但部署时游戏和 CE 均已退出，尚无新日志或画面 A/B。下一次验证必须在
+同一衣服场景按一次 F9，先检查 reserved 创建日志、`textureData` 候选和所选槽，再检查衣服画面；
+只有实际画面变化且重复 F9 不卡死，才能认定 C671 映射修复。
+
+
+---
+
+## 14. 从资源槽转向 SRV 描述符（已验证）
+
+PID `24600` 的新版实测：F9 后游戏保持响应，C671 的旧资源为 512x512、fmt70、8 mips，
+`textureData` 的 1KB 窗口中没有已登记 reserved 资源，因此§13的候选选择器未改变目标，仍创建并
+写入了2048x2048 BC7/10-mip新资源，mip0回读正确。这再次证明回读不等于画面生效。
+
+CE 单级只读读取得到本进程链：
+`object=0x22B6CBB48A0 → streamEntry=0x22B4B9523E0 → poolEntry=0x22AD7DF4B50 →
+textureData/resourceSlot=0x22B377D6310`。`resourceSlot+0x18` 保存 `0x22D24D86F40`，其内容按
+32字节描述符项排列，符合SRV来源堆描述符句柄的形态。相邻 streamEntry 项已核对属于其他资产，
+不能枚举后按尺寸选择；reserved创建时的输出参数地址也反复重用，不能当作持久映射。
+
+最终实现是在新纹理完成上传与回读后，读取 `resourceSlot+0x18`，以源DDS的格式、mip和
+数组布局创建完整SRV描述，再调用 `ID3D12Device::CreateShaderResourceView` 更新该描述符。这样
+不需要先取得旧reserved资源指针；引擎下一帧复制描述符时会引用新资源。
+
+PID `4924` 的端到端验证通过：C671 原资源已是2048x2048、fmt97、10 mips，F9 创建并回读
+2048x2048 BC7/10-mip新资源，日志确认 `descriptor=0x2C39A64A760 → resource=0x2C7C8EB5520`
+的SRV更新。用户确认衣服已变成预期的 mod 样式。第二次 F9 在资源选择后明确记录
+`packed file and resource are unchanged`，没有重复GPU上传，游戏持续响应。

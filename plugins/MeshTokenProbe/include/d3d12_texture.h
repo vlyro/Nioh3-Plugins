@@ -40,14 +40,16 @@ struct TextureInfo {
   uint32_t height = 0;
   uint32_t mips = 0;
   uint32_t format = 0;
-  uint32_t heapType = 0;  // 1 = DEFAULT, 2 = UPLOAD, 3 = READBACK
+  uint32_t arraySize = 0;
+  uint32_t heapType = 0;  // 1 = DEFAULT, 2 = UPLOAD, 3 = READBACK, 4 = reserved
   uint64_t tick = 0;      // GetTickCount64 at creation
   uint32_t assetHint = 0; // asset hash of the file opened just before creation
 };
 
 // Records a texture created outside CreateCommittedResource (placed resource), so the
 // inventory covers the staging textures too.
-void RecordTextureResource(void* resource, const void* resourceDesc, uint32_t heapType);
+void RecordTextureResource(void* resource, const void* resourceDesc, uint32_t heapType,
+                           uintptr_t resourceSlot = 0);
 
 // The real ID3D12Device, resolved from one of our own resources. 0 until a buffer exists.
 uintptr_t D3D12Device();

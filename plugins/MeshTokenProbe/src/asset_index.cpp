@@ -7,6 +7,7 @@
 
 #include "config.h"
 #include "d3d12_texture.h"
+#include "mesh_asset.h"
 #include "mesh_mods.h"
 #include "texture_replace.h"
 
@@ -363,6 +364,7 @@ void RunPendingAssetLookup() {
 
     std::vector<uint32_t> hashes = g_config.textureHashes;
     AppendMeshModTextureHashes(hashes);
+    AppendMeshModModelHashes(hashes);
     std::sort(hashes.begin(), hashes.end());
     hashes.erase(std::unique(hashes.begin(), hashes.end()), hashes.end());
 
@@ -373,19 +375,38 @@ void RunPendingAssetLookup() {
       const uint32_t resId = g_getResIdByFileKtid(reinterpret_cast<void*>(idManager), hash);
       const uint64_t t1 = GetTickCount64();
       if (resId == 0) {
+        ApplyMeshModAssetMapping(hash, nullptr, 0);
         _MESSAGE("%s: asset 0x%08X - not loaded", kPluginName, hash);
         continue;
       }
       const uintptr_t asset = reinterpret_cast<uintptr_t>(
           g_getResItemById(reinterpret_cast<void*>(idManager), resId));
       const uint64_t t2 = GetTickCount64();
-      if (asset == 0) continue;
+      if (asset == 0) {
+        ApplyMeshModAssetMapping(hash, nullptr, 0);
+        continue;
+      }
       const uintptr_t object = Read<uintptr_t>(asset + kGameAssetObject);
       _MESSAGE("%s: asset 0x%08X -> resId 0x%X item=0x%llX object=0x%llX (resId %llu ms, item %llu ms)",
                kPluginName, hash, resId, static_cast<unsigned long long>(asset),
                static_cast<unsigned long long>(object),
                static_cast<unsigned long long>(t1 - t0),
                static_cast<unsigned long long>(t2 - t1));
+
+      MeshAssetPart meshParts[kMaxMeshAssetParts];
+      uint32_t meshPartCount = 0;
+      const MeshAssetStatus meshStatus =
+          ReadMeshAsset(asset, meshParts, kMaxMeshAssetParts, &meshPartCount);
+      if (meshStatus != MeshAssetStatus::kNotModel) {
+        if (meshStatus == MeshAssetStatus::kReady) {
+          ApplyMeshModAssetMapping(hash, meshParts, meshPartCount);
+        } else {
+          ApplyMeshModAssetMapping(hash, nullptr, 0);
+          _MESSAGE("%s: model map 0x%08X - geometry is not ready or uses an unsupported layout",
+                   kPluginName, hash);
+        }
+        continue;
+      }
 
       ResourceDesc desc{};
       uintptr_t resourceSlot = 0;

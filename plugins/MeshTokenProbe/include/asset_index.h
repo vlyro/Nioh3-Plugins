@@ -28,7 +28,7 @@ void InstallFileWatch();
 // The asset hash of the most recent file open that no texture has claimed yet, or 0.
 uint32_t ClaimAssetHashForTexture();
 
-// Marks "the hotkey was pressed": the next token hook runs the lookup.
+// Marks "the hotkey was pressed": the next token hook resolves configured model/texture assets.
 void RequestAssetLookup();
 
 // Executes a pending lookup. Runs on the replay thread, inside a token hook.

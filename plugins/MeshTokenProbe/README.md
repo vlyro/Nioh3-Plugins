@@ -159,9 +159,24 @@ VertexBuffer=mesh/1.vb
 IndexBuffer=mesh/1.ib
 ```
 
-`Match=原索引数:原stride[:原起始]` 选择要替换的原始 draw；`Format/VertexBuffer/IndexBuffer`
-可省略，默认分别是 `mesh/<Part编号>` 的对应后缀。`.fmt` 至少提供 `stride` 和
-`format: DXGI_FORMAT_R16_UINT/R32_UINT`。新 stride 必须与 Match 的 stride 一致。
+`Match=原索引数:原stride[:原起始]` 是旧的调试匹配方式；同索引数和 stride 的无关部件也会命中，
+不能作为可靠的资产身份。推荐使用 `Model` 自动定位：
+
+```ini
+[MeshMod]
+Enabled=1
+Model=0xED9B4309
+Parts=2
+
+[Part2]
+; Submesh=2 可省略；默认使用 Part 后面的编号。
+; 默认读取 mesh/2.fmt、mesh/2.vb、mesh/2.ib，不写 Match。
+```
+
+`Model` 模式通过引擎资产索引取得 `ModelData`，再读取它的 VB/IB 描述块。插件按资产和
+submesh 序号取得原始 VB、IB、StartIndex、IndexCount 和 stride，不要求手工查 draw。
+`Format/VertexBuffer/IndexBuffer` 仍可覆盖默认文件路径。`.fmt` 至少提供 `stride` 和
+`format: DXGI_FORMAT_R16_UINT/R32_UINT`，新 stride 必须与原部件一致。
 未填写 `Textures` 时会自动扫描包内 `textures/*.dds`，文件名必须是 `0x<哈希>.dds`。
 
 按 F9 会重新扫描所有包、上传新增或变化的 mesh，并处理包内纹理。每个部件都有独立的
@@ -170,6 +185,8 @@ VB/IB 和 KTGL 视图；日志中的 `candidates/matched/draws/vb/ib` 可用于�
 
 ## 限制
 
+- `Model` 自动绑定目前只接管单顶点流部件；多流部件会跳过。若原 VB/IB 还被其他绘制范围使用，插件会拒绝自动绑定，避免误替换。该保护依赖当前 draw 表，不能证明所有未出现过的共享情况。
+- 目前仍读取导出的 `.fmt/.vb/.ib`；`Model` 解决的是资产定位，不代表已经实现直接解析整个 `.g1m`。
 - 只采样**索引/非索引绘制**，不采样 `ExecuteIndirect` / `DispatchMesh`。角色不走那两条。
 - 标记只记录"最近一次设置的 marker"，没有做嵌套栈。同一个 marker 下多个 pass 会混在一起——对 hunting 够用。
 - **这个版本 marker 全为 0**（A0..A4 计数都是 0），说明 release 版没有启用 token 标记通道。要做 pass 归属，得改成 hook D3D12 的 `BeginEvent`。

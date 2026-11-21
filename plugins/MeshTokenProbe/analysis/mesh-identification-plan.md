@@ -1,3 +1,12 @@
+> **2026-11-21 已完成核心映射。** 三个当前加载的 ModelData（共 10 个部件）已交叉验证：
+> `GameAsset+0x10 → ModelData+0x08` 得到模型上下文；`context+0x48` 是 IB 描述块，
+> `context+0x50` 是 VB 描述块。两块首 qword 都是部件数。IB 项从 `block+8` 开始、
+> 大小 `0x18`，保存 `StartIndex/IndexCount/IB`；VB 项大小 `0x28`，保存 stride、
+> 三个 VB 流槽和顶点数。这些值与 draw 表中的真实 VB/IB 对逐项一致，不再依赖
+> `count:stride` 猜资产。代码见 `src/mesh_asset.cpp`，自动替换接入 `src/mesh_mods.cpp`。
+>
+> **以下是原设计记录，保留用于说明探索过程；其中 GpuBufferCreate 关联方案后来被实测否定。**
+
 # 网格识别：按资产找网格（路线 B）—— 设计与实验计划
 
 > 目标：modder **只在文件层面按资产操作**，插件自己找到该资产对应的顶点缓冲与 draw，

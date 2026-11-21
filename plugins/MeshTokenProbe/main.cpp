@@ -142,7 +142,7 @@ void WorkerThread() {
         _MESSAGE("%s: texture inventory failed", kPluginName);
       }
 
-      // Resolving a texture hash runs engine lookups, so it is handed to the replay
+      // Model/texture lookups call into the engine, so they are handed to the replay
       // thread: this only marks the request.
       if (manual) RequestAssetLookup();
     }

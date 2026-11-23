@@ -43,13 +43,7 @@ struct Config {
   int ownViewMode = 1;
 
   // Diagnostic: record every 2D texture the engine creates and list them on the hotkey.
-  // This is the input for texture replacement, which needs the resource behind a texture.
   bool textureInventory = true;
-
-  // CopyTextureRegion hook for the content hash. OFF by default: getting a command list
-  // out of the device crashed the process (see texture_content.cpp), so it has to be
-  // opted into once a safe way to reach a command list exists.
-  bool textureContentHash = false;
 
   // Texture assets to resolve on the hotkey (TextureHashes=0x4DCA9955,...). The engine's
   // own asset lookup turns each into the object it created, and from there into the

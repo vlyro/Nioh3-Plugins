@@ -6,16 +6,29 @@
 #include <limits>
 
 #include "d3d12_texture.h"
+#include "diagnostics.h"
 #include "g1t_texture.h"
+#include "texture_content.h"
 #include "mesh_mods.h"
 
 namespace {
+
+const char* ReleasePhase(ID3D12Resource*) { return "texture.release.resource.begin"; }
+const char* ReleasePhase(ID3D12CommandQueue*) { return "texture.release.queue.begin"; }
+const char* ReleasePhase(ID3D12CommandAllocator*) { return "texture.release.allocator.begin"; }
+const char* ReleasePhase(ID3D12GraphicsCommandList*) { return "texture.release.command-list.begin"; }
+const char* ReleasePhase(ID3D12Fence*) { return "texture.release.fence.begin"; }
 
 template <class T>
 struct ComPtr {
   T* value = nullptr;
   ~ComPtr() {
-    if (value != nullptr) value->Release();
+    if (value != nullptr) {
+      const uintptr_t address = reinterpret_cast<uintptr_t>(value);
+      DiagnosticCheckpoint(ReleasePhase(value), 0, address);
+      value->Release();
+      DiagnosticCheckpoint("texture.release.end", 0, address);
+    }
   }
   T* operator->() const { return value; }
   T* Detach() {
@@ -25,7 +38,12 @@ struct ComPtr {
   }
 };
 
+struct CleanupCheckpoint {
+  ~CleanupCheckpoint() { DiagnosticCheckpoint("texture.locals-destroyed"); }
+};
+
 std::vector<uintptr_t> g_ownedReplacementTextures;
+ComPtr<ID3D12CommandQueue> g_uploadQueue;
 
 struct DdsInfo {
   uint32_t width = 0;
@@ -112,58 +130,6 @@ uintptr_t ReadTargetPointer(uintptr_t address) {
   uintptr_t value = 0;
   std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(value));
   return value;
-}
-
-void SelectPackedTextureTarget(uint32_t assetHash, const DdsInfo& dds, uintptr_t& resourceAddress,
-                               uintptr_t& resourceSlot) {
-  struct Candidate {
-    TextureInfo info;
-    uintptr_t slot;
-  };
-  std::vector<Candidate> candidates;
-  const uint32_t count = TextureInventoryCount();
-  for (uintptr_t offset = 0; offset < 0x400; offset += sizeof(uintptr_t)) {
-    const uintptr_t address = ReadTargetPointer(resourceSlot + offset);
-    if (address == 0 || address == resourceAddress) continue;
-    for (uint32_t i = 0; i < count; ++i) {
-      TextureInfo info{};
-      if (!GetTextureInfo(i, &info) || info.resource != address || info.heapType != 4) continue;
-      const auto existing = std::find_if(candidates.begin(), candidates.end(),
-                                         [&](const Candidate& item) { return item.info.resource == address; });
-      if (existing == candidates.end()) candidates.push_back({info, resourceSlot + offset});
-      break;
-    }
-  }
-
-  const Candidate* exact = nullptr;
-  uint32_t exactCount = 0;
-  for (const Candidate& candidate : candidates) {
-    const TextureInfo& info = candidate.info;
-    const bool matches = info.width == dds.width && info.height == dds.height &&
-                         info.mips == dds.mips && info.arraySize == dds.arraySize &&
-                         CanonicalFormat(info.format) == CanonicalFormat(dds.format);
-    _MESSAGE("%s: texture target 0x%08X textureData+0x%03X -> reserved resource=0x%llX | "
-             "%ux%u fmt %u mips %u array %u%s", kPluginName, assetHash,
-             static_cast<unsigned>(candidate.slot - resourceSlot),
-             static_cast<unsigned long long>(info.resource), info.width, info.height, info.format,
-             info.mips, info.arraySize, matches ? " exact" : "");
-    if (matches) {
-      exact = &candidate;
-      ++exactCount;
-    }
-  }
-
-  const Candidate* selected = exactCount == 1 ? exact : (candidates.size() == 1 ? &candidates[0] : nullptr);
-  if (selected == nullptr) {
-    _MESSAGE("%s: texture target 0x%08X has no unique reserved resource in textureData (%u found)",
-             kPluginName, assetHash, static_cast<uint32_t>(candidates.size()));
-    return;
-  }
-  resourceAddress = selected->info.resource;
-  resourceSlot = selected->slot;
-  _MESSAGE("%s: texture target 0x%08X selected reserved resource=0x%llX slot=0x%llX",
-           kPluginName, assetHash, static_cast<unsigned long long>(selected->info.resource),
-           static_cast<unsigned long long>(resourceSlot));
 }
 
 bool ParseDds(const std::vector<uint8_t>& data, DdsInfo& info, std::string& error) {
@@ -302,13 +268,9 @@ void Transition(ID3D12GraphicsCommandList* list, ID3D12Resource* resource,
 }
 
 void UpdateTextureDescriptor(uint32_t assetHash, ID3D12Device* device, ID3D12Resource* resource,
-                             const DdsInfo& dds, uintptr_t resourceSlot) {
-  const uintptr_t handle = ReadTargetPointer(resourceSlot + 0x18);
-  if (handle == 0 || (handle & 7) != 0 || !ReadableTarget(handle, 32)) {
-    _MESSAGE("%s: texture 0x%08X has no readable SRV descriptor at resourceSlot+0x18",
-             kPluginName, assetHash);
-    return;
-  }
+                             const DdsInfo& dds, uintptr_t handle, uintptr_t expectedResource) {
+  if (handle == 0 || (handle & 7) != 0 || !ReadableTarget(handle, 32)) return;
+  DiagnosticCheckpoint("texture.srv.begin", assetHash, handle);
 
   D3D12_SHADER_RESOURCE_VIEW_DESC view{};
   view.Format = static_cast<DXGI_FORMAT>(dds.format);
@@ -328,16 +290,71 @@ void UpdateTextureDescriptor(uint32_t assetHash, ID3D12Device* device, ID3D12Res
     view.Texture2DArray.PlaneSlice = 0;
     view.Texture2DArray.ResourceMinLODClamp = 0.0f;
   }
+  D3D12_SHADER_RESOURCE_VIEW_DESC originalView{};
+  DiagnosticCheckpoint("texture.srv-freeze.begin", assetHash, handle);
+  FreezeShaderResourceView(handle);
+  DiagnosticCheckpoint("texture.srv-freeze.end", assetHash, handle);
+  DiagnosticCheckpoint("texture.srv-source.begin", assetHash, handle);
+  bool hasOriginal = FindShaderResourceViewDesc(handle, &originalView);
+  DiagnosticCheckpoint("texture.srv-source.end", assetHash, hasOriginal ? 1 : 0);
+  if (hasOriginal && CanonicalFormat(originalView.Format) != CanonicalFormat(dds.format)) {
+    _MESSAGE("%s: texture 0x%08X rejected incompatible original SRV format=%u, DDS format=%u",
+             kPluginName, assetHash, static_cast<uint32_t>(originalView.Format), dds.format);
+    hasOriginal = false;
+  }
+  if (hasOriginal) {
+    view = originalView;
+    if (view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) {
+      if (view.Texture2D.MostDetailedMip >= dds.mips) {
+        view.Texture2D.MostDetailedMip = 0;
+        view.Texture2D.MipLevels = dds.mips;
+      } else {
+        view.Texture2D.MipLevels =
+            std::min(view.Texture2D.MipLevels, dds.mips - view.Texture2D.MostDetailedMip);
+      }
+    } else if (view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY) {
+      if (view.Texture2DArray.MostDetailedMip >= dds.mips) {
+        view.Texture2DArray.MostDetailedMip = 0;
+        view.Texture2DArray.MipLevels = dds.mips;
+      } else {
+        view.Texture2DArray.MipLevels =
+            std::min(view.Texture2DArray.MipLevels, dds.mips - view.Texture2DArray.MostDetailedMip);
+      }
+      if (view.Texture2DArray.FirstArraySlice >= dds.arraySize) {
+        view.Texture2DArray.FirstArraySlice = 0;
+        view.Texture2DArray.ArraySize = dds.arraySize;
+      } else {
+        view.Texture2DArray.ArraySize = std::min(
+            view.Texture2DArray.ArraySize, dds.arraySize - view.Texture2DArray.FirstArraySlice);
+      }
+    }
+  }
+
+  const uintptr_t originalResource = FindShaderResourceViewResource(handle);
+  const bool ownedResource = std::find(g_ownedReplacementTextures.begin(), g_ownedReplacementTextures.end(),
+                                       expectedResource) != g_ownedReplacementTextures.end();
+  if (originalResource != expectedResource && !ownedResource) {
+    DiagnosticCheckpoint("texture.srv.rejected", assetHash, originalResource);
+    _MESSAGE("%s: texture 0x%08X rejected SRV descriptor=0x%llX: original resource=0x%llX, expected=0x%llX",
+             kPluginName, assetHash, static_cast<unsigned long long>(handle),
+             static_cast<unsigned long long>(originalResource),
+             static_cast<unsigned long long>(expectedResource));
+    return;
+  }
+  DiagnosticCheckpoint("texture.srv-create.begin", assetHash, handle);
   device->CreateShaderResourceView(resource, &view, D3D12_CPU_DESCRIPTOR_HANDLE{handle});
-  _MESSAGE("%s: texture 0x%08X updated SRV descriptor=0x%llX -> resource=0x%llX", kPluginName,
+  DiagnosticCheckpoint("texture.srv-create.end", assetHash, handle);
+  _MESSAGE("%s: texture 0x%08X updated SRV descriptor=0x%llX -> resource=0x%llX | "
+           "format=%u dimension=%u originalView=%u originalResource=0x%llX", kPluginName,
            assetHash, static_cast<unsigned long long>(handle),
-           static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(resource)));
+           static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(resource)),
+           static_cast<uint32_t>(view.Format), static_cast<uint32_t>(view.ViewDimension),
+           hasOriginal ? 1 : 0, static_cast<unsigned long long>(originalResource));
 }
 
 }  // namespace
 
-bool ReplaceTextureFromDds(uint32_t assetHash, uintptr_t resourceAddress, uintptr_t resourceSlot,
-                           uintptr_t streamEntry) {
+bool ReplaceTextureFromDds(uint32_t assetHash, uintptr_t resourceAddress, uintptr_t resourceSlot) {
   char fileName[32] = {};
   std::snprintf(fileName, sizeof(fileName), "0x%08X.dds", assetHash);
   std::filesystem::path path = FindMeshModTexture(assetHash);
@@ -346,14 +363,18 @@ bool ReplaceTextureFromDds(uint32_t assetHash, uintptr_t resourceAddress, uintpt
   }
   std::error_code fileError;
   if (!std::filesystem::exists(path, fileError)) return false;
+  DiagnosticCheckpoint("texture.begin", assetHash, resourceAddress);
 
   auto fail = [&](const std::string& reason) {
+    DiagnosticCheckpoint("texture.failed", assetHash);
     _MESSAGE("%s: texture replace 0x%08X failed: %s (%s)", kPluginName, assetHash,
              reason.c_str(), path.string().c_str());
     return false;
   };
 
   try {
+    CleanupCheckpoint cleanupCheckpoint;
+    DiagnosticCheckpoint("texture.decode.begin", assetHash);
     std::vector<uint8_t> data;
     std::string parseError;
     const std::string extension = path.extension().string();
@@ -365,21 +386,20 @@ bool ReplaceTextureFromDds(uint32_t assetHash, uintptr_t resourceAddress, uintpt
     }
     DdsInfo dds{};
     if (!ParseDds(data, dds, parseError)) return fail(parseError);
+    DiagnosticCheckpoint("texture.decode.end", assetHash, data.size());
 
     auto* device = reinterpret_cast<ID3D12Device*>(D3D12Device());
     auto* target = reinterpret_cast<ID3D12Resource*>(resourceAddress);
     if (device == nullptr || target == nullptr) return fail("device or target is null");
+    DiagnosticCheckpoint("texture.target-desc.begin", assetHash, resourceAddress);
     D3D12_RESOURCE_DESC targetDesc = target->GetDesc();
+    DiagnosticCheckpoint("texture.target-desc.end", assetHash, targetDesc.Format);
     if (targetDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
       return fail("target is not a 2D texture");
     }
-    if (packedSource && resourceSlot != 0) {
-      SelectPackedTextureTarget(assetHash, dds, resourceAddress, resourceSlot);
-      target = reinterpret_cast<ID3D12Resource*>(resourceAddress);
-      targetDesc = target->GetDesc();
-    }
-    if (!MeshModTextureNeedsApply(assetHash, resourceAddress)) {
-      _MESSAGE("%s: texture replace 0x%08X skipped: packed file and resource are unchanged",
+    if (!MeshModTextureNeedsApply(assetHash, resourceSlot)) {
+      DiagnosticCheckpoint("texture.unchanged", assetHash, resourceSlot);
+      _MESSAGE("%s: texture replace 0x%08X skipped: packed file and runtime texture are unchanged",
                kPluginName, assetHash);
       return false;
     }
@@ -398,12 +418,16 @@ bool ReplaceTextureFromDds(uint32_t assetHash, uintptr_t resourceAddress, uintpt
                targetDesc.Height, static_cast<uint32_t>(targetDesc.Format), targetDesc.MipLevels,
                targetDesc.DepthOrArraySize, dds.width, dds.height, dds.format, dds.mips,
                dds.arraySize);
+      DiagnosticCheckpoint("texture.create-resource.begin", assetHash, dds.format);
       const HRESULT createResult = CreateTexture(device, dds, newTarget);
+      DiagnosticCheckpoint("texture.create-resource.end", assetHash,
+                           static_cast<uintptr_t>(static_cast<uint32_t>(createResult)));
       if (FAILED(createResult)) return fail("CreateCommittedResource(new texture) failed");
       target = newTarget.value;
       targetDesc = target->GetDesc();
     }
 
+    DiagnosticCheckpoint("texture.footprints.begin", assetHash);
     std::vector<CopyInfo> copies;
     copies.reserve(static_cast<size_t>(dds.mips) * dds.arraySize);
     uint64_t uploadBytes = 0;
@@ -434,16 +458,23 @@ bool ReplaceTextureFromDds(uint32_t assetHash, uintptr_t resourceAddress, uintpt
         copies.push_back(copy);
       }
     }
+    DiagnosticCheckpoint("texture.footprints.end", assetHash, copies.size());
     if (copies.empty() || uploadBytes == 0) return fail("no subresources to copy");
 
+    DiagnosticCheckpoint("texture.upload-buffer.begin", assetHash, uploadBytes);
     ComPtr<ID3D12Resource> upload;
     HRESULT hr = CreateBuffer(device, D3D12_HEAP_TYPE_UPLOAD, uploadBytes,
                               D3D12_RESOURCE_STATE_GENERIC_READ, upload);
+    DiagnosticCheckpoint("texture.upload-buffer.end", assetHash,
+                         static_cast<uintptr_t>(static_cast<uint32_t>(hr)));
     if (FAILED(hr)) return fail("CreateCommittedResource(upload) failed");
 
+    DiagnosticCheckpoint("texture.upload-map.begin", assetHash);
     uint8_t* mapped = nullptr;
     D3D12_RANGE noRead{0, 0};
     hr = upload->Map(0, &noRead, reinterpret_cast<void**>(&mapped));
+    DiagnosticCheckpoint("texture.upload-map.end", assetHash,
+                         static_cast<uintptr_t>(static_cast<uint32_t>(hr)));
     if (FAILED(hr) || mapped == nullptr) return fail("upload Map failed");
     for (const CopyInfo& copy : copies) {
       auto* destination = mapped + copy.layout.Offset;
@@ -455,7 +486,9 @@ bool ReplaceTextureFromDds(uint32_t assetHash, uintptr_t resourceAddress, uintpt
       }
     }
     upload->Unmap(0, nullptr);
+    DiagnosticCheckpoint("texture.upload-fill.end", assetHash, uploadBytes);
 
+    DiagnosticCheckpoint("texture.readback-buffer.begin", assetHash);
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT readbackLayout{};
     uint32_t readbackRows = 0;
     uint64_t readbackRowSize = 0;
@@ -465,23 +498,37 @@ bool ReplaceTextureFromDds(uint32_t assetHash, uintptr_t resourceAddress, uintpt
     ComPtr<ID3D12Resource> readback;
     hr = CreateBuffer(device, D3D12_HEAP_TYPE_READBACK, readbackBytes,
                       D3D12_RESOURCE_STATE_COPY_DEST, readback);
+    DiagnosticCheckpoint("texture.readback-buffer.end", assetHash,
+                         static_cast<uintptr_t>(static_cast<uint32_t>(hr)));
     if (FAILED(hr)) return fail("CreateCommittedResource(readback) failed");
 
-    D3D12_COMMAND_QUEUE_DESC queueDesc{};
-    queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-    ComPtr<ID3D12CommandQueue> queue;
-    hr = device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue.value));
-    if (FAILED(hr)) return fail("CreateCommandQueue failed");
+    if (g_uploadQueue.value == nullptr) {
+      DiagnosticCheckpoint("texture.queue.begin", assetHash);
+      D3D12_COMMAND_QUEUE_DESC queueDesc{};
+      queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+      hr = device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&g_uploadQueue.value));
+      DiagnosticCheckpoint("texture.queue.end", assetHash,
+                           static_cast<uintptr_t>(static_cast<uint32_t>(hr)));
+      if (FAILED(hr)) return fail("CreateCommandQueue failed");
+    }
+    auto* queue = g_uploadQueue.value;
 
+    DiagnosticCheckpoint("texture.allocator.begin", assetHash);
     ComPtr<ID3D12CommandAllocator> allocator;
     hr = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
                                         IID_PPV_ARGS(&allocator.value));
+    DiagnosticCheckpoint("texture.allocator.end", assetHash,
+                         static_cast<uintptr_t>(static_cast<uint32_t>(hr)));
     if (FAILED(hr)) return fail("CreateCommandAllocator failed");
+    DiagnosticCheckpoint("texture.command-list.begin", assetHash);
     ComPtr<ID3D12GraphicsCommandList> list;
     hr = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.value, nullptr,
                                    IID_PPV_ARGS(&list.value));
+    DiagnosticCheckpoint("texture.command-list.end", assetHash,
+                         static_cast<uintptr_t>(static_cast<uint32_t>(hr)));
     if (FAILED(hr)) return fail("CreateCommandList failed");
 
+    DiagnosticCheckpoint("texture.record.begin", assetHash);
     Transition(list.value, target, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
     for (const CopyInfo& copy : copies) {
       D3D12_TEXTURE_COPY_LOCATION destination{};
@@ -508,20 +555,31 @@ bool ReplaceTextureFromDds(uint32_t assetHash, uintptr_t resourceAddress, uintpt
     Transition(list.value, target, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
 
     hr = list->Close();
+    DiagnosticCheckpoint("texture.record.end", assetHash,
+                         static_cast<uintptr_t>(static_cast<uint32_t>(hr)));
     if (FAILED(hr)) return fail("command list Close failed");
     ID3D12CommandList* lists[] = {list.value};
+    DiagnosticCheckpoint("texture.execute.begin", assetHash);
     queue->ExecuteCommandLists(1, lists);
+    DiagnosticCheckpoint("texture.execute.end", assetHash);
 
+    DiagnosticCheckpoint("texture.fence.begin", assetHash);
     ComPtr<ID3D12Fence> fence;
     hr = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence.value));
+    DiagnosticCheckpoint("texture.fence.end", assetHash,
+                         static_cast<uintptr_t>(static_cast<uint32_t>(hr)));
     if (FAILED(hr)) return fail("CreateFence failed");
     HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (event == nullptr) return fail("CreateEvent failed");
+    DiagnosticCheckpoint("texture.signal.begin", assetHash);
     hr = queue->Signal(fence.value, 1);
+    DiagnosticCheckpoint("texture.signal.end", assetHash,
+                         static_cast<uintptr_t>(static_cast<uint32_t>(hr)));
     if (FAILED(hr)) {
       CloseHandle(event);
       return fail("queue Signal failed");
     }
+    DiagnosticCheckpoint("texture.gpu-wait.begin", assetHash);
     if (fence->GetCompletedValue() < 1) {
       hr = fence->SetEventOnCompletion(1, event);
       if (FAILED(hr)) {
@@ -529,16 +587,21 @@ bool ReplaceTextureFromDds(uint32_t assetHash, uintptr_t resourceAddress, uintpt
         return fail("SetEventOnCompletion failed");
       }
       const DWORD wait = WaitForSingleObject(event, 30000);
+      DiagnosticCheckpoint("texture.gpu-wait.result", assetHash, wait);
       if (wait != WAIT_OBJECT_0) {
         CloseHandle(event);
-        return fail("GPU completion wait timed out");
+        return fail("GPU completion wait failed or timed out");
       }
     }
     CloseHandle(event);
+    DiagnosticCheckpoint("texture.gpu-wait.end", assetHash, fence->GetCompletedValue());
 
+    DiagnosticCheckpoint("texture.verify.begin", assetHash);
     const uint8_t* verify = nullptr;
     D3D12_RANGE readRange{0, static_cast<SIZE_T>(readbackBytes)};
     hr = readback->Map(0, &readRange, reinterpret_cast<void**>(const_cast<uint8_t**>(&verify)));
+    DiagnosticCheckpoint("texture.verify-map.end", assetHash,
+                         static_cast<uintptr_t>(static_cast<uint32_t>(hr)));
     if (FAILED(hr) || verify == nullptr) return fail("readback Map failed");
     bool same = readbackRows == copies[0].rows && readbackRowSize == copies[0].rowSize;
     for (uint32_t row = 0; same && row < readbackRows; ++row) {
@@ -548,6 +611,7 @@ bool ReplaceTextureFromDds(uint32_t assetHash, uintptr_t resourceAddress, uintpt
                          static_cast<size_t>(readbackRowSize)) == 0;
     }
     readback->Unmap(0, nullptr);
+    DiagnosticCheckpoint("texture.verify.end", assetHash, same ? 1 : 0);
     if (!same) return fail("mip 0 readback differs from the DDS");
 
     if (newTarget.value != nullptr) {
@@ -556,14 +620,15 @@ bool ReplaceTextureFromDds(uint32_t assetHash, uintptr_t resourceAddress, uintpt
       if (current != resourceAddress) {
         return fail("streaming changed the resource slot before the swap");
       }
-      const uintptr_t replacement = reinterpret_cast<uintptr_t>(newTarget.value);
-      std::memcpy(reinterpret_cast<void*>(resourceSlot), &replacement, sizeof(replacement));
-      UpdateTextureDescriptor(assetHash, device, newTarget.value, dds, resourceSlot);
+      for (uintptr_t offset = 0x18; offset <= 0x20; offset += sizeof(uintptr_t)) {
+        UpdateTextureDescriptor(assetHash, device, newTarget.value, dds,
+                                ReadTargetPointer(resourceSlot + offset), resourceAddress);
+      }
       g_ownedReplacementTextures.push_back(reinterpret_cast<uintptr_t>(newTarget.Detach()));
-      _MESSAGE("%s: texture resource slot 0x%llX: 0x%llX -> 0x%llX", kPluginName,
-               static_cast<unsigned long long>(resourceSlot),
+      _MESSAGE("%s: runtime texture 0x%llX retains original resource 0x%llX; SRVs use 0x%llX",
+               kPluginName, static_cast<unsigned long long>(resourceSlot),
                static_cast<unsigned long long>(resourceAddress),
-               static_cast<unsigned long long>(replacement));
+               static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(target)));
     }
 
     _MESSAGE("%s: texture replace 0x%08X -> resource=0x%llX succeeded: %u subresources, "
@@ -572,11 +637,12 @@ bool ReplaceTextureFromDds(uint32_t assetHash, uintptr_t resourceAddress, uintpt
              static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(target)),
              static_cast<uint32_t>(copies.size()), static_cast<unsigned long long>(uploadBytes),
              path.string().c_str());
-    MarkMeshModTextureApplied(assetHash, reinterpret_cast<uintptr_t>(target));
+    MarkMeshModTextureApplied(assetHash, resourceSlot);
+    DiagnosticCheckpoint("texture.success", assetHash, resourceSlot);
     return true;
   } catch (const std::exception& exception) {
     return fail(exception.what());
   } catch (...) {
-    return fail("unknown exception");
+    return fail("unknown exception; see native diagnostics");
   }
 }

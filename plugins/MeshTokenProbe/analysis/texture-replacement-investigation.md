@@ -1,7 +1,9 @@
-# Nioh 3 纹理热替换 —— 调查记录与交接（2026-11-19）
+# Nioh 3 纹理热替换 —— 调查记录与交接（2026-11-19，2026-11-23 更新）
 
 > 目标：不重启游戏，按热键把改好的贴图写进已加载的纹理（对应 Nioh 2 那种 3DMigoto `t0/t1/...` 设计）。
-> 状态：网格替换、G1T/G1TS → GPU 热写和 SRV 重绑定均已验证；`0xC671A7F1` 已显示预期的 mod 衣服样式。资源定位过程见 §13–14。
+> 最终状态：`0xC671A7F1` 的衣服画面已由用户确认与 LooseFileLoader 一致。最终映射使用 §15 的
+> `GameAsset → 运行时链接 → Tex`，不是 §12–14 的旧资源池链。上传队列 Release 导致的卡死已定位并修复；
+> 冷启动首次上传、重复 F9、四张批量热写均通过。中间章节保留为排错历史，不能单独当作最终实现说明。
 > 本文档记录已验证事实、已排除路径、上一轮代码的问题，以及后续突破（见 §7）。
 
 ---
@@ -14,8 +16,10 @@
 | 纹理清单（宽/高/格式/mips/堆类型，3200+ 条，含 committed/placed/reserved） | ✅ 可用，但旧记录可能在地址复用后过时 |
 | 资产哈希 → 引擎对象（`GetResIdByFileKtid` → `GetResItemById` → `GameAsset+0x10`） | ✅ 可用 |
 | 内容哈希（上传字节 → FNV-1a） | ⚠️ 算法正确（g1ts 与 DDS 哈希一致），但**只覆盖到 4~18 张无关纹理** |
-| **哈希 → 实际渲染纹理** | ✅ 资产链到 `resourceSlot+0x18`，新资源更新该 SRV；画面已验证（§14） |
-| 描述符/抓帧资源核对 | ✅ 已用 API Inspector 找到 `Resource_33811`；旧钩子从未被调用（见 §4） |
+| **哈希 → 实际渲染纹理** | ✅ 有有效链接和 `Tex*` 时可用；画面与 LFL 一致（§15）。没有运行时纹理时安全跳过 |
+| 描述符/抓帧资源核对 | ✅ 已用 API Inspector 和实际 draw 绑定交叉核对；UID 不等于进程地址 |
+| GPU 热写与连续 F9 | ✅ 复用专用 DIRECT 上传队列；已通过冷启动、重复 F9 和四张批量热写（§15.4） |
+| 原生异常与阶段诊断 | ✅ 独立日志保存异常码、模块偏移、线程、寄存器、栈和最后检查点 |
 
 ---
 
@@ -168,8 +172,10 @@ descriptor probe - 0 SetDescriptorHeaps, 0 SetGraphicsRootDescriptorTable   ← 
   （游戏运行时构建的自动复制会失败，属正常；关闭游戏后重跑即可）
 - 部署：`build\bin\Release\MeshTokenProbe.dll` → `E:\SteamLibrary\steamapps\common\Nioh3\plugins\MeshTokenProbe.dll`
 - 插件结构：`main.cpp` + `include/*.h` + `src/*.cpp`（一文件一功能），CMake 用 `file(GLOB_RECURSE)`。
-- 关键 ini（`plugins\MeshTokenProbe.ini`）：`OwnEnabled=1`、`ReplaceFrom=45711:56`、`Hotkey=F9`、
-  `TextureInventory=1`、`TextureContentHash=1`、`TextureHashes=0xC671A7F1,0xB1BAEE23,0x91613994`。
+- 关键 ini（`plugins\MeshTokenProbe.ini`）：`Hotkey=F9`、`TextureInventory=1`，以及可选的
+  `TextureHashes=0x<资产哈希>,...`。`TextureContentHash` 已删除。Mod 包使用 `Mesh_Mods/<mod>/g1m`
+  和 `Mesh_Mods/<mod>/g1t`，F9 手动重载，不自动监视文件。
+- 原生异常和 F9 阶段诊断写入 `logs/MeshTokenProbe_diagnostics.log`。
 - 离线哈希工具：`tools/texture_hash.py`（与插件算法一致：先折入 `{w,h,fmt,rowBytes}`，
   再按块行混入，跳过行对齐填充）。**已验证：g1ts 原始 mip0 与导出 DDS 哈希相同**
   （`0xB1BAEE23 → 0x498E19DD52157EE2`，`0xB18E6DC7 → 0x6546071B0081434A`，
@@ -364,7 +370,7 @@ BFS 版本在 F9 后再次卡住，日志停在解码之后、候选输出之前
 
 ---
 
-## 14. 从资源槽转向 SRV 描述符（已验证）
+## 14. 从资源槽转向 SRV 描述符（阶段性结果，映射后被 §15 证伪）
 
 PID `24600` 的新版实测：F9 后游戏保持响应，C671 的旧资源为 512x512、fmt70、8 mips，
 `textureData` 的 1KB 窗口中没有已登记 reserved 资源，因此§13的候选选择器未改变目标，仍创建并
@@ -384,3 +390,105 @@ PID `4924` 的端到端验证通过：C671 原资源已是2048x2048、fmt97、10
 2048x2048 BC7/10-mip新资源，日志确认 `descriptor=0x2C39A64A760 → resource=0x2C7C8EB5520`
 的SRV更新。用户确认衣服已变成预期的 mod 样式。第二次 F9 在资源选择后明确记录
 `packed file and resource are unchanged`，没有重复GPU上传，游戏持续响应。
+
+
+---
+
+## 15. 最终映射：GameAsset 反向链接到实际 Tex（2026-11-23）
+
+§14 的“上传成功、SRV 更新成功”仍不是画面正确的充分条件。后续实测中，旧
+`object+8 → +0x10 → +0x28` 链会在不同运行中返回 1x1、256x256、512x512 或其它资产；
+它指向全局资源池中的相邻条目，不是稳定的资产映射。按尺寸、格式或 mip 数从附近挑选资源也已删除。
+
+### 15.1 CE 与实际 draw 共同确认的布局
+
+先用 `SynBindTextureSlot` 观察目标模型真实绑定，再用 CE 对实际 `Tex*` 做指针反查，命中一个同时保存
+`GameAsset*` 和 `Tex*` 的运行时链接条目。以 `GameAsset*` 出现的地址为 `link`：
+
+```text
+link+0x00  GameAsset*
+link+0x10  Nioh3.exe+0x3904BA8（链接条目虚表）
+link+0x18  实际 Tex*
+
+Tex+0x00   ID3D12Resource*
+Tex+0x18   SRV[0]
+Tex+0x20   SRV[1]
+Tex+0x68   流式纹理对象（仅调查使用）
+```
+
+最初三轮独立进程的 CE 样本中，反序列化对象与 `link` 恰好位于同一个 64KB 地址块。
+后续实测证明这不是固定布局：`0x4DCA9955` 和 `0xB18E6DC7` 的对象与有效链接相差约
+`0x36xxx`，单块搜索会漏掉它们。最终 `src/runtime_texture.cpp` 先扫描对象所在的 64KB 块，
+找不到时向两侧逐块扩展，最多各 512KB；每个候选仍必须匹配 `GameAsset*`、链接虚表、`Tex`
+和原始 SRV 描述。它不扫描全进程，也不按宽高、格式或 mip 数猜资源。
+
+另一轮进程中，C671 唯一的资产反向引用仍为 `link+0x10=1`、`link+0x18=0`，并没有创建运行时
+`Tex*`。后面的有效 `Tex*` 已用 CE 核实属于另一个 `GameAsset`，不能挪用。此时插件会记录
+`has no verified runtime link` 并安全跳过，不强行替换；不能把“资产对象存在”等同于“运行时纹理存在”。
+
+### 15.2 端到端证据
+
+有效版本首次 F9 在 125ms 内解析当前已加载的 7/17 个纹理资产，其余资产明确记录为未找到验证过的
+运行时链接。C671 的解析结果为：
+
+```text
+runtime texture 0xC671A7F1 tex=0x24C467FB1A0
+YoRHa 主部件 PS slot 0 source=0x24C467FB1A0
+```
+
+两个地址完全一致。插件随后创建完整 BC7 资源，保留原 SRV 的格式语义，并更新该 `Tex` 的两个 SRV。
+用户最终确认：“衣服确实跟 LFL 一样了”。这才将映射和 GPU 热写同时判定为有效。
+
+首次重复 F9 还发现：原始 SRV 历史保存的是首个资源，不能拿它与后续插件资源做相等判断。
+最终链接校验只依赖稳定的 SRV 描述；视图重写则允许目标为首个原资源或插件自己持有的替换资源。
+文件和当前资源不变时仍跳过上传。
+
+### 15.3 清理与磁盘安全
+
+临时 draw/deserialize 探针、一次性内容回读、旧资源池链和按尺寸选资源代码均已从交付版本删除。
+最终保留运行时链接解析、DDS/G1T/G1TS 上传、mip 0 回读、重复写入保护，以及
+`logs/MeshTokenProbe_diagnostics.log` 的原生异常和 F9 阶段诊断。
+
+针对“F9 后 Steam 重新下载”的报告，检查了 F9 的磁盘写路径：MeshTokenProbe 只写上述日志和
+`logs/MeshTokenProbe_draws.csv`。实测 F9 前后 `Nioh3.exe`、`package/root.rdb`、
+`package/system.rdb` 的 SHA-256 完全一致；2026-11-22/23 的 Steam `content_log.txt` 只有验证流程，
+没有下载或更新提交记录。因此这些测试没有复现游戏文件被改写。若后续出现具体文件，应记录文件名、
+时间和校验前后哈希，不能用 GPU 内存修改推断磁盘损坏。
+
+### 15.4 最终卡死定位：上传队列 Release（2026-11-23 后续）
+
+仅靠 `/EHa` 和 `catch (...)` 只能得到 `unknown exception`，无法定位停止渲染的位置。新增的独立诊断日志
+记录原生异常码、线程 ID、模块偏移、RIP/RSP/RBP、栈地址，以及资产查询、上传、GPU 等待、回读、SRV
+更新和 D3D12 对象释放阶段。`native` 表示可能被后续处理的原生异常，`unhandled` 才表示未处理异常；
+没有把异常码与时间上的吻合当作确定因果。
+
+PID `24400` 的失败记录中，C671 的上传、回读、两个 SRV 更新及 `texture.success` 都已完成，
+但没有调用者的 `texture.replace.end`。逐对象记录进一步得到：
+
+```text
+texture.release.fence.begin/end          已返回
+texture.release.command-list.begin/end   已返回
+texture.release.allocator.begin/end      已返回
+texture.release.queue.begin              没有对应 end
+```
+
+这证明停止点是函数返回前的 `ID3D12CommandQueue::Release()`，不是 GPU fence 等待，也不是猜测的
+纹理尺寸或映射问题。最终改为进程内复用一个专用 DIRECT 上传队列，不再为每张纹理创建并销毁队列。
+各次上传仍用 fence 完成后再复用队列，因此提交顺序保持串行。
+
+PID `25308` 的冷启动验证覆盖了四个测试文件（它们分别属于上衣、裤子、鞋子等不同 g1m，不能当成
+同一材质的四个视图）：
+
+1. 19:10:42–43，首次 F9 四张全部上传、mip 0 回读成功，所有函数到达 `texture.locals-destroyed`、
+   `texture.replace.end` 和 `asset-lookup.end`，不再出现 `texture.release.queue.begin`。
+2. 19:11:21，第二次 F9 四张均记录 `packed file and runtime texture are unchanged`，没有重复上传。
+3. 同时触碰四个文件后，19:11:54–55 第三次 F9 四张再次上传并完整返回。
+4. draw token 从首次前的 2,059,640 持续增长到第三次后的 4,969,339；这些测试中没有 `native` 或
+   `unhandled` 异常记录。用户确认当前复用队列版本的画面与 LooseFileLoader 一致。
+
+移除临时绑定探针及其全部接线后，最终 DLL 又在 PID `28712` 的冷启动中完成一次 F9：
+19:21:27 四张上传成功并到达 `asset-lookup.end`，draw token 从 1,510,241 增长到 2,058,392，
+没有原生异常。这验证的是实际提交的、不含探针的版本。
+
+当前结论仅覆盖游戏 2.0.2、已加载且能取得验证链接和实际 `Tex*` 的资产，以及插件已支持的单层
+2D BC DDS/G1T/G1TS。没有有效运行时链接的资产会跳过，不外推到其它容器或未来版本的链接布局。

@@ -25,7 +25,7 @@ struct TextureMod {
   bool packed = false;
   std::atomic<uint64_t> stamp{0};
   std::atomic<uint64_t> appliedStamp{0};
-  std::atomic<uintptr_t> appliedResource{0};
+  std::atomic<uintptr_t> appliedTexture{0};
   std::atomic<uint64_t> lastAttempt{0};
 };
 
@@ -231,7 +231,7 @@ void ConfigureTexture(const std::filesystem::path& path, uint32_t hash, bool ena
     slot->packed = packed;
     slot->hash.store(hash, std::memory_order_release);
     slot->appliedStamp.store(0, std::memory_order_release);
-    slot->appliedResource.store(0, std::memory_order_release);
+    slot->appliedTexture.store(0, std::memory_order_release);
     slot->lastAttempt.store(0, std::memory_order_release);
   }
   slot->stamp.store(FileStamp(path), std::memory_order_release);
@@ -851,7 +851,7 @@ void AppendMeshModTextureHashes(std::vector<uint32_t>& hashes) {
   }
 }
 
-bool MeshModTextureNeedsApply(uint32_t assetHash, uintptr_t resource) {
+bool MeshModTextureNeedsApply(uint32_t assetHash, uintptr_t texture) {
   bool packedFound = false;
   for (const auto& slot : g_textures) {
     if (!slot.configured.load(std::memory_order_acquire) ||
@@ -860,18 +860,18 @@ bool MeshModTextureNeedsApply(uint32_t assetHash, uintptr_t resource) {
     packedFound = true;
     if (slot.appliedStamp.load(std::memory_order_acquire) !=
             slot.stamp.load(std::memory_order_acquire) ||
-        slot.appliedResource.load(std::memory_order_acquire) != resource) {
+        slot.appliedTexture.load(std::memory_order_acquire) != texture) {
       return true;
     }
   }
   return !packedFound ? true : false;
 }
 
-void MarkMeshModTextureApplied(uint32_t assetHash, uintptr_t resource) {
+void MarkMeshModTextureApplied(uint32_t assetHash, uintptr_t texture) {
   for (auto& slot : g_textures) {
     if (slot.configured.load(std::memory_order_acquire) &&
         slot.hash.load(std::memory_order_acquire) == assetHash) {
-      slot.appliedResource.store(resource, std::memory_order_release);
+      slot.appliedTexture.store(texture, std::memory_order_release);
       slot.appliedStamp.store(slot.stamp.load(std::memory_order_acquire), std::memory_order_release);
     }
   }

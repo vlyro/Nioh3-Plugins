@@ -7,12 +7,14 @@
 //   replacement.*     skip rules and the from/with buffer substitution
 //   ktgl_views.*      KTGL vertex / index views built around our own buffers
 //   own_mesh.*        GpuBufferCreate/MapMode hooks, upload and hot reload
-//   asset_index.*     asset hash -> StreamingTexContext -> ID3D12Resource
+//   asset_index.*     on-demand model and texture asset lookup on the replay thread
+//   runtime_texture.* verified GameAsset -> runtime Tex links
 //   mesh_asset.*      ModelData -> per-submesh VB/IB descriptors
 //   g1m_mesh.*        bounded G1M/G1MG geometry extraction
 //   g1t_texture.*     G1T/G1TS stream decode and linear DDS generation
 //   mesh_mods.*       Mesh_Mods packages, per-part buffers/views and F9 reload
 //   texture_replace.* DDS upload, GPU completion and mip-0 readback verification
+//   diagnostics.*    native exception context and F9 phase checkpoints
 //   tokens.*          the token handler hooks (3C/3D/6A/69 and the markers)
 //   main.cpp          plugin entry point and the background worker
 #pragma once

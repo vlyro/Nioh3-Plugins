@@ -105,18 +105,6 @@ void MarkerWideBody(void** stream, uint32_t op, std::atomic<uint64_t>& counter) 
 // [payload+8] (low dword) and [payload+12] (high dword) and compares it with
 // ctx->vb[(hdr>>16)&0x1F] at +260h.
 void HookSetVertexBuffer(void* ctx, void** stream) {
-  // The replay context holds the command list; its CopyTextureRegion is where a texture's
-  // uploaded bytes become visible (see texture_content.h). One atomic read after the first.
-  try {
-    ObserveCommandListForTextures(*reinterpret_cast<void**>(static_cast<uint8_t*>(ctx) +
-                                                            kCtxCommandList));
-    // Installed here rather than from the worker: the worker wakes every 10 s, and by then
-    // a level's textures have already been uploaded, which is why only 17 of 509 were ever
-    // hashed. The patch is an atomic slot write with the original published first, so it is
-    // safe from this thread.
-    if (g_config.textureContentHash) InstallTextureContentHook();
-  } catch (...) {
-  }
   bool meshModApplied = false;
   try {
     meshModApplied = ApplyMeshModVertexBinding(reinterpret_cast<uint32_t*>(*stream));

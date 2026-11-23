@@ -2,10 +2,17 @@
 
 #include <HookUtils.h>
 
+#include <d3d12.h>
+
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "descriptor_probe.h"
 #include "d3d12_texture.h"
+
+void InstallEngineViewHooks();
 
 namespace {
 
@@ -577,55 +584,224 @@ void PatchReservedResource(void* device) {
            target);
 }
 
+constexpr uintptr_t kVtableGetDescriptorHandleIncrementSize = 0x78;
+constexpr uintptr_t kVtableCreateShaderResourceView = 0x90;
+constexpr uintptr_t kVtableCopyDescriptorsSimple = 0xC0;
+constexpr uint32_t kSrvSlots = 65536;
+
+struct SrvRecord {
+  std::atomic<uintptr_t> handle{0};
+  std::atomic<uintptr_t> resource{0};
+  std::atomic<bool> valid{false};
+  std::atomic<bool> busy{false};
+  D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+};
+
+SrvRecord g_srvRecords[kSrvSlots];
+std::atomic<uint32_t> g_srvDescriptorSize{0};
+
+struct OriginalSrvRecord {
+  uintptr_t resource = 0;
+  D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+};
+
+std::mutex g_originalSrvMutex;
+std::unordered_map<uintptr_t, OriginalSrvRecord> g_originalSrv;
+std::unordered_set<uintptr_t> g_frozenSrv;
+
+void RememberOriginalShaderResourceView(uintptr_t handle, uintptr_t resource,
+                                        const D3D12_SHADER_RESOURCE_VIEW_DESC* desc) {
+  if (handle == 0 || resource == 0 || desc == nullptr) return;
+  std::lock_guard lock(g_originalSrvMutex);
+  if (g_frozenSrv.contains(handle)) return;
+  g_originalSrv[handle] = {resource, *desc};
+}
+
+bool FindOriginalShaderResourceView(uintptr_t handle, D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
+                                    uintptr_t* resource) {
+  std::lock_guard lock(g_originalSrvMutex);
+  const auto it = g_originalSrv.find(handle);
+  if (it == g_originalSrv.end()) return false;
+  if (desc != nullptr) *desc = it->second.desc;
+  if (resource != nullptr) *resource = it->second.resource;
+  return true;
+}
+
+void FreezeCachedShaderResourceView(uintptr_t handle) {
+  if (handle == 0) return;
+  std::lock_guard lock(g_originalSrvMutex);
+  g_frozenSrv.insert(handle);
+}
+
+using FnCreateShaderResourceView = void (*)(void* self, void* resource,
+                                            const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
+                                            uint64_t destination);
+using FnCopyDescriptorsSimple = void (*)(void* self, uint32_t count, uint64_t destination,
+                                         uint64_t source, uint32_t heapType);
+using FnGetDescriptorHandleIncrementSize = uint32_t (*)(void* self, uint32_t heapType);
+FnCreateShaderResourceView g_origCreateShaderResourceView = nullptr;
+FnCopyDescriptorsSimple g_origCopyDescriptorsSimple = nullptr;
+
+void StoreShaderResourceView(uintptr_t destination, uintptr_t resource,
+                             const D3D12_SHADER_RESOURCE_VIEW_DESC* desc) {
+  if (destination == 0 || resource == 0 || desc == nullptr) return;
+  RememberOriginalShaderResourceView(destination, resource, desc);
+  uint32_t slot = static_cast<uint32_t>((destination >> 5) & (kSrvSlots - 1));
+  for (uint32_t probe = 0; probe < 256; ++probe) {
+    SrvRecord& record = g_srvRecords[slot];
+    const uintptr_t stored = record.handle.load(std::memory_order_acquire);
+    if (stored != 0 && stored != destination && record.valid.load(std::memory_order_acquire)) {
+      slot = (slot + 1) & (kSrvSlots - 1);
+      continue;
+    }
+    while (record.busy.exchange(true, std::memory_order_acquire)) YieldProcessor();
+    const uintptr_t current = record.handle.load(std::memory_order_relaxed);
+    if (current == 0 || current == destination ||
+        !record.valid.load(std::memory_order_relaxed)) {
+      record.valid.store(false, std::memory_order_relaxed);
+      record.handle.store(destination, std::memory_order_relaxed);
+      record.resource.store(resource, std::memory_order_relaxed);
+      std::memcpy(&record.desc, desc, sizeof(record.desc));
+      record.valid.store(true, std::memory_order_release);
+      record.busy.store(false, std::memory_order_release);
+      return;
+    }
+    record.busy.store(false, std::memory_order_release);
+    slot = (slot + 1) & (kSrvSlots - 1);
+  }
+}
+
+void HookCreateShaderResourceView(void* self, void* resource,
+                                  const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
+                                  uint64_t destination) {
+  const FnCreateShaderResourceView original = g_origCreateShaderResourceView;
+  if (original == nullptr) return;
+  original(self, resource, desc, destination);
+  StoreShaderResourceView(static_cast<uintptr_t>(destination),
+                          reinterpret_cast<uintptr_t>(resource), desc);
+}
+
+bool FindCachedShaderResourceView(uintptr_t handle, D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
+                                  uintptr_t* resource) {
+  if (handle == 0) return false;
+  uint32_t slot = static_cast<uint32_t>((handle >> 5) & (kSrvSlots - 1));
+  for (uint32_t probe = 0; probe < 256; ++probe) {
+    SrvRecord& record = g_srvRecords[slot];
+    const uintptr_t stored = record.handle.load(std::memory_order_acquire);
+    if (stored == 0) return false;
+    if (stored == handle) {
+      while (record.busy.exchange(true, std::memory_order_acquire)) YieldProcessor();
+      const bool found = record.handle.load(std::memory_order_relaxed) == handle &&
+                         record.valid.load(std::memory_order_relaxed);
+      if (found) {
+        if (desc != nullptr) std::memcpy(desc, &record.desc, sizeof(*desc));
+        if (resource != nullptr) *resource = record.resource.load(std::memory_order_relaxed);
+      }
+      record.busy.store(false, std::memory_order_release);
+      return found;
+    }
+    slot = (slot + 1) & (kSrvSlots - 1);
+  }
+  return false;
+}
+
+void InvalidateCachedShaderResourceView(uintptr_t handle) {
+  if (handle == 0) return;
+  uint32_t slot = static_cast<uint32_t>((handle >> 5) & (kSrvSlots - 1));
+  for (uint32_t probe = 0; probe < 256; ++probe) {
+    SrvRecord& record = g_srvRecords[slot];
+    const uintptr_t stored = record.handle.load(std::memory_order_acquire);
+    if (stored == 0) return;
+    if (stored == handle) {
+      while (record.busy.exchange(true, std::memory_order_acquire)) YieldProcessor();
+      if (record.handle.load(std::memory_order_relaxed) == handle) {
+        record.valid.store(false, std::memory_order_relaxed);
+        record.resource.store(0, std::memory_order_relaxed);
+      }
+      record.busy.store(false, std::memory_order_release);
+      return;
+    }
+    slot = (slot + 1) & (kSrvSlots - 1);
+  }
+}
+
+void HookCopyDescriptorsSimple(void* self, uint32_t count, uint64_t destination, uint64_t source,
+                               uint32_t heapType) {
+  const FnCopyDescriptorsSimple original = g_origCopyDescriptorsSimple;
+  if (original == nullptr) return;
+  original(self, count, destination, source, heapType);
+  if (heapType != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) return;
+  const uint32_t increment = g_srvDescriptorSize.load(std::memory_order_acquire);
+  if (increment == 0) return;
+
+  for (uint32_t i = 0; i < count; ++i) {
+    const uintptr_t dst = static_cast<uintptr_t>(destination + i * increment);
+    const uintptr_t src = static_cast<uintptr_t>(source + i * increment);
+    if (dst == src) continue;
+    D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+    uintptr_t resource = 0;
+    if (FindCachedShaderResourceView(src, &desc, &resource) ||
+        FindOriginalShaderResourceView(src, &desc, &resource)) {
+      StoreShaderResourceView(dst, resource, &desc);
+    } else {
+      InvalidateCachedShaderResourceView(dst);
+    }
+  }
+}
+
+void PatchShaderResourceView(void* device) {
+  if (device == nullptr || g_origCreateShaderResourceView != nullptr) return;
+  void** vtable = nullptr;
+  std::memcpy(&vtable, device, sizeof(vtable));
+  if (vtable == nullptr) return;
+  const ModuleRange d3d12 = FindD3D12Range();
+  void* target = vtable[kVtableCreateShaderResourceView / sizeof(void*)];
+  void* copy = vtable[kVtableCopyDescriptorsSimple / sizeof(void*)];
+  const uintptr_t value = reinterpret_cast<uintptr_t>(target);
+  const uintptr_t copyValue = reinterpret_cast<uintptr_t>(copy);
+  if (target == nullptr || copy == nullptr || d3d12.start == 0 || value < d3d12.start ||
+      value >= d3d12.end || copyValue < d3d12.start || copyValue >= d3d12.end) return;
+
+  const auto getIncrement = reinterpret_cast<FnGetDescriptorHandleIncrementSize>(
+      vtable[kVtableGetDescriptorHandleIncrementSize / sizeof(void*)]);
+  if (getIncrement == nullptr) return;
+  g_srvDescriptorSize.store(getIncrement(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
+                            std::memory_order_release);
+
+  g_origCreateShaderResourceView = reinterpret_cast<FnCreateShaderResourceView>(target);
+  DWORD previous = 0;
+  if (VirtualProtect(&vtable[kVtableCreateShaderResourceView / sizeof(void*)], sizeof(void*),
+                     PAGE_READWRITE, &previous) == 0) {
+    g_origCreateShaderResourceView = nullptr;
+    return;
+  }
+  vtable[kVtableCreateShaderResourceView / sizeof(void*)] =
+      reinterpret_cast<void*>(&HookCreateShaderResourceView);
+  VirtualProtect(&vtable[kVtableCreateShaderResourceView / sizeof(void*)], sizeof(void*), previous,
+                 &previous);
+
+  g_origCopyDescriptorsSimple = reinterpret_cast<FnCopyDescriptorsSimple>(copy);
+  if (VirtualProtect(&vtable[kVtableCopyDescriptorsSimple / sizeof(void*)], sizeof(void*),
+                     PAGE_READWRITE, &previous) == 0) {
+    g_origCopyDescriptorsSimple = nullptr;
+    return;
+  }
+  vtable[kVtableCopyDescriptorsSimple / sizeof(void*)] =
+      reinterpret_cast<void*>(&HookCopyDescriptorsSimple);
+  VirtualProtect(&vtable[kVtableCopyDescriptorsSimple / sizeof(void*)], sizeof(void*), previous,
+                 &previous);
+  _MESSAGE("%s: texture content - SRV creation/copy hooked at %p / %p, increment=%u", kPluginName,
+           target, copy, g_srvDescriptorSize.load(std::memory_order_acquire));
+}
+
 long HookD3D12CreateDevice(void* adapter, uint32_t minFeatureLevel, const Guid* iid,
                            void** device) {
   const FnD3D12CreateDevice original = g_origCreateDevice;
   if (original == nullptr) return -1;
   const long result = original(adapter, minFeatureLevel, iid, device);
   if (result >= 0 && device != nullptr && *device != nullptr) {
-    PatchReservedResource(*device);
-    void** vtable = nullptr;
-    std::memcpy(&vtable, *device, sizeof(vtable));
-    if (vtable != nullptr) {
-      void* createList = vtable[kVtableCreateCommandList / sizeof(void*)];
-      const ModuleRange d3d12 = FindD3D12Range();
-      const uintptr_t value = reinterpret_cast<uintptr_t>(createList);
-      if (createList != nullptr && d3d12.start != 0 && value >= d3d12.start && value < d3d12.end) {
-        _MESSAGE("%s: texture content - device 0x%llX from D3D12CreateDevice, CreateCommandList=%p",
-                 kPluginName, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(*device)),
-                 createList);
-        if (g_origCreatePlacedResource == nullptr) {
-          void* createPlaced = vtable[kVtableCreatePlacedResource / sizeof(void*)];
-          const uintptr_t placedValue = reinterpret_cast<uintptr_t>(createPlaced);
-          if (createPlaced != nullptr && d3d12.start != 0 && placedValue >= d3d12.start &&
-              placedValue < d3d12.end) {
-            g_origCreatePlacedResource = reinterpret_cast<FnCreatePlacedResource>(createPlaced);
-            DWORD placedPrevious = 0;
-            if (VirtualProtect(&vtable[kVtableCreatePlacedResource / sizeof(void*)], sizeof(void*),
-                               PAGE_READWRITE, &placedPrevious) != 0) {
-              vtable[kVtableCreatePlacedResource / sizeof(void*)] =
-                  reinterpret_cast<void*>(&HookCreatePlacedResource);
-              VirtualProtect(&vtable[kVtableCreatePlacedResource / sizeof(void*)], sizeof(void*),
-                             placedPrevious, &placedPrevious);
-              _MESSAGE("%s: texture content - CreatePlacedResource hooked at %p", kPluginName,
-                       createPlaced);
-            }
-          }
-        }
-        if (g_origCreateCommandList == nullptr) {
-          g_origCreateCommandList = reinterpret_cast<FnCreateCommandList>(createList);
-          DWORD previous = 0;
-          if (VirtualProtect(&vtable[kVtableCreateCommandList / sizeof(void*)], sizeof(void*),
-                             PAGE_READWRITE, &previous) != 0) {
-            vtable[kVtableCreateCommandList / sizeof(void*)] =
-                reinterpret_cast<void*>(&HookCreateCommandList);
-            VirtualProtect(&vtable[kVtableCreateCommandList / sizeof(void*)], sizeof(void*),
-                           previous, &previous);
-          }
-        }
-        SetD3D12Device(reinterpret_cast<uintptr_t>(*device));
-      }
-    }
+    PatchShaderResourceView(*device);
+    SetD3D12Device(reinterpret_cast<uintptr_t>(*device));
   }
   return result;
 }
@@ -733,51 +909,10 @@ long HookCreateDeviceViaIat(void* adapter, uint32_t minFeatureLevel, const Guid*
   if (original == nullptr) return -1;
   const long result = original(adapter, minFeatureLevel, iid, device);
   if (result >= 0 && device != nullptr && *device != nullptr) {
-    // Hand it to the same code path the inline hook uses.
-    HookD3D12Module(nullptr);  // no-op, keeps the state machine honest
+    HookD3D12Module(nullptr);
     g_origCreateDevice = original;
-    PatchReservedResource(*device);
-    void** vtable = nullptr;
-    std::memcpy(&vtable, *device, sizeof(vtable));
-    const ModuleRange d3d12 = FindD3D12Range();
-    if (vtable != nullptr) {
-      void* createList = vtable[kVtableCreateCommandList / sizeof(void*)];
-      const uintptr_t value = reinterpret_cast<uintptr_t>(createList);
-      if (createList != nullptr && d3d12.start != 0 && value >= d3d12.start && value < d3d12.end) {
-        _MESSAGE("%s: texture content - device 0x%llX via IAT, CreateCommandList=%p", kPluginName,
-                 static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(*device)), createList);
-        if (g_origCreatePlacedResource == nullptr) {
-          void* createPlaced = vtable[kVtableCreatePlacedResource / sizeof(void*)];
-          const uintptr_t placedValue = reinterpret_cast<uintptr_t>(createPlaced);
-          if (createPlaced != nullptr && d3d12.start != 0 && placedValue >= d3d12.start &&
-              placedValue < d3d12.end) {
-            g_origCreatePlacedResource = reinterpret_cast<FnCreatePlacedResource>(createPlaced);
-            DWORD placedPrevious = 0;
-            if (VirtualProtect(&vtable[kVtableCreatePlacedResource / sizeof(void*)], sizeof(void*),
-                               PAGE_READWRITE, &placedPrevious) != 0) {
-              vtable[kVtableCreatePlacedResource / sizeof(void*)] =
-                  reinterpret_cast<void*>(&HookCreatePlacedResource);
-              VirtualProtect(&vtable[kVtableCreatePlacedResource / sizeof(void*)], sizeof(void*),
-                             placedPrevious, &placedPrevious);
-              _MESSAGE("%s: texture content - CreatePlacedResource hooked at %p (IAT path)",
-                       kPluginName, createPlaced);
-            }
-          }
-        }
-        if (g_origCreateCommandList == nullptr) {
-          g_origCreateCommandList = reinterpret_cast<FnCreateCommandList>(createList);
-          DWORD previous = 0;
-          if (VirtualProtect(&vtable[kVtableCreateCommandList / sizeof(void*)], sizeof(void*),
-                             PAGE_READWRITE, &previous) != 0) {
-            vtable[kVtableCreateCommandList / sizeof(void*)] =
-                reinterpret_cast<void*>(&HookCreateCommandList);
-            VirtualProtect(&vtable[kVtableCreateCommandList / sizeof(void*)], sizeof(void*),
-                           previous, &previous);
-          }
-        }
-        SetD3D12Device(reinterpret_cast<uintptr_t>(*device));
-      }
-    }
+    PatchShaderResourceView(*device);
+    SetD3D12Device(reinterpret_cast<uintptr_t>(*device));
   }
   return result;
 }
@@ -836,6 +971,7 @@ uint32_t PatchImportSlot(const char* functionName, void* replacement) {
 }  // namespace
 
 void InstallTextureContentAtDeviceCreation() {
+  InstallEngineViewHooks();
   const uint32_t patched =
       PatchImportSlot("D3D12CreateDevice", reinterpret_cast<void*>(&HookCreateDeviceViaIat));
   _MESSAGE("%s: texture content - D3D12CreateDevice import slots patched: %u", kPluginName, patched);
@@ -1139,4 +1275,63 @@ uintptr_t FindResourceByContentHash(uint64_t hash) {
     if (g_entries[i].hash == hash) return g_entries[i].resource.load(std::memory_order_relaxed);
   }
   return 0;
+}
+
+
+bool FindShaderResourceViewDesc(uintptr_t handle, D3D12_SHADER_RESOURCE_VIEW_DESC* desc) {
+  return FindOriginalShaderResourceView(handle, desc, nullptr) ||
+         FindCachedShaderResourceView(handle, desc, nullptr);
+}
+
+uintptr_t FindShaderResourceViewResource(uintptr_t handle) {
+  uintptr_t resource = 0;
+  if (!FindOriginalShaderResourceView(handle, nullptr, &resource)) {
+    FindCachedShaderResourceView(handle, nullptr, &resource);
+  }
+  return resource;
+}
+
+
+void FreezeShaderResourceView(uintptr_t handle) {
+  FreezeCachedShaderResourceView(handle);
+}
+
+namespace {
+
+using FnEngineCreateShaderResourceView = int64_t (*)(uintptr_t destination, uintptr_t view);
+FnEngineCreateShaderResourceView g_origEngineCreateShaderResourceView = nullptr;
+SafetyHookInline g_engineCreateShaderResourceViewHook;
+
+int64_t HookEngineCreateShaderResourceView(uintptr_t destination, uintptr_t view) {
+  const FnEngineCreateShaderResourceView original = g_origEngineCreateShaderResourceView;
+  if (original == nullptr) return 0;
+  if (view != 0) {
+    uintptr_t resource = 0;
+    std::memcpy(&resource, reinterpret_cast<const void*>(view + 0x08), sizeof(resource));
+    RememberOriginalShaderResourceView(
+        destination, resource,
+        reinterpret_cast<const D3D12_SHADER_RESOURCE_VIEW_DESC*>(view + 0x50));
+  }
+  return original(destination, view);
+}
+
+}  // namespace
+
+void InstallEngineViewHooks() {
+  static bool attempted = false;
+  if (attempted) return;
+  attempted = true;
+  const uintptr_t target = Resolve(0x2F03FA8, "GfxCreateShaderResourceView");
+  if (target == 0) return;
+  g_engineCreateShaderResourceViewHook = safetyhook::create_inline(
+      reinterpret_cast<void*>(target), reinterpret_cast<void*>(&HookEngineCreateShaderResourceView));
+  if (g_engineCreateShaderResourceViewHook) {
+    g_origEngineCreateShaderResourceView =
+        reinterpret_cast<FnEngineCreateShaderResourceView>(
+            g_engineCreateShaderResourceViewHook.trampoline().address());
+    _MESSAGE("%s: engine SRV view hook installed at 0x%llX", kPluginName,
+             static_cast<unsigned long long>(target));
+  } else {
+    _MESSAGE("%s: engine SRV view hook failed", kPluginName);
+  }
 }

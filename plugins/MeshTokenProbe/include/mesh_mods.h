@@ -17,6 +17,6 @@ std::filesystem::path FindMeshModTexture(uint32_t assetHash);
 void AppendMeshModTextureHashes(std::vector<uint32_t>& hashes);
 void AppendMeshModModelHashes(std::vector<uint32_t>& hashes);
 void ApplyMeshModAssetMapping(uint32_t assetHash, const MeshAssetPart* parts, uint32_t partCount);
-bool MeshModTextureNeedsApply(uint32_t assetHash, uintptr_t resource);
-void MarkMeshModTextureApplied(uint32_t assetHash, uintptr_t resource);
+bool MeshModTextureNeedsApply(uint32_t assetHash, uintptr_t texture);
+void MarkMeshModTextureApplied(uint32_t assetHash, uintptr_t texture);
 void LogMeshMods();

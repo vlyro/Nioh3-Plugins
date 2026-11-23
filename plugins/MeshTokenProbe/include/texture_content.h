@@ -1,41 +1,21 @@
-// Legacy texture-content observer. This is not the Mesh_Mods replacement path: the game
-// fills most textures through paths that never reach the observed upload copy, so content
-// hashing only covers a few unrelated resources. Use asset_index.cpp for asset hashes and
-// texture_replace.cpp for the verified DDS upload/readback implementation.
-//
-// The command-list vtable offsets here are the canonical ID3D12GraphicsCommandList ones;
-// CopyTextureRegion is 0x80, ResourceBarrier is 0xD0, SetPipelineState is 0xC8.
 #pragma once
 
 #include "plugin.h"
 
-// Called from a token hook with the replay context's command list. Only remembers the
-// pointer: the patch itself is applied by the worker, never from the replay thread.
-void ObserveCommandListForTextures(void* commandList);
+struct D3D12_SHADER_RESOURCE_VIEW_DESC;
 
-// Hooks D3D12CreateDevice and, through it, every command list at creation, so the copy hook
-// is live before the first texture is uploaded. Must be called from plugin init.
+// Original view parameters and resource captured before a texture is replaced.
+bool FindShaderResourceViewDesc(uintptr_t handle, D3D12_SHADER_RESOURCE_VIEW_DESC* desc);
+uintptr_t FindShaderResourceViewResource(uintptr_t handle);
+void FreezeShaderResourceView(uintptr_t handle);
+
+// Hooks D3D12CreateDevice and the engine view constructor to track SRV creation and copies.
 void InstallTextureContentAtDeviceCreation();
-
-// True once D3D12CreateDevice is hooked. The worker keeps retrying until it is.
 bool D3D12DeviceHookLive();
-
-// One retry from the worker, in case d3d12.dll appeared without going through a watched
-// loader call.
 void RetryDeviceHook();
 
-// Rebuilds the texture pointer set the hot path probes. Call from the worker.
-void EnsureTextureContentSet();
-
-// Applies the CopyTextureRegion hook once the command list is known. Call from the worker.
-void InstallTextureContentHook();
-
-// FNV-1a 64 over the block rows of a mip, in the layout the engine sees.
+// Legacy content inventory helpers used by the diagnostic log.
 uint64_t HashTextureContent(const void* data, uint32_t width, uint32_t height, uint32_t format,
                             uint32_t rowPitch);
-
-// One line per recorded texture (content hash -> resource), plus a summary.
 void LogTextureContentTable();
-
-// Looks up a resource by the content hash computed offline. 0 when not recorded yet.
 uintptr_t FindResourceByContentHash(uint64_t hash);

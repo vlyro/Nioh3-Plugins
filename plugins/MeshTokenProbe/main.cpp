@@ -20,10 +20,10 @@
 // Files: one per feature (module_utils, config, draw_table, replacement, ktgl_views,
 // own_mesh, tokens), this one is the entry point and the background worker.
 //
-// Error handling: every entry point and every game-memory access is wrapped in
-// try/catch(...). The target is built with /EHa (see CMakeLists.txt) so that catch(...)
-// also covers access violations - with the MSVC default /EHsc it would only cover C++
-// exceptions and a bad pointer would take the process down.
+// Error handling: entry points use /EHa and catch(...) (see CMakeLists.txt). Native
+// diagnostics run before those handlers and preserve the exception code, thread, module
+// offsets and last F9 checkpoint in logs/MeshTokenProbe_diagnostics.log; a generic catch
+// alone does not establish where an error occurred.
 //
 // Safety rules followed here:
 //   * the hot path allocates nothing, takes no lock and calls no logger;
@@ -41,6 +41,7 @@
 #include "config.h"
 #include "d3d12_texture.h"
 #include "descriptor_probe.h"
+#include "diagnostics.h"
 #include "draw_table.h"
 #include "ktgl_views.h"
 #include "mesh_mods.h"
@@ -50,6 +51,7 @@
 
 namespace {
 
+HMODULE g_module = nullptr;
 std::atomic<bool> g_running{false};
 std::atomic<bool> g_dumpRequested{false};
 std::thread g_worker;
@@ -71,9 +73,11 @@ void WorkerThread() {
       const bool periodic = g_config.dumpIntervalSec > 0 &&
                             now - lastDump >= static_cast<ULONGLONG>(g_config.dumpIntervalSec) * 1000ull;
       if (manual) {
+        DiagnosticCheckpoint("f9.mods.begin");
         try {
           PollMeshMods(true);
           LogMeshMods();
+          DiagnosticCheckpoint("f9.mods.end");
         } catch (...) {
           _MESSAGE("%s: Mesh_Mods reload failed", kPluginName);
         }
@@ -98,7 +102,9 @@ void WorkerThread() {
       }
 
       try {
+        if (manual) DiagnosticCheckpoint("f9.draw-dump.begin");
         DumpDrawTable();
+        if (manual) DiagnosticCheckpoint("f9.draw-dump.end");
       } catch (const std::exception& exception) {
         _MESSAGE("%s: dump failed: %s", kPluginName, exception.what());
       } catch (...) {
@@ -109,7 +115,9 @@ void WorkerThread() {
       // the dump hotkey was pressed and the two .bin files changed since the last load.
       // Runs off the replay thread because the engine's unmap waits for a GPU copy.
       try {
+        if (manual) DiagnosticCheckpoint("f9.own-mesh.begin");
         MaybeBuildOrReloadOwnMesh(manual);
+        if (manual) DiagnosticCheckpoint("f9.own-mesh.end");
       } catch (const std::exception& exception) {
         _MESSAGE("%s: own mesh reload failed: %s", kPluginName, exception.what());
       } catch (...) {
@@ -120,14 +128,9 @@ void WorkerThread() {
       // is only the fallback for a session where no buffer was created yet. The full list
       // is written on the hotkey (it is long), the summary on every dump.
       try {
+        if (manual) DiagnosticCheckpoint("f9.inventory.begin");
         MaybeInstallTextureInventory();
-        // The content hook is applied here (worker), never from the replay thread: the
-        // patch goes live before the trampoline pointer is published.
-        if (g_config.textureContentHash) {
-          EnsureTextureContentSet();
-          InstallTextureContentHook();
-          RetryDeviceHook();
-        }
+        RetryDeviceHook();
         if (g_config.textureInventory) {
           LogTextureInventorySummary();
           if (manual) {
@@ -136,6 +139,7 @@ void WorkerThread() {
             LogDescriptorProbe();
           }
         }
+        if (manual) DiagnosticCheckpoint("f9.inventory.end");
       } catch (const std::exception& exception) {
         _MESSAGE("%s: texture inventory failed: %s", kPluginName, exception.what());
       } catch (...) {
@@ -144,7 +148,10 @@ void WorkerThread() {
 
       // Model/texture lookups call into the engine, so they are handed to the replay
       // thread: this only marks the request.
-      if (manual) RequestAssetLookup();
+      if (manual) {
+        RequestAssetLookup();
+        DiagnosticCheckpoint("f9.lookup.queued");
+      }
     }
   } catch (const std::exception& exception) {
     _MESSAGE("%s: worker stopped: %s", kPluginName, exception.what());
@@ -166,11 +173,12 @@ extern "C" __declspec(dllexport) bool nioh3_plugin_initialize(
       _MESSAGE("%s: Enabled=0 - nothing installed", kPluginName);
       return true;
     }
+    InitializeDiagnostics(g_module);
     InitializeMeshMods();
     InstallBufferHooks();
     InstallAssetIndex();
     InstallFileWatch();
-    if (g_config.textureContentHash) InstallTextureContentAtDeviceCreation();
+    InstallTextureContentAtDeviceCreation();
     InstallKtglViews();
     if (!InstallTokenHooks()) return false;
 
@@ -186,8 +194,9 @@ extern "C" __declspec(dllexport) bool nioh3_plugin_initialize(
   return false;
 }
 
-BOOL APIENTRY DllMain(HMODULE, DWORD reason, LPVOID) {
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
   if (reason == DLL_PROCESS_ATTACH) {
+    g_module = module;
     try {
       _MESSAGE("Initializing plugin: %s", kPluginName);
     } catch (...) {

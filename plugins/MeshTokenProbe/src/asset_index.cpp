@@ -7,8 +7,10 @@
 
 #include "config.h"
 #include "d3d12_texture.h"
+#include "diagnostics.h"
 #include "mesh_asset.h"
 #include "mesh_mods.h"
+#include "runtime_texture.h"
 #include "texture_replace.h"
 
 namespace {
@@ -96,73 +98,6 @@ ModuleRange FindModule(const wchar_t* name) {
   range.start = reinterpret_cast<uintptr_t>(module);
   range.end = range.start + *info;
   return range;
-}
-
-bool IsD3D12Object(uintptr_t address) {
-  if (g_d3d12.start == 0) return false;
-  return address >= g_d3d12.start && address < g_d3d12.end;
-}
-
-// Walks one object's bytes and reports every pointer that leads to a D3D12 object. That is
-// how a texture's ID3D12Resource is located without knowing the class layout; nothing is
-// dereferenced beyond the vtable check.
-void ReportD3D12Pointers(const char* label, uintptr_t object, size_t span) {
-  // One readability probe for the whole window: this used to call VirtualQuery per field,
-  // i.e. ~64 syscalls per object, on the replay thread.
-  if (!Readable(reinterpret_cast<const void*>(object), span)) return;
-  for (uintptr_t offset = 0; offset + sizeof(uintptr_t) <= span; offset += sizeof(uintptr_t)) {
-    uintptr_t value = 0;
-    std::memcpy(&value, reinterpret_cast<const void*>(object + offset), sizeof(value));
-    if (value == 0) continue;
-    const uintptr_t vtable = Read<uintptr_t>(value);
-    if (!IsD3D12Object(vtable)) continue;
-    _MESSAGE("%s: %s +0x%02X -> 0x%llX (d3d12 vtable 0x%llX)", kPluginName, label,
-             static_cast<unsigned>(offset), static_cast<unsigned long long>(value),
-             static_cast<unsigned long long>(vtable));
-  }
-}
-
-struct ResourceDesc {
-  uint32_t dimension;
-  uint32_t reserved;
-  uint64_t alignment;
-  uint64_t width;
-  uint32_t height;
-  uint16_t depthOrArraySize;
-  uint16_t mipLevels;
-  uint32_t format;
-  uint32_t sampleCount;
-  uint32_t sampleQuality;
-  uint32_t layout;
-  uint32_t flags;
-};
-
-using FnResourceGetDesc = void (*)(void* self, ResourceDesc* desc);
-
-uintptr_t ResolveStreamingTexture(uintptr_t asset, ResourceDesc* desc, uintptr_t* resourceSlot,
-                                  uintptr_t* streamRoot) {
-  constexpr uint32_t kStreamingTexContextType = 0xAD57EBBA;
-  if (Read<uint32_t>(asset + 0x08) != kStreamingTexContextType) return 0;
-
-  const uintptr_t object = Read<uintptr_t>(asset + kGameAssetObject);
-  const uintptr_t streamEntry = Read<uintptr_t>(object + 0x08);
-  const uintptr_t poolEntry = Read<uintptr_t>(streamEntry + 0x10);
-  const uintptr_t textureData = Read<uintptr_t>(poolEntry + 0x28);
-  const uintptr_t resource = Read<uintptr_t>(textureData + 0x00);
-  const uintptr_t vtable = Read<uintptr_t>(resource);
-  if (!IsD3D12Object(vtable)) return 0;
-
-  const uintptr_t getDescAddress = Read<uintptr_t>(vtable + 0x50);
-  if (!IsD3D12Object(getDescAddress)) return 0;
-  ResourceDesc local{};
-  auto getDesc = reinterpret_cast<FnResourceGetDesc>(getDescAddress);
-  getDesc(reinterpret_cast<void*>(resource), &local);
-  if (local.dimension != 2 && local.dimension != 3) return 0;
-  if (local.width == 0 || local.height == 0 || local.mipLevels == 0) return 0;
-  if (desc != nullptr) *desc = local;
-  if (resourceSlot != nullptr) *resourceSlot = textureData;
-  if (streamRoot != nullptr) *streamRoot = streamEntry;
-  return resource;
 }
 
 // Linear probing. Plain 'hash % slots' silently dropped an entry whenever two hashes
@@ -352,6 +287,8 @@ void RequestAssetLookup() {
 
 void RunPendingAssetLookup() {
   if (!g_pending.exchange(false, std::memory_order_acq_rel)) return;
+  RefreshDiagnosticModules();
+  DiagnosticCheckpoint("asset-lookup.begin");
 
   try {
     if (g_d3d12.start == 0) g_d3d12 = FindModule(L"D3D12Core.dll");
@@ -367,21 +304,26 @@ void RunPendingAssetLookup() {
     AppendMeshModModelHashes(hashes);
     std::sort(hashes.begin(), hashes.end());
     hashes.erase(std::unique(hashes.begin(), hashes.end()), hashes.end());
+    std::vector<RuntimeTextureAsset> runtimeTextures;
 
     for (const uint32_t hash : hashes) {
       if (archive == 0 || g_getResIdByFileKtid == nullptr || g_getResItemById == nullptr) continue;
       const uintptr_t idManager = archive + kArchiveAssetManager + kAssetManagerIdManager;
       const uint64_t t0 = GetTickCount64();
+      DiagnosticCheckpoint("asset.get-res-id.begin", hash);
       const uint32_t resId = g_getResIdByFileKtid(reinterpret_cast<void*>(idManager), hash);
       const uint64_t t1 = GetTickCount64();
+      DiagnosticCheckpoint("asset.get-res-id.end", hash, resId);
       if (resId == 0) {
         ApplyMeshModAssetMapping(hash, nullptr, 0);
         _MESSAGE("%s: asset 0x%08X - not loaded", kPluginName, hash);
         continue;
       }
+      DiagnosticCheckpoint("asset.get-item.begin", hash, resId);
       const uintptr_t asset = reinterpret_cast<uintptr_t>(
           g_getResItemById(reinterpret_cast<void*>(idManager), resId));
       const uint64_t t2 = GetTickCount64();
+      DiagnosticCheckpoint("asset.get-item.end", hash, asset);
       if (asset == 0) {
         ApplyMeshModAssetMapping(hash, nullptr, 0);
         continue;
@@ -395,8 +337,10 @@ void RunPendingAssetLookup() {
 
       MeshAssetPart meshParts[kMaxMeshAssetParts];
       uint32_t meshPartCount = 0;
+      DiagnosticCheckpoint("asset.read-mesh.begin", hash, asset);
       const MeshAssetStatus meshStatus =
           ReadMeshAsset(asset, meshParts, kMaxMeshAssetParts, &meshPartCount);
+      DiagnosticCheckpoint("asset.read-mesh.end", hash, static_cast<uintptr_t>(meshStatus));
       if (meshStatus != MeshAssetStatus::kNotModel) {
         if (meshStatus == MeshAssetStatus::kReady) {
           ApplyMeshModAssetMapping(hash, meshParts, meshPartCount);
@@ -408,28 +352,33 @@ void RunPendingAssetLookup() {
         continue;
       }
 
-      ResourceDesc desc{};
-      uintptr_t resourceSlot = 0;
-      uintptr_t streamRoot = 0;
-      const uintptr_t resource = ResolveStreamingTexture(asset, &desc, &resourceSlot, &streamRoot);
-      if (resource != 0) {
-        _MESSAGE("%s: asset map 0x%08X -> resource=0x%llX | %llux%u fmt %u mips %u array %u",
-                 kPluginName, hash, static_cast<unsigned long long>(resource),
-                 static_cast<unsigned long long>(desc.width), desc.height, desc.format,
-                 desc.mipLevels, desc.depthOrArraySize);
-        ReplaceTextureFromDds(hash, resource, resourceSlot, streamRoot);
-      } else {
-        const uintptr_t streamEntry = Read<uintptr_t>(object + 0x08);
-        const uintptr_t poolEntry = Read<uintptr_t>(streamEntry + 0x10);
-        const uintptr_t textureData = Read<uintptr_t>(poolEntry + 0x28);
-        _MESSAGE("%s: asset map 0x%08X failed - chain 0x%llX -> 0x%llX -> 0x%llX -> 0x%llX",
-                 kPluginName, hash, static_cast<unsigned long long>(streamEntry),
-                 static_cast<unsigned long long>(poolEntry),
-                 static_cast<unsigned long long>(textureData),
-                 static_cast<unsigned long long>(Read<uintptr_t>(textureData)));
-      }
+      runtimeTextures.push_back({hash, asset, 0});
     }
+
+    DiagnosticCheckpoint("runtime-links.begin", 0, runtimeTextures.size());
+    ResolveRuntimeTextureRecords(runtimeTextures.data(), static_cast<uint32_t>(runtimeTextures.size()));
+    DiagnosticCheckpoint("runtime-links.end");
+    for (const RuntimeTextureAsset& mapped : runtimeTextures) {
+      if (mapped.texture == 0) {
+        _MESSAGE("%s: runtime texture 0x%08X has no verified runtime link", kPluginName, mapped.hash);
+        continue;
+      }
+      const uintptr_t resource = Read<uintptr_t>(mapped.texture);
+      _MESSAGE("%s: runtime texture 0x%08X tex=0x%llX resource=0x%llX srv[0]=0x%llX srv[1]=0x%llX",
+               kPluginName, mapped.hash, static_cast<unsigned long long>(mapped.texture),
+               static_cast<unsigned long long>(resource),
+               static_cast<unsigned long long>(Read<uintptr_t>(mapped.texture + 0x18)),
+               static_cast<unsigned long long>(Read<uintptr_t>(mapped.texture + 0x20)));
+      DiagnosticCheckpoint("texture.replace.begin", mapped.hash, resource);
+      const bool replaced = ReplaceTextureFromDds(mapped.hash, resource, mapped.texture);
+      DiagnosticCheckpoint("texture.replace.end", mapped.hash, replaced ? 1 : 0);
+    }
+    DiagnosticCheckpoint("asset-lookup.end");
+  } catch (const std::exception& exception) {
+    DiagnosticCheckpoint("asset-lookup.exception");
+    _MESSAGE("%s: asset lookup raised - %s", kPluginName, exception.what());
   } catch (...) {
-    _MESSAGE("%s: asset lookup raised - engine call aborted", kPluginName);
+    DiagnosticCheckpoint("asset-lookup.exception");
+    _MESSAGE("%s: asset lookup raised - see native diagnostics", kPluginName);
   }
 }

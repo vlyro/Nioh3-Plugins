@@ -63,6 +63,7 @@ void WorkerThread() {
     ULONGLONG lastDump = GetTickCount64();
     while (g_running.load(std::memory_order_relaxed)) {
       Sleep(50);
+      ProcessPendingTextureWork();
 
       const bool down = (GetAsyncKeyState(g_config.hotkey) & 0x8000) != 0;
       if (down && !wasDown) g_dumpRequested.store(true, std::memory_order_relaxed);

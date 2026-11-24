@@ -9,6 +9,7 @@
 #include "ktgl_views.h"
 #include "mesh_mods.h"
 #include "replacement.h"
+#include "replay_task.h"
 #include "texture_content.h"
 
 namespace {
@@ -181,6 +182,7 @@ void HookSetIndexBuffer(void* ctx, void** stream) {
 }
 
 void HookDraw(void* ctx, void** stream) {
+  ProcessReplayTasks();
   if (g_config.enabled && g_config.probeNonIndexed) {
     try {
       const uint32_t* payload = reinterpret_cast<const uint32_t*>(*stream);
@@ -203,6 +205,7 @@ void HookDraw(void* ctx, void** stream) {
 void HookDrawIndexed(void* ctx, void** stream) {
   // A hotkey asks for a texture hash to be resolved; the engine's asset lookups must run
   // on this thread, so the request is serviced here.
+  ProcessReplayTasks();
   RunPendingAssetLookup();
   if (g_config.enabled && g_config.probeIndexed) {
     try {

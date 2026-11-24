@@ -4,6 +4,7 @@
 #include <safetyhook.hpp>
 
 #include <algorithm>
+#include <mutex>
 
 #include "config.h"
 #include "d3d12_texture.h"
@@ -48,6 +49,19 @@ bool g_hookInstalled = false;
 
 std::atomic<uintptr_t> g_archiveManager{0};
 std::atomic<bool> g_pending{false};
+
+struct MeshCacheEntry {
+  uint32_t hash = 0;
+  uintptr_t asset = 0;
+  uintptr_t object = 0;
+  uint32_t count = 0;
+  MeshAssetPart parts[kMaxMeshAssetParts];
+};
+
+MeshCacheEntry g_meshCache[16];
+std::mutex g_textureWorkMutex;
+std::vector<RuntimeTextureAsset> g_textureWork;
+std::atomic<bool> g_textureWorkPending{false};
 
 // hash -> asset handler, filled by the RegisterAssetHandler hook. A hash always lands in
 // the same slot, so two threads writing the same hash write the same value and no lock is
@@ -299,12 +313,18 @@ void RunPendingAssetLookup() {
              static_cast<unsigned long long>(g_d3d12.start),
              static_cast<unsigned long long>(g_d3d12.end));
 
+    std::vector<uint32_t> modelHashes;
+    AppendMeshModModelHashes(modelHashes);
+    std::sort(modelHashes.begin(), modelHashes.end());
+    modelHashes.erase(std::unique(modelHashes.begin(), modelHashes.end()), modelHashes.end());
+
     std::vector<uint32_t> hashes = g_config.textureHashes;
     AppendMeshModTextureHashes(hashes);
-    AppendMeshModModelHashes(hashes);
+    hashes.insert(hashes.end(), modelHashes.begin(), modelHashes.end());
     std::sort(hashes.begin(), hashes.end());
     hashes.erase(std::unique(hashes.begin(), hashes.end()), hashes.end());
     std::vector<RuntimeTextureAsset> runtimeTextures;
+    runtimeTextures.reserve(hashes.size());
 
     for (const uint32_t hash : hashes) {
       if (archive == 0 || g_getResIdByFileKtid == nullptr || g_getResItemById == nullptr) continue;
@@ -335,30 +355,94 @@ void RunPendingAssetLookup() {
                static_cast<unsigned long long>(t1 - t0),
                static_cast<unsigned long long>(t2 - t1));
 
+      if (!std::binary_search(modelHashes.begin(), modelHashes.end(), hash)) {
+        runtimeTextures.push_back({hash, asset, 0});
+        continue;
+      }
+
+      MeshCacheEntry* cached = nullptr;
+      for (auto& entry : g_meshCache) {
+        if (entry.hash == hash) {
+          cached = &entry;
+          break;
+        }
+      }
+      if (cached != nullptr && cached->asset == asset && cached->object == object &&
+          cached->count != 0) {
+        DiagnosticCheckpoint("asset.read-mesh.cached", hash, cached->count);
+        ApplyMeshModAssetMapping(hash, cached->parts, cached->count);
+        continue;
+      }
+
       MeshAssetPart meshParts[kMaxMeshAssetParts];
       uint32_t meshPartCount = 0;
       DiagnosticCheckpoint("asset.read-mesh.begin", hash, asset);
       const MeshAssetStatus meshStatus =
           ReadMeshAsset(asset, meshParts, kMaxMeshAssetParts, &meshPartCount);
       DiagnosticCheckpoint("asset.read-mesh.end", hash, static_cast<uintptr_t>(meshStatus));
-      if (meshStatus != MeshAssetStatus::kNotModel) {
-        if (meshStatus == MeshAssetStatus::kReady) {
-          ApplyMeshModAssetMapping(hash, meshParts, meshPartCount);
-        } else {
-          ApplyMeshModAssetMapping(hash, nullptr, 0);
-          _MESSAGE("%s: model map 0x%08X - geometry is not ready or uses an unsupported layout",
-                   kPluginName, hash);
-        }
+      if (meshStatus == MeshAssetStatus::kNotModel) {
+        runtimeTextures.push_back({hash, asset, 0});
+        continue;
+      }
+      if (meshStatus != MeshAssetStatus::kReady) {
+        if (cached != nullptr) *cached = {};
+        ApplyMeshModAssetMapping(hash, nullptr, 0);
+        _MESSAGE("%s: model map 0x%08X - geometry is not ready or uses an unsupported layout",
+                 kPluginName, hash);
         continue;
       }
 
-      runtimeTextures.push_back({hash, asset, 0});
+      ApplyMeshModAssetMapping(hash, meshParts, meshPartCount);
+      if (cached == nullptr) {
+        for (auto& entry : g_meshCache) {
+          if (entry.hash == 0) {
+            cached = &entry;
+            break;
+          }
+        }
+      }
+      if (cached != nullptr) {
+        *cached = {};
+        cached->hash = hash;
+        cached->asset = asset;
+        cached->object = object;
+        cached->count = meshPartCount;
+        std::copy_n(meshParts, meshPartCount, cached->parts);
+      }
     }
 
-    DiagnosticCheckpoint("runtime-links.begin", 0, runtimeTextures.size());
-    ResolveRuntimeTextureRecords(runtimeTextures.data(), static_cast<uint32_t>(runtimeTextures.size()));
+    const uint32_t workCount = static_cast<uint32_t>(runtimeTextures.size());
+    {
+      std::lock_guard lock(g_textureWorkMutex);
+      g_textureWork = std::move(runtimeTextures);
+      g_textureWorkPending.store(true, std::memory_order_release);
+    }
+    DiagnosticCheckpoint("texture-work.queued", 0, workCount);
+    DiagnosticCheckpoint("asset-lookup.end");
+  } catch (const std::exception& exception) {
+    DiagnosticCheckpoint("asset-lookup.exception");
+    _MESSAGE("%s: asset lookup raised - %s", kPluginName, exception.what());
+  } catch (...) {
+    DiagnosticCheckpoint("asset-lookup.exception");
+    _MESSAGE("%s: asset lookup raised - see native diagnostics", kPluginName);
+  }
+}
+
+void ProcessPendingTextureWork() {
+  if (!g_textureWorkPending.exchange(false, std::memory_order_acq_rel)) return;
+  std::vector<RuntimeTextureAsset> work;
+  {
+    std::lock_guard lock(g_textureWorkMutex);
+    work.swap(g_textureWork);
+  }
+
+  const uint64_t started = GetTickCount64();
+  DiagnosticCheckpoint("texture-work.begin", 0, work.size());
+  try {
+    DiagnosticCheckpoint("runtime-links.begin", 0, work.size());
+    ResolveRuntimeTextureRecords(work.data(), static_cast<uint32_t>(work.size()));
     DiagnosticCheckpoint("runtime-links.end");
-    for (const RuntimeTextureAsset& mapped : runtimeTextures) {
+    for (const RuntimeTextureAsset& mapped : work) {
       if (mapped.texture == 0) {
         _MESSAGE("%s: runtime texture 0x%08X has no verified runtime link", kPluginName, mapped.hash);
         continue;
@@ -373,12 +457,14 @@ void RunPendingAssetLookup() {
       const bool replaced = ReplaceTextureFromDds(mapped.hash, resource, mapped.texture);
       DiagnosticCheckpoint("texture.replace.end", mapped.hash, replaced ? 1 : 0);
     }
-    DiagnosticCheckpoint("asset-lookup.end");
   } catch (const std::exception& exception) {
-    DiagnosticCheckpoint("asset-lookup.exception");
-    _MESSAGE("%s: asset lookup raised - %s", kPluginName, exception.what());
+    DiagnosticCheckpoint("texture-work.exception");
+    _MESSAGE("%s: background texture work failed: %s", kPluginName, exception.what());
   } catch (...) {
-    DiagnosticCheckpoint("asset-lookup.exception");
-    _MESSAGE("%s: asset lookup raised - see native diagnostics", kPluginName);
+    DiagnosticCheckpoint("texture-work.exception");
+    _MESSAGE("%s: background texture work failed: see native diagnostics", kPluginName);
   }
+  DiagnosticCheckpoint("texture-work.end");
+  _MESSAGE("%s: background texture work finished in %llu ms", kPluginName,
+           static_cast<unsigned long long>(GetTickCount64() - started));
 }

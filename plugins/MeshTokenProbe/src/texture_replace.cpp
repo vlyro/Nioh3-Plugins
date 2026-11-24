@@ -4,10 +4,12 @@
 
 #include <algorithm>
 #include <limits>
+#include <stdexcept>
 
 #include "d3d12_texture.h"
 #include "diagnostics.h"
 #include "g1t_texture.h"
+#include "replay_task.h"
 #include "texture_content.h"
 #include "mesh_mods.h"
 
@@ -404,7 +406,8 @@ bool ReplaceTextureFromDds(uint32_t assetHash, uintptr_t resourceAddress, uintpt
       return false;
     }
 
-    const bool needsNewResource = packedSource || targetDesc.Width != dds.width ||
+    const bool needsNewResource = packedSource || !IsReplayThread() ||
+                                  targetDesc.Width != dds.width ||
                                   targetDesc.Height != dds.height ||
                                   targetDesc.MipLevels != dds.mips ||
                                   targetDesc.DepthOrArraySize != dds.arraySize ||
@@ -615,15 +618,17 @@ bool ReplaceTextureFromDds(uint32_t assetHash, uintptr_t resourceAddress, uintpt
     if (!same) return fail("mip 0 readback differs from the DDS");
 
     if (newTarget.value != nullptr) {
-      uintptr_t current = 0;
-      std::memcpy(&current, reinterpret_cast<const void*>(resourceSlot), sizeof(current));
-      if (current != resourceAddress) {
-        return fail("streaming changed the resource slot before the swap");
-      }
-      for (uintptr_t offset = 0x18; offset <= 0x20; offset += sizeof(uintptr_t)) {
-        UpdateTextureDescriptor(assetHash, device, newTarget.value, dds,
-                                ReadTargetPointer(resourceSlot + offset), resourceAddress);
-      }
+      ID3D12Resource* replacement = newTarget.value;
+      const DdsInfo viewDds = dds;
+      ExecuteOnReplayThread([=] {
+        if (ReadTargetPointer(resourceSlot) != resourceAddress) {
+          throw std::runtime_error("streaming changed the resource slot before the swap");
+        }
+        for (uintptr_t offset = 0x18; offset <= 0x20; offset += sizeof(uintptr_t)) {
+          UpdateTextureDescriptor(assetHash, device, replacement, viewDds,
+                                  ReadTargetPointer(resourceSlot + offset), resourceAddress);
+        }
+      });
       g_ownedReplacementTextures.push_back(reinterpret_cast<uintptr_t>(newTarget.Detach()));
       _MESSAGE("%s: runtime texture 0x%llX retains original resource 0x%llX; SRVs use 0x%llX",
                kPluginName, static_cast<unsigned long long>(resourceSlot),

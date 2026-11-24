@@ -5,14 +5,9 @@
 //   GetResIdByFileKtid(fileKtid) -> resId
 //   GetResItemById(resId)        -> GameAsset*   (its +0x10 is the created runtime object)
 //
-// StreamingTexContext leads through +0x08 -> +0x10 -> +0x28 to a texture-data object.
-// Its first field is only the base resource; a packed texture may instead use a reserved
-// resource in the same object. The query validates the base pointer with GetDesc.
-//
-// Both are resolved by signature (the same ones LooseFileLoader uses), so a rebuild that
-// moves them is survivable, and both are CALLS INTO THE ENGINE. They therefore only ever
-// run on the replay thread: the asset manager is not thread safe, and calling it from a
-// worker crashed the game before (see the note in ktgl_views.h).
+// Runtime texture links are resolved after the engine lookup, in the background worker.
+// The two engine calls above only run on the replay thread: the asset manager is not
+// thread safe, and calling it from a worker crashed the game before (see ktgl_views.h).
 //
 // The lookup is on demand: a hotkey marks a request, the next draw token executes it.
 #pragma once
@@ -34,3 +29,6 @@ void RequestAssetLookup();
 
 // Executes a pending lookup. Runs on the replay thread, inside a token hook.
 void RunPendingAssetLookup();
+
+// Resolves runtime links and uploads textures outside the replay thread.
+void ProcessPendingTextureWork();

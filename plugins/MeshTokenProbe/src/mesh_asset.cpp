@@ -12,15 +12,38 @@ constexpr uintptr_t kVbEntrySize = 0x28;
 constexpr uintptr_t kVbViewRva = 0x38F6770;
 constexpr uintptr_t kIbViewRva = 0x38F6790;
 
+struct RegionCache {
+  uintptr_t base = 0;
+  size_t size = 0;
+  DWORD protect = PAGE_NOACCESS;
+};
+
+thread_local RegionCache g_region;
+
+void ResetRegionCache() {
+  g_region = {};
+}
+
+bool CachedReadable(uintptr_t address, size_t size) {
+  if (g_region.size == 0 || address < g_region.base) return false;
+  const uintptr_t offset = address - g_region.base;
+  const DWORD protect = g_region.protect & 0xFF;
+  return offset <= g_region.size && size <= g_region.size - offset &&
+         protect != PAGE_NOACCESS && protect != PAGE_EXECUTE;
+}
+
 bool Readable(uintptr_t address, size_t size) {
   if (address == 0) return false;
+  if (CachedReadable(address, size)) return true;
   MEMORY_BASIC_INFORMATION info{};
-  if (VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) == 0) return false;
-  if (info.State != MEM_COMMIT) return false;
-  const DWORD protect = info.Protect & 0xFF;
-  if (protect == PAGE_NOACCESS || protect == PAGE_EXECUTE) return false;
-  const uintptr_t begin = reinterpret_cast<uintptr_t>(info.BaseAddress);
-  return address >= begin && address - begin + size <= info.RegionSize;
+  if (VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) == 0) {
+    ResetRegionCache();
+    return false;
+  }
+  g_region.base = reinterpret_cast<uintptr_t>(info.BaseAddress);
+  g_region.size = info.RegionSize;
+  g_region.protect = info.State == MEM_COMMIT ? info.Protect : PAGE_NOACCESS;
+  return CachedReadable(address, size);
 }
 
 template <class T>
@@ -35,6 +58,7 @@ T Read(uintptr_t address, T fallback = T{}) {
 
 MeshAssetStatus ReadMeshAsset(uintptr_t asset, MeshAssetPart* parts, uint32_t capacity,
                               uint32_t* partCount) {
+  ResetRegionCache();
   if (partCount != nullptr) *partCount = 0;
   if (Read<uint32_t>(asset + 0x08) != kModelDataType) return MeshAssetStatus::kNotModel;
   if (parts == nullptr || partCount == nullptr || capacity == 0) return MeshAssetStatus::kNotReady;

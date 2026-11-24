@@ -52,11 +52,13 @@ std::atomic<bool> g_pending{false};
 std::atomic<bool> g_initialLookupPending{true};
 uint64_t g_nextInitialLookup = 0;
 uint64_t g_nextLazyLookup = 0;
+uint64_t g_nextGeometryWatch = 0;
 
 struct MeshCacheEntry {
   uint32_t hash = 0;
   uintptr_t asset = 0;
   uintptr_t object = 0;
+  uint64_t signature = 0;
   std::vector<MeshAssetPart> parts;
 };
 
@@ -349,13 +351,20 @@ void RunPendingAssetLookup() {
   const bool manual = g_pending.exchange(false, std::memory_order_acq_rel);
   const bool startup = g_initialLookupPending.load(std::memory_order_acquire);
   bool lazyOnly = false;
+  bool watchAll = false;
   std::vector<uint32_t> lazyModels;
   if (!manual && !startup) {
     const uint64_t now = GetTickCount64();
     if (now < g_nextLazyLookup) return;
     g_nextLazyLookup = now + 1000;
-    AppendPendingMeshModModelHashes(lazyModels);
-    if (lazyModels.empty()) return;
+    if (now >= g_nextGeometryWatch) {
+      watchAll = true;
+      g_nextGeometryWatch = now + 2000;
+      AppendMeshModModelHashes(lazyModels);
+    } else {
+      AppendPendingMeshModModelHashes(lazyModels);
+    }
+    if (lazyModels.empty() && !watchAll) return;
     lazyOnly = true;
   }
   RefreshDiagnosticModules();
@@ -377,6 +386,7 @@ void RunPendingAssetLookup() {
     std::vector<uint32_t> hashes;
     if (lazyOnly) {
       hashes = modelHashes;
+      if (watchAll) AppendMeshModTextureHashes(hashes);
     } else {
       hashes = g_config.textureHashes;
       AppendMeshModTextureHashes(hashes);
@@ -499,17 +509,11 @@ void ProcessPendingTextureWork() {
           break;
         }
       }
-      if (cached != nullptr && cached->asset == item.asset && cached->object == object &&
-          !cached->parts.empty()) {
-        DiagnosticCheckpoint("asset.read-mesh.cached", item.hash, cached->parts.size());
-        ApplyMeshModAssetMapping(item.hash, cached->parts.data(),
-                                 static_cast<uint32_t>(cached->parts.size()));
-        continue;
-      }
 
       std::vector<MeshAssetPart> meshParts;
+      uint64_t signature = 0;
       DiagnosticCheckpoint("asset.read-mesh.begin", item.hash, item.asset);
-      const MeshAssetStatus meshStatus = ReadMeshAsset(item.asset, meshParts);
+      const MeshAssetStatus meshStatus = ReadMeshAsset(item.asset, meshParts, &signature);
       DiagnosticCheckpoint("asset.read-mesh.end", item.hash, static_cast<uintptr_t>(meshStatus));
       if (meshStatus == MeshAssetStatus::kNotModel) {
         work.push_back({item.hash, item.asset, 0});
@@ -521,6 +525,16 @@ void ProcessPendingTextureWork() {
         if (!lazyOnly) {
           _MESSAGE("%s: model map 0x%08X - geometry is not ready or uses an unsupported layout",
                    kPluginName, item.hash);
+        }
+        continue;
+      }
+
+      if (cached != nullptr && cached->asset == item.asset && cached->object == object &&
+          cached->signature == signature && !cached->parts.empty()) {
+        if (!lazyOnly || MeshModAssetNeedsMapping(item.hash)) {
+          DiagnosticCheckpoint("asset.read-mesh.cached", item.hash, cached->parts.size());
+          ApplyMeshModAssetMapping(item.hash, cached->parts.data(),
+                                   static_cast<uint32_t>(cached->parts.size()));
         }
         continue;
       }
@@ -539,6 +553,7 @@ void ProcessPendingTextureWork() {
         cached->hash = item.hash;
         cached->asset = item.asset;
         cached->object = object;
+        cached->signature = signature;
         cached->parts = std::move(meshParts);
       }
     }
@@ -548,9 +563,13 @@ void ProcessPendingTextureWork() {
     DiagnosticCheckpoint("runtime-links.end");
     for (const RuntimeTextureAsset& mapped : work) {
       if (mapped.texture == 0) {
-        _MESSAGE("%s: runtime texture 0x%08X has no verified runtime link", kPluginName, mapped.hash);
+        if (!lazyOnly) {
+          _MESSAGE("%s: runtime texture 0x%08X has no verified runtime link", kPluginName, mapped.hash);
+        }
         continue;
       }
+      const uint64_t signature = RuntimeTextureSignature(mapped);
+      if (lazyOnly && !MeshModTextureNeedsApply(mapped.hash, mapped.texture, signature)) continue;
       const uintptr_t resource = Read<uintptr_t>(mapped.texture);
       _MESSAGE("%s: runtime texture 0x%08X tex=0x%llX resource=0x%llX srv[0]=0x%llX srv[1]=0x%llX",
                kPluginName, mapped.hash, static_cast<unsigned long long>(mapped.texture),
@@ -558,7 +577,7 @@ void ProcessPendingTextureWork() {
                static_cast<unsigned long long>(Read<uintptr_t>(mapped.texture + 0x18)),
                static_cast<unsigned long long>(Read<uintptr_t>(mapped.texture + 0x20)));
       DiagnosticCheckpoint("texture.replace.begin", mapped.hash, resource);
-      const bool replaced = ReplaceTextureFromDds(mapped.hash, resource, mapped.texture);
+      const bool replaced = ReplaceTextureFromDds(mapped.hash, resource, mapped.texture, signature);
       DiagnosticCheckpoint("texture.replace.end", mapped.hash, replaced ? 1 : 0);
     }
   } catch (const std::exception& exception) {

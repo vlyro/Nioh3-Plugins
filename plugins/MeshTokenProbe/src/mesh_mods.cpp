@@ -26,6 +26,7 @@ struct TextureMod {
   std::atomic<uint64_t> stamp{0};
   std::atomic<uint64_t> appliedStamp{0};
   std::atomic<uintptr_t> appliedTexture{0};
+  std::atomic<uint64_t> appliedSignature{0};
   std::atomic<uint64_t> lastAttempt{0};
 };
 
@@ -253,6 +254,7 @@ void ConfigureTexture(const std::filesystem::path& path, uint32_t hash, bool ena
     slot->hash.store(hash, std::memory_order_release);
     slot->appliedStamp.store(0, std::memory_order_release);
     slot->appliedTexture.store(0, std::memory_order_release);
+    slot->appliedSignature.store(0, std::memory_order_release);
     slot->lastAttempt.store(0, std::memory_order_release);
   }
   slot->stamp.store(FileStamp(path), std::memory_order_release);
@@ -780,6 +782,16 @@ bool ApplyMeshModIndexBinding(uint32_t* payload) {
   return false;
 }
 
+bool MeshModAssetNeedsMapping(uint32_t assetHash) {
+  for (const MeshMod* slotPtr : *GetMeshSnapshot()) {
+    const MeshMod& slot = *slotPtr;
+    if (slot.configured.load(std::memory_order_acquire) &&
+        slot.assetHash.load(std::memory_order_acquire) == assetHash &&
+        !slot.assetMapped.load(std::memory_order_acquire)) return true;
+  }
+  return false;
+}
+
 void AppendMeshModModelHashes(std::vector<uint32_t>& hashes) {
   for (const MeshMod* slotPtr : *GetMeshSnapshot()) {
     const MeshMod& slot = *slotPtr;
@@ -892,27 +904,29 @@ void AppendMeshModTextureHashes(std::vector<uint32_t>& hashes) {
   }
 }
 
-bool MeshModTextureNeedsApply(uint32_t assetHash, uintptr_t texture) {
-  bool packedFound = false;
+bool MeshModTextureNeedsApply(uint32_t assetHash, uintptr_t texture, uint64_t signature) {
+  bool found = false;
   for (const auto& slot : g_textures) {
     if (!slot.configured.load(std::memory_order_acquire) ||
-        !slot.enabled.load(std::memory_order_acquire) || !slot.packed ||
+        !slot.enabled.load(std::memory_order_acquire) ||
         slot.hash.load(std::memory_order_acquire) != assetHash) continue;
-    packedFound = true;
+    found = true;
     if (slot.appliedStamp.load(std::memory_order_acquire) !=
             slot.stamp.load(std::memory_order_acquire) ||
-        slot.appliedTexture.load(std::memory_order_acquire) != texture) {
+        slot.appliedTexture.load(std::memory_order_acquire) != texture ||
+        slot.appliedSignature.load(std::memory_order_acquire) != signature) {
       return true;
     }
   }
-  return !packedFound ? true : false;
+  return !found;
 }
 
-void MarkMeshModTextureApplied(uint32_t assetHash, uintptr_t texture) {
+void MarkMeshModTextureApplied(uint32_t assetHash, uintptr_t texture, uint64_t signature) {
   for (auto& slot : g_textures) {
     if (slot.configured.load(std::memory_order_acquire) &&
         slot.hash.load(std::memory_order_acquire) == assetHash) {
       slot.appliedTexture.store(texture, std::memory_order_release);
+      slot.appliedSignature.store(signature, std::memory_order_release);
       slot.appliedStamp.store(slot.stamp.load(std::memory_order_acquire), std::memory_order_release);
     }
   }

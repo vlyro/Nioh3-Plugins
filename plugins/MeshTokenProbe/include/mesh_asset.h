@@ -15,4 +15,5 @@ struct MeshAssetPart {
 
 enum class MeshAssetStatus { kNotModel, kNotReady, kReady };
 
-MeshAssetStatus ReadMeshAsset(uintptr_t asset, std::vector<MeshAssetPart>& parts);
+MeshAssetStatus ReadMeshAsset(uintptr_t asset, std::vector<MeshAssetPart>& parts,
+                              uint64_t* signature = nullptr);

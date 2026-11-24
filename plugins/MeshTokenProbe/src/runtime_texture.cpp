@@ -13,6 +13,15 @@ constexpr uintptr_t kRuntimeTextureLinkVtableRva = 0x3904BA8;
 constexpr uintptr_t kAllocationBlockSize = 0x10000;
 constexpr uintptr_t kSearchRadiusBlocks = 8;
 
+struct CachedLink {
+  uint32_t hash = 0;
+  uintptr_t asset = 0;
+  uintptr_t object = 0;
+  uintptr_t link = 0;
+};
+
+CachedLink g_cachedLinks[128];
+
 template <class T>
 bool ReadAt(uintptr_t address, T& value) {
   try {
@@ -38,8 +47,49 @@ bool ResolveLink(RuntimeTextureAsset& asset, uintptr_t link, uintptr_t expectedV
                        (srv[1] != 0 && FindShaderResourceViewDesc(srv[1], &view));
   if (!hasView) return false;
 
+  asset.link = link;
   asset.texture = texture;
   return true;
+}
+
+void RememberLink(const RuntimeTextureAsset& asset) {
+  for (auto& entry : g_cachedLinks) {
+    if (entry.hash == asset.hash && entry.asset == asset.asset) {
+      ReadAt(asset.asset + 0x10, entry.object);
+      entry.link = asset.link;
+      return;
+    }
+  }
+  for (auto& entry : g_cachedLinks) {
+    if (entry.hash == 0) {
+      entry.hash = asset.hash;
+      entry.asset = asset.asset;
+      ReadAt(asset.asset + 0x10, entry.object);
+      entry.link = asset.link;
+      return;
+    }
+  }
+}
+
+bool ResolveCachedLink(RuntimeTextureAsset& asset, uintptr_t expectedVtable) {
+  for (auto& entry : g_cachedLinks) {
+    if (entry.hash != asset.hash || entry.asset != asset.asset) continue;
+    uintptr_t object = 0;
+    if (!ReadAt(asset.asset + 0x10, object) || entry.object != object) {
+      entry.object = 0;
+      entry.link = 0;
+      return false;
+    }
+    uintptr_t value = 0;
+    if (ReadAt(entry.link, value) && value == asset.asset &&
+        ResolveLink(asset, entry.link, expectedVtable)) {
+      DiagnosticCheckpoint("runtime-links.cached", asset.hash, entry.link);
+      return true;
+    }
+    entry.link = 0;
+    return false;
+  }
+  return false;
 }
 
 bool ScanAssetBlock(RuntimeTextureAsset& asset, uintptr_t expectedVtable, uintptr_t base) {
@@ -67,17 +117,27 @@ bool ScanAssetBlock(RuntimeTextureAsset& asset, uintptr_t expectedVtable, uintpt
 }
 
 bool ResolveAssetNearObject(RuntimeTextureAsset& asset, uintptr_t expectedVtable) {
+  if (ResolveCachedLink(asset, expectedVtable)) return true;
   uintptr_t object = 0;
   if (!ReadAt(asset.asset + 0x10, object) || object == 0) return false;
   DiagnosticCheckpoint("runtime-links.asset.begin", asset.hash, object);
   const uintptr_t base = object & ~(kAllocationBlockSize - 1);
-  if (ScanAssetBlock(asset, expectedVtable, base)) return true;
+  if (ScanAssetBlock(asset, expectedVtable, base)) {
+    RememberLink(asset);
+    return true;
+  }
 
   for (uintptr_t distance = 1; distance <= kSearchRadiusBlocks; ++distance) {
     const uintptr_t delta = distance * kAllocationBlockSize;
-    if (base >= delta && ScanAssetBlock(asset, expectedVtable, base - delta)) return true;
+    if (base >= delta && ScanAssetBlock(asset, expectedVtable, base - delta)) {
+      RememberLink(asset);
+      return true;
+    }
     const uintptr_t upper = base + delta;
-    if (upper >= base && ScanAssetBlock(asset, expectedVtable, upper)) return true;
+    if (upper >= base && ScanAssetBlock(asset, expectedVtable, upper)) {
+      RememberLink(asset);
+      return true;
+    }
   }
   DiagnosticCheckpoint("runtime-links.not-found", asset.hash, object);
   return false;
@@ -97,4 +157,27 @@ uint32_t ResolveRuntimeTextureRecords(RuntimeTextureAsset* assets, uint32_t coun
   _MESSAGE("%s: runtime texture links resolved %u/%u in %llu ms", kPluginName, resolved, count,
            static_cast<unsigned long long>(GetTickCount64() - started));
   return resolved;
+}
+
+uint64_t RuntimeTextureSignature(const RuntimeTextureAsset& asset) {
+  uint64_t hash = 0xCBF29CE484222325ull;
+  auto mix = [&](uint64_t value) {
+    hash ^= value;
+    hash *= 0x100000001B3ull;
+  };
+  uintptr_t object = 0;
+  uintptr_t resource = 0;
+  uintptr_t srv[2] = {};
+  ReadAt(asset.asset + 0x10, object);
+  ReadAt(asset.texture, resource);
+  ReadAt(asset.texture + 0x18, srv[0]);
+  ReadAt(asset.texture + 0x20, srv[1]);
+  mix(asset.asset);
+  mix(object);
+  mix(asset.link);
+  mix(asset.texture);
+  mix(resource);
+  mix(srv[0]);
+  mix(srv[1]);
+  return hash;
 }

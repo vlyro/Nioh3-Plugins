@@ -58,7 +58,8 @@ T Read(uintptr_t address, T fallback = T{}) {
 
 }  // namespace
 
-MeshAssetStatus ReadMeshAsset(uintptr_t asset, std::vector<MeshAssetPart>& parts) {
+MeshAssetStatus ReadMeshAsset(uintptr_t asset, std::vector<MeshAssetPart>& parts,
+                              uint64_t* signature) {
   ResetRegionCache();
   parts.clear();
   if (Read<uint32_t>(asset + 0x08) != kModelDataType) return MeshAssetStatus::kNotModel;
@@ -69,6 +70,16 @@ MeshAssetStatus ReadMeshAsset(uintptr_t asset, std::vector<MeshAssetPart>& parts
   const uintptr_t vbBlock = Read<uintptr_t>(context + kContextVbBlock);
   const uint64_t ibCount = Read<uint64_t>(ibBlock);
   const uint64_t vbCount = Read<uint64_t>(vbBlock);
+  uint64_t hash = 0xCBF29CE484222325ull;
+  auto mix = [&](uint64_t value) {
+    hash ^= value;
+    hash *= 0x100000001B3ull;
+  };
+  mix(context);
+  mix(ibBlock);
+  mix(vbBlock);
+  mix(ibCount);
+  mix(vbCount);
   if (ibCount == 0 || ibCount != vbCount ||
       ibCount > std::numeric_limits<uint32_t>::max() ||
       ibCount > (std::numeric_limits<size_t>::max() - 8) / kVbEntrySize) {
@@ -92,6 +103,8 @@ MeshAssetStatus ReadMeshAsset(uintptr_t asset, std::vector<MeshAssetPart>& parts
     part.index = i;
     part.indexStart = Read<uint32_t>(ibEntry);
     part.indexCount = Read<uint32_t>(ibEntry + 4);
+    mix(part.index);
+    mix(part.indexCount);
     if (part.indexCount == 0) {
       parts[i] = part;
       continue;
@@ -119,11 +132,18 @@ MeshAssetStatus ReadMeshAsset(uintptr_t asset, std::vector<MeshAssetPart>& parts
     const uint32_t format = Read<uint32_t>(part.ib + 0x4C);
     if (format != 42 && format != 57) return MeshAssetStatus::kNotReady;
     part.index32 = format == 42;
+    mix(part.indexStart);
+    mix(part.ib);
+    for (const uintptr_t vb : part.vb) mix(vb);
+    mix(part.stride);
+    mix(part.vertexCount);
+    mix(part.index32 ? 1 : 0);
     const uint64_t indexBytes = part.index32 ? 4 : 2;
     const uint64_t ibSize = Read<uint32_t>(part.ib + 0x48);
     const uint64_t end = static_cast<uint64_t>(part.indexStart) + part.indexCount;
     if (end * indexBytes > ibSize) return MeshAssetStatus::kNotReady;
     parts[i] = part;
   }
+  if (signature != nullptr) *signature = hash;
   return MeshAssetStatus::kReady;
 }

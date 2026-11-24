@@ -356,7 +356,8 @@ void UpdateTextureDescriptor(uint32_t assetHash, ID3D12Device* device, ID3D12Res
 
 }  // namespace
 
-bool ReplaceTextureFromDds(uint32_t assetHash, uintptr_t resourceAddress, uintptr_t resourceSlot) {
+bool ReplaceTextureFromDds(uint32_t assetHash, uintptr_t resourceAddress, uintptr_t resourceSlot,
+                           uint64_t runtimeSignature) {
   char fileName[32] = {};
   std::snprintf(fileName, sizeof(fileName), "0x%08X.dds", assetHash);
   std::filesystem::path path = FindMeshModTexture(assetHash);
@@ -399,7 +400,7 @@ bool ReplaceTextureFromDds(uint32_t assetHash, uintptr_t resourceAddress, uintpt
     if (targetDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
       return fail("target is not a 2D texture");
     }
-    if (!MeshModTextureNeedsApply(assetHash, resourceSlot)) {
+    if (!MeshModTextureNeedsApply(assetHash, resourceSlot, runtimeSignature)) {
       DiagnosticCheckpoint("texture.unchanged", assetHash, resourceSlot);
       _MESSAGE("%s: texture replace 0x%08X skipped: packed file and runtime texture are unchanged",
                kPluginName, assetHash);
@@ -642,7 +643,7 @@ bool ReplaceTextureFromDds(uint32_t assetHash, uintptr_t resourceAddress, uintpt
              static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(target)),
              static_cast<uint32_t>(copies.size()), static_cast<unsigned long long>(uploadBytes),
              path.string().c_str());
-    MarkMeshModTextureApplied(assetHash, resourceSlot);
+    MarkMeshModTextureApplied(assetHash, resourceSlot, runtimeSignature);
     DiagnosticCheckpoint("texture.success", assetHash, resourceSlot);
     return true;
   } catch (const std::exception& exception) {

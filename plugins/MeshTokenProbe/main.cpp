@@ -60,9 +60,16 @@ std::thread g_worker;
 void WorkerThread() {
   try {
     bool wasDown = false;
+    bool initialMeshBuildDone = false;
     ULONGLONG lastDump = GetTickCount64();
     while (g_running.load(std::memory_order_relaxed)) {
       Sleep(50);
+      if (!initialMeshBuildDone && g_gfxDevice.load(std::memory_order_acquire) != 0) {
+        DiagnosticCheckpoint("startup-mesh-build.begin");
+        PollMeshMods(false);
+        initialMeshBuildDone = true;
+        DiagnosticCheckpoint("startup-mesh-build.end");
+      }
       ProcessPendingTextureWork();
 
       const bool down = (GetAsyncKeyState(g_config.hotkey) & 0x8000) != 0;

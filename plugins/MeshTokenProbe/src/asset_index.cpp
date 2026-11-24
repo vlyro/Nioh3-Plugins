@@ -49,13 +49,15 @@ bool g_hookInstalled = false;
 
 std::atomic<uintptr_t> g_archiveManager{0};
 std::atomic<bool> g_pending{false};
+std::atomic<bool> g_initialLookupPending{true};
+uint64_t g_nextInitialLookup = 0;
+uint64_t g_nextLazyLookup = 0;
 
 struct MeshCacheEntry {
   uint32_t hash = 0;
   uintptr_t asset = 0;
   uintptr_t object = 0;
-  uint32_t count = 0;
-  MeshAssetPart parts[kMaxMeshAssetParts];
+  std::vector<MeshAssetPart> parts;
 };
 
 MeshCacheEntry g_meshCache[16];
@@ -295,34 +297,109 @@ void InstallAssetIndex() {
            g_hookInstalled ? "yes" : "no");
 }
 
+namespace {
+
+bool InitialLookupReady(const std::vector<uint32_t>& hashes,
+                        const std::vector<uint32_t>& modelHashes, uintptr_t archive) {
+  const uint64_t now = GetTickCount64();
+  if (archive == 0 || g_getResIdByFileKtid == nullptr || g_getResItemById == nullptr ||
+      now < g_nextInitialLookup) return false;
+  g_nextInitialLookup = now + 1000;
+  const uintptr_t idManager = archive + kArchiveAssetManager + kAssetManagerIdManager;
+  auto findAsset = [&](uint32_t hash) {
+    const uint32_t resId = g_getResIdByFileKtid(reinterpret_cast<void*>(idManager), hash);
+    return resId == 0 ? uintptr_t{0}
+                      : reinterpret_cast<uintptr_t>(
+                          g_getResItemById(reinterpret_cast<void*>(idManager), resId));
+  };
+
+  if (!modelHashes.empty()) {
+    std::vector<MeshAssetPart> parts;
+    for (const uint32_t hash : modelHashes) {
+      const uintptr_t asset = findAsset(hash);
+      if (asset != 0 && ReadMeshAsset(asset, parts) == MeshAssetStatus::kReady) return true;
+    }
+  } else {
+    for (const uint32_t hash : hashes) {
+      const uintptr_t asset = findAsset(hash);
+      if (asset != 0 && Read<uintptr_t>(asset + kGameAssetObject) != 0) return true;
+    }
+  }
+  static bool loggedWaiting = false;
+  if (!loggedWaiting) {
+    _MESSAGE("%s: startup Mesh_Mods lookup is waiting for loaded assets", kPluginName);
+    loggedWaiting = true;
+  }
+  return false;
+}
+
+}  // namespace
+
 void RequestAssetLookup() {
   g_pending.store(true, std::memory_order_release);
 }
 
 void RunPendingAssetLookup() {
-  if (!g_pending.exchange(false, std::memory_order_acq_rel)) return;
+  const bool manual = g_pending.exchange(false, std::memory_order_acq_rel);
+  const bool startup = g_initialLookupPending.load(std::memory_order_acquire);
+  bool lazyOnly = false;
+  std::vector<uint32_t> lazyModels;
+  if (!manual && !startup) {
+    const uint64_t now = GetTickCount64();
+    if (now < g_nextLazyLookup) return;
+    g_nextLazyLookup = now + 1000;
+    AppendPendingMeshModModelHashes(lazyModels);
+    if (lazyModels.empty()) return;
+    lazyOnly = true;
+  }
   RefreshDiagnosticModules();
-  DiagnosticCheckpoint("asset-lookup.begin");
 
   try {
     if (g_d3d12.start == 0) g_d3d12 = FindModule(L"D3D12Core.dll");
     const uintptr_t archive = g_archiveManager.load(std::memory_order_acquire);
+    if (lazyOnly && archive == 0) return;
+
+    std::vector<uint32_t> modelHashes;
+    if (lazyOnly) {
+      modelHashes = std::move(lazyModels);
+    } else {
+      AppendMeshModModelHashes(modelHashes);
+    }
+    std::sort(modelHashes.begin(), modelHashes.end());
+    modelHashes.erase(std::unique(modelHashes.begin(), modelHashes.end()), modelHashes.end());
+
+    std::vector<uint32_t> hashes;
+    if (lazyOnly) {
+      hashes = modelHashes;
+    } else {
+      hashes = g_config.textureHashes;
+      AppendMeshModTextureHashes(hashes);
+      hashes.insert(hashes.end(), modelHashes.begin(), modelHashes.end());
+    }
+    std::sort(hashes.begin(), hashes.end());
+    hashes.erase(std::unique(hashes.begin(), hashes.end()), hashes.end());
+    if (hashes.empty()) {
+      g_initialLookupPending.store(false, std::memory_order_release);
+      return;
+    }
+    if (manual) {
+      g_initialLookupPending.store(false, std::memory_order_release);
+    } else if (startup) {
+      if (!InitialLookupReady(hashes, modelHashes, archive)) return;
+      g_initialLookupPending.store(false, std::memory_order_release);
+      DiagnosticCheckpoint("startup-lookup.begin");
+      _MESSAGE("%s: startup Mesh_Mods lookup triggered", kPluginName);
+    } else {
+      DiagnosticCheckpoint("lazy-lookup.begin", 0, hashes.size());
+      _MESSAGE("%s: lazy model lookup triggered for %zu asset(s)", kPluginName, hashes.size());
+    }
+    DiagnosticCheckpoint("asset-lookup.begin");
     _MESSAGE("%s: asset lookup - %u handlers seen, ArchiveManager=0x%llX, D3D12Core=0x%llX..0x%llX",
              kPluginName, g_handlerCount.load(std::memory_order_relaxed),
              static_cast<unsigned long long>(archive),
              static_cast<unsigned long long>(g_d3d12.start),
              static_cast<unsigned long long>(g_d3d12.end));
 
-    std::vector<uint32_t> modelHashes;
-    AppendMeshModModelHashes(modelHashes);
-    std::sort(modelHashes.begin(), modelHashes.end());
-    modelHashes.erase(std::unique(modelHashes.begin(), modelHashes.end()), modelHashes.end());
-
-    std::vector<uint32_t> hashes = g_config.textureHashes;
-    AppendMeshModTextureHashes(hashes);
-    hashes.insert(hashes.end(), modelHashes.begin(), modelHashes.end());
-    std::sort(hashes.begin(), hashes.end());
-    hashes.erase(std::unique(hashes.begin(), hashes.end()), hashes.end());
     std::vector<RuntimeTextureAsset> runtimeTextures;
     runtimeTextures.reserve(hashes.size());
 
@@ -336,7 +413,7 @@ void RunPendingAssetLookup() {
       DiagnosticCheckpoint("asset.get-res-id.end", hash, resId);
       if (resId == 0) {
         ApplyMeshModAssetMapping(hash, nullptr, 0);
-        _MESSAGE("%s: asset 0x%08X - not loaded", kPluginName, hash);
+        if (!lazyOnly) _MESSAGE("%s: asset 0x%08X - not loaded", kPluginName, hash);
         continue;
       }
       DiagnosticCheckpoint("asset.get-item.begin", hash, resId);
@@ -368,17 +445,16 @@ void RunPendingAssetLookup() {
         }
       }
       if (cached != nullptr && cached->asset == asset && cached->object == object &&
-          cached->count != 0) {
-        DiagnosticCheckpoint("asset.read-mesh.cached", hash, cached->count);
-        ApplyMeshModAssetMapping(hash, cached->parts, cached->count);
+          !cached->parts.empty()) {
+        DiagnosticCheckpoint("asset.read-mesh.cached", hash, cached->parts.size());
+        ApplyMeshModAssetMapping(hash, cached->parts.data(),
+                                 static_cast<uint32_t>(cached->parts.size()));
         continue;
       }
 
-      MeshAssetPart meshParts[kMaxMeshAssetParts];
-      uint32_t meshPartCount = 0;
+      std::vector<MeshAssetPart> meshParts;
       DiagnosticCheckpoint("asset.read-mesh.begin", hash, asset);
-      const MeshAssetStatus meshStatus =
-          ReadMeshAsset(asset, meshParts, kMaxMeshAssetParts, &meshPartCount);
+      const MeshAssetStatus meshStatus = ReadMeshAsset(asset, meshParts);
       DiagnosticCheckpoint("asset.read-mesh.end", hash, static_cast<uintptr_t>(meshStatus));
       if (meshStatus == MeshAssetStatus::kNotModel) {
         runtimeTextures.push_back({hash, asset, 0});
@@ -387,12 +463,14 @@ void RunPendingAssetLookup() {
       if (meshStatus != MeshAssetStatus::kReady) {
         if (cached != nullptr) *cached = {};
         ApplyMeshModAssetMapping(hash, nullptr, 0);
-        _MESSAGE("%s: model map 0x%08X - geometry is not ready or uses an unsupported layout",
-                 kPluginName, hash);
+        if (!lazyOnly) {
+          _MESSAGE("%s: model map 0x%08X - geometry is not ready or uses an unsupported layout",
+                   kPluginName, hash);
+        }
         continue;
       }
 
-      ApplyMeshModAssetMapping(hash, meshParts, meshPartCount);
+      ApplyMeshModAssetMapping(hash, meshParts.data(), static_cast<uint32_t>(meshParts.size()));
       if (cached == nullptr) {
         for (auto& entry : g_meshCache) {
           if (entry.hash == 0) {
@@ -406,18 +484,19 @@ void RunPendingAssetLookup() {
         cached->hash = hash;
         cached->asset = asset;
         cached->object = object;
-        cached->count = meshPartCount;
-        std::copy_n(meshParts, meshPartCount, cached->parts);
+        cached->parts = std::move(meshParts);
       }
     }
 
     const uint32_t workCount = static_cast<uint32_t>(runtimeTextures.size());
-    {
-      std::lock_guard lock(g_textureWorkMutex);
-      g_textureWork = std::move(runtimeTextures);
-      g_textureWorkPending.store(true, std::memory_order_release);
+    if (workCount != 0) {
+      {
+        std::lock_guard lock(g_textureWorkMutex);
+        g_textureWork = std::move(runtimeTextures);
+        g_textureWorkPending.store(true, std::memory_order_release);
+      }
+      DiagnosticCheckpoint("texture-work.queued", 0, workCount);
     }
-    DiagnosticCheckpoint("texture-work.queued", 0, workCount);
     DiagnosticCheckpoint("asset-lookup.end");
   } catch (const std::exception& exception) {
     DiagnosticCheckpoint("asset-lookup.exception");

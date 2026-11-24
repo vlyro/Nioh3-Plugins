@@ -2,8 +2,6 @@
 
 #include "draw_table.h"
 
-constexpr uint32_t kMaxMeshAssetParts = 64;
-
 struct MeshAssetPart {
   uint32_t index = 0;
   uint32_t stride = 0;
@@ -17,5 +15,4 @@ struct MeshAssetPart {
 
 enum class MeshAssetStatus { kNotModel, kNotReady, kReady };
 
-MeshAssetStatus ReadMeshAsset(uintptr_t asset, MeshAssetPart* parts, uint32_t capacity,
-                              uint32_t* partCount);
+MeshAssetStatus ReadMeshAsset(uintptr_t asset, std::vector<MeshAssetPart>& parts);

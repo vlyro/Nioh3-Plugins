@@ -1,5 +1,7 @@
 #include "mesh_asset.h"
 
+#include <limits>
+
 namespace {
 
 constexpr uint32_t kModelDataType = 0x563BDEF1;
@@ -56,12 +58,10 @@ T Read(uintptr_t address, T fallback = T{}) {
 
 }  // namespace
 
-MeshAssetStatus ReadMeshAsset(uintptr_t asset, MeshAssetPart* parts, uint32_t capacity,
-                              uint32_t* partCount) {
+MeshAssetStatus ReadMeshAsset(uintptr_t asset, std::vector<MeshAssetPart>& parts) {
   ResetRegionCache();
-  if (partCount != nullptr) *partCount = 0;
+  parts.clear();
   if (Read<uint32_t>(asset + 0x08) != kModelDataType) return MeshAssetStatus::kNotModel;
-  if (parts == nullptr || partCount == nullptr || capacity == 0) return MeshAssetStatus::kNotReady;
 
   const uintptr_t object = Read<uintptr_t>(asset + kGameAssetObject);
   const uintptr_t context = Read<uintptr_t>(object + kModelContext);
@@ -69,9 +69,17 @@ MeshAssetStatus ReadMeshAsset(uintptr_t asset, MeshAssetPart* parts, uint32_t ca
   const uintptr_t vbBlock = Read<uintptr_t>(context + kContextVbBlock);
   const uint64_t ibCount = Read<uint64_t>(ibBlock);
   const uint64_t vbCount = Read<uint64_t>(vbBlock);
-  if (ibCount == 0 || ibCount != vbCount || ibCount > capacity || ibCount > kMaxMeshAssetParts) {
+  if (ibCount == 0 || ibCount != vbCount ||
+      ibCount > std::numeric_limits<uint32_t>::max() ||
+      ibCount > (std::numeric_limits<size_t>::max() - 8) / kVbEntrySize) {
     return MeshAssetStatus::kNotReady;
   }
+  const size_t ibBytes = 8 + static_cast<size_t>(ibCount) * kIbEntrySize;
+  const size_t vbBytes = 8 + static_cast<size_t>(ibCount) * kVbEntrySize;
+  if (!Readable(ibBlock, ibBytes) || !Readable(vbBlock, vbBytes) || ibCount > parts.max_size()) {
+    return MeshAssetStatus::kNotReady;
+  }
+  parts.resize(static_cast<size_t>(ibCount));
 
   const uintptr_t module = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
   const uintptr_t vbVtable = module + kVbViewRva;
@@ -84,11 +92,15 @@ MeshAssetStatus ReadMeshAsset(uintptr_t asset, MeshAssetPart* parts, uint32_t ca
     part.index = i;
     part.indexStart = Read<uint32_t>(ibEntry);
     part.indexCount = Read<uint32_t>(ibEntry + 4);
+    if (part.indexCount == 0) {
+      parts[i] = part;
+      continue;
+    }
     part.ib = Read<uintptr_t>(ibEntry + 8);
     const uint64_t stride = Read<uint64_t>(vbEntry);
     const uint64_t vertices = Read<uint64_t>(vbEntry + 0x20);
     if (stride == 0 || stride > 0xFF || vertices == 0 || vertices > 0xFFFFFFFFull ||
-        part.indexCount == 0 || part.indexCount > 0x0FFFFFFFu) {
+        part.indexCount > 0x0FFFFFFFu) {
       return MeshAssetStatus::kNotReady;
     }
     part.stride = static_cast<uint32_t>(stride);
@@ -113,6 +125,5 @@ MeshAssetStatus ReadMeshAsset(uintptr_t asset, MeshAssetPart* parts, uint32_t ca
     if (end * indexBytes > ibSize) return MeshAssetStatus::kNotReady;
     parts[i] = part;
   }
-  *partCount = count;
   return MeshAssetStatus::kReady;
 }

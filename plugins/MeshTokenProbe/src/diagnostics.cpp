@@ -221,10 +221,14 @@ bool InitializeDiagnostics(HMODULE pluginModule) {
   return g_file != INVALID_HANDLE_VALUE;
 }
 
-void DiagnosticCheckpoint(const char* phase, uint32_t assetHash, uintptr_t detail) {
+void DiagnosticStage(const char* phase, uint32_t assetHash, uintptr_t detail) {
   g_phase.store(phase, std::memory_order_release);
   g_assetHash.store(assetHash, std::memory_order_release);
   g_detail.store(detail, std::memory_order_release);
+}
+
+void DiagnosticCheckpoint(const char* phase, uint32_t assetHash, uintptr_t detail) {
+  DiagnosticStage(phase, assetHash, detail);
   Text text{};
   Begin(text, "checkpoint");
   Append(text, " phase=");

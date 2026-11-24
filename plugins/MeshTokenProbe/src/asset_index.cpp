@@ -61,8 +61,14 @@ struct MeshCacheEntry {
 };
 
 MeshCacheEntry g_meshCache[16];
+struct ModelWorkItem {
+  uint32_t hash = 0;
+  uintptr_t asset = 0;
+};
 std::mutex g_textureWorkMutex;
+std::vector<ModelWorkItem> g_modelWork;
 std::vector<RuntimeTextureAsset> g_textureWork;
+bool g_textureWorkLazy = false;
 std::atomic<bool> g_textureWorkPending{false};
 
 // hash -> asset handler, filled by the RegisterAssetHandler hook. A hash always lands in
@@ -400,102 +406,64 @@ void RunPendingAssetLookup() {
              static_cast<unsigned long long>(g_d3d12.start),
              static_cast<unsigned long long>(g_d3d12.end));
 
+    std::vector<ModelWorkItem> modelWork;
     std::vector<RuntimeTextureAsset> runtimeTextures;
+    modelWork.reserve(hashes.size());
     runtimeTextures.reserve(hashes.size());
+    auto lookupCheckpoint = [&](const char* phase, uint32_t hash, uintptr_t detail = 0) {
+      if (!manual) DiagnosticStage(phase, hash, detail);
+      else DiagnosticCheckpoint(phase, hash, detail);
+    };
 
     for (const uint32_t hash : hashes) {
       if (archive == 0 || g_getResIdByFileKtid == nullptr || g_getResItemById == nullptr) continue;
       const uintptr_t idManager = archive + kArchiveAssetManager + kAssetManagerIdManager;
       const uint64_t t0 = GetTickCount64();
-      DiagnosticCheckpoint("asset.get-res-id.begin", hash);
+      lookupCheckpoint("asset.get-res-id.begin", hash);
       const uint32_t resId = g_getResIdByFileKtid(reinterpret_cast<void*>(idManager), hash);
       const uint64_t t1 = GetTickCount64();
-      DiagnosticCheckpoint("asset.get-res-id.end", hash, resId);
+      lookupCheckpoint("asset.get-res-id.end", hash, resId);
       if (resId == 0) {
         ApplyMeshModAssetMapping(hash, nullptr, 0);
         if (!lazyOnly) _MESSAGE("%s: asset 0x%08X - not loaded", kPluginName, hash);
         continue;
       }
-      DiagnosticCheckpoint("asset.get-item.begin", hash, resId);
+      lookupCheckpoint("asset.get-item.begin", hash, resId);
       const uintptr_t asset = reinterpret_cast<uintptr_t>(
           g_getResItemById(reinterpret_cast<void*>(idManager), resId));
       const uint64_t t2 = GetTickCount64();
-      DiagnosticCheckpoint("asset.get-item.end", hash, asset);
+      lookupCheckpoint("asset.get-item.end", hash, asset);
       if (asset == 0) {
         ApplyMeshModAssetMapping(hash, nullptr, 0);
         continue;
       }
-      const uintptr_t object = Read<uintptr_t>(asset + kGameAssetObject);
-      _MESSAGE("%s: asset 0x%08X -> resId 0x%X item=0x%llX object=0x%llX (resId %llu ms, item %llu ms)",
-               kPluginName, hash, resId, static_cast<unsigned long long>(asset),
-               static_cast<unsigned long long>(object),
-               static_cast<unsigned long long>(t1 - t0),
-               static_cast<unsigned long long>(t2 - t1));
+      if (manual) {
+        const uintptr_t object = Read<uintptr_t>(asset + kGameAssetObject);
+        _MESSAGE("%s: asset 0x%08X -> resId 0x%X item=0x%llX object=0x%llX (resId %llu ms, item %llu ms)",
+                 kPluginName, hash, resId, static_cast<unsigned long long>(asset),
+                 static_cast<unsigned long long>(object),
+                 static_cast<unsigned long long>(t1 - t0),
+                 static_cast<unsigned long long>(t2 - t1));
+      }
 
-      if (!std::binary_search(modelHashes.begin(), modelHashes.end(), hash)) {
+      if (std::binary_search(modelHashes.begin(), modelHashes.end(), hash)) {
+        modelWork.push_back({hash, asset});
+      } else {
         runtimeTextures.push_back({hash, asset, 0});
-        continue;
-      }
-
-      MeshCacheEntry* cached = nullptr;
-      for (auto& entry : g_meshCache) {
-        if (entry.hash == hash) {
-          cached = &entry;
-          break;
-        }
-      }
-      if (cached != nullptr && cached->asset == asset && cached->object == object &&
-          !cached->parts.empty()) {
-        DiagnosticCheckpoint("asset.read-mesh.cached", hash, cached->parts.size());
-        ApplyMeshModAssetMapping(hash, cached->parts.data(),
-                                 static_cast<uint32_t>(cached->parts.size()));
-        continue;
-      }
-
-      std::vector<MeshAssetPart> meshParts;
-      DiagnosticCheckpoint("asset.read-mesh.begin", hash, asset);
-      const MeshAssetStatus meshStatus = ReadMeshAsset(asset, meshParts);
-      DiagnosticCheckpoint("asset.read-mesh.end", hash, static_cast<uintptr_t>(meshStatus));
-      if (meshStatus == MeshAssetStatus::kNotModel) {
-        runtimeTextures.push_back({hash, asset, 0});
-        continue;
-      }
-      if (meshStatus != MeshAssetStatus::kReady) {
-        if (cached != nullptr) *cached = {};
-        ApplyMeshModAssetMapping(hash, nullptr, 0);
-        if (!lazyOnly) {
-          _MESSAGE("%s: model map 0x%08X - geometry is not ready or uses an unsupported layout",
-                   kPluginName, hash);
-        }
-        continue;
-      }
-
-      ApplyMeshModAssetMapping(hash, meshParts.data(), static_cast<uint32_t>(meshParts.size()));
-      if (cached == nullptr) {
-        for (auto& entry : g_meshCache) {
-          if (entry.hash == 0) {
-            cached = &entry;
-            break;
-          }
-        }
-      }
-      if (cached != nullptr) {
-        *cached = {};
-        cached->hash = hash;
-        cached->asset = asset;
-        cached->object = object;
-        cached->parts = std::move(meshParts);
       }
     }
 
+    const uint32_t modelCount = static_cast<uint32_t>(modelWork.size());
     const uint32_t workCount = static_cast<uint32_t>(runtimeTextures.size());
-    if (workCount != 0) {
+    if (modelCount != 0 || workCount != 0) {
       {
         std::lock_guard lock(g_textureWorkMutex);
+        g_modelWork = std::move(modelWork);
         g_textureWork = std::move(runtimeTextures);
+        g_textureWorkLazy = lazyOnly;
         g_textureWorkPending.store(true, std::memory_order_release);
       }
-      DiagnosticCheckpoint("texture-work.queued", 0, workCount);
+      DiagnosticCheckpoint("texture-work.queued", modelCount, workCount);
     }
     DiagnosticCheckpoint("asset-lookup.end");
   } catch (const std::exception& exception) {
@@ -509,15 +477,72 @@ void RunPendingAssetLookup() {
 
 void ProcessPendingTextureWork() {
   if (!g_textureWorkPending.exchange(false, std::memory_order_acq_rel)) return;
+  std::vector<ModelWorkItem> modelWork;
   std::vector<RuntimeTextureAsset> work;
+  bool lazyOnly = false;
   {
     std::lock_guard lock(g_textureWorkMutex);
+    modelWork.swap(g_modelWork);
     work.swap(g_textureWork);
+    lazyOnly = g_textureWorkLazy;
   }
 
   const uint64_t started = GetTickCount64();
-  DiagnosticCheckpoint("texture-work.begin", 0, work.size());
+  DiagnosticCheckpoint("texture-work.begin", static_cast<uint32_t>(modelWork.size()), work.size());
   try {
+    for (const ModelWorkItem& item : modelWork) {
+      const uintptr_t object = Read<uintptr_t>(item.asset + kGameAssetObject);
+      MeshCacheEntry* cached = nullptr;
+      for (auto& entry : g_meshCache) {
+        if (entry.hash == item.hash) {
+          cached = &entry;
+          break;
+        }
+      }
+      if (cached != nullptr && cached->asset == item.asset && cached->object == object &&
+          !cached->parts.empty()) {
+        DiagnosticCheckpoint("asset.read-mesh.cached", item.hash, cached->parts.size());
+        ApplyMeshModAssetMapping(item.hash, cached->parts.data(),
+                                 static_cast<uint32_t>(cached->parts.size()));
+        continue;
+      }
+
+      std::vector<MeshAssetPart> meshParts;
+      DiagnosticCheckpoint("asset.read-mesh.begin", item.hash, item.asset);
+      const MeshAssetStatus meshStatus = ReadMeshAsset(item.asset, meshParts);
+      DiagnosticCheckpoint("asset.read-mesh.end", item.hash, static_cast<uintptr_t>(meshStatus));
+      if (meshStatus == MeshAssetStatus::kNotModel) {
+        work.push_back({item.hash, item.asset, 0});
+        continue;
+      }
+      if (meshStatus != MeshAssetStatus::kReady) {
+        if (cached != nullptr) *cached = {};
+        ApplyMeshModAssetMapping(item.hash, nullptr, 0);
+        if (!lazyOnly) {
+          _MESSAGE("%s: model map 0x%08X - geometry is not ready or uses an unsupported layout",
+                   kPluginName, item.hash);
+        }
+        continue;
+      }
+
+      ApplyMeshModAssetMapping(item.hash, meshParts.data(), static_cast<uint32_t>(meshParts.size()));
+      if (cached == nullptr) {
+        for (auto& entry : g_meshCache) {
+          if (entry.hash == 0) {
+            cached = &entry;
+            break;
+          }
+        }
+      }
+      if (cached != nullptr) {
+        *cached = {};
+        cached->hash = item.hash;
+        cached->asset = item.asset;
+        cached->object = object;
+        cached->parts = std::move(meshParts);
+      }
+    }
+
     DiagnosticCheckpoint("runtime-links.begin", 0, work.size());
     ResolveRuntimeTextureRecords(work.data(), static_cast<uint32_t>(work.size()));
     DiagnosticCheckpoint("runtime-links.end");

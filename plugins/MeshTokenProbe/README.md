@@ -136,11 +136,11 @@ DXT1/DXT3/DXT5/ATI1/ATI2（BC4U/BC5U）等 legacy 压缩格式。
 ### 直接加载完整 G1M（推荐）
 
 ```text
-Mesh_Mods/MyMod/g1m/0xED9B4309.g1m
+Mesh_Mods/MyMod/0xED9B4309.g1m
 Mesh_Mods/MyMod/g1m/0x191382D3.g1m
 ```
 
-**`g1m/` 完整模型不需要 ini。** 文件名给出原资产哈希，插件直接解析 G1M/G1MG 的 VB、IB、
+**完整模型不需要 ini，包根目录和 `g1m/` 子目录均可。** 文件名给出原资产哈希，插件直接解析 G1M/G1MG 的 VB、IB、
 顶点布局和 submesh 表，按部件序号接入 `ModelData` 映射；不需要 `Model`、`Parts`、`Match`，
 也不需要先导出 `.fmt/.vb/.ib`。同一目录可放多个 `.g1m`，各部件独立上传和绑定。
 
@@ -152,14 +152,15 @@ Mesh_Mods/MyMod/g1m/0x191382D3.g1m
 ### 直接加载 G1T/G1TS（实验性）
 
 ```text
-Mesh_Mods/MyMod/g1t/0x1F3C526E.g1t
+Mesh_Mods/MyMod/0x1F3C526E.g1t
 Mesh_Mods/MyMod/g1t/0xC671A7F1.g1ts
 ```
 
-无需 ini 或 Python。插件在内存中解码流式 zlib chunk、还原 DX12 tiled BC 数据并生成 DDS，
+无需 ini 或 Python，包根目录和 `g1t/` 子目录均可。插件在内存中解码流式 zlib chunk、还原 DX12 tiled BC 数据并生成 DDS，
 再复用纹理上传与 mip 0 回读。当前只接受单纹理、单层 2D BC 图像；多纹理、数组、
 立方体、3D 和未知格式会报错。G1T/G1TS 总是创建新资源，不在原资源上原地写入；
-文件指纹和资源地址均未变化时，重复 F9 会跳过 GPU 上传。
+文件指纹和资源地址均未变化时，重复 F9 会在解码前跳过；只有文件或运行时资源变化才重新上传。
+不支持的容器在文件变化前不会反复解码；资产查找使用缓存，游戏重新打开对应资产文件或按 F9 时重新检查。
 
 同包 `textures/0x<哈希>.dds` 覆盖对应的 G1T/G1TS；删除 DDS 后按一次 F9 恢复容器来源。
 六个旧 mod 参考文件的 DDS CRC 均与 Python 参考实现一致；新资源、同布局重载及重复 F9

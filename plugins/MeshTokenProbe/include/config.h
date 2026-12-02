@@ -12,6 +12,12 @@
 struct Config {
   bool enabled = true;
   int hotkey = VK_F9;
+  int exportHotkey = VK_F10;
+  int selectPreviousHotkey = VK_F7;
+  int selectNextHotkey = VK_F8;
+  int toggleSelectedHotkey = VK_F6;
+  int cycleBatchHotkey = VK_F5;
+  int selectionModeHotkey = VK_F4;
   int dumpIntervalSec = 10;
   int topN = 40;
   uint32_t minCount = 64;  // ignore draws below this count (UI quads are 6)
@@ -49,6 +55,10 @@ struct Config {
   // own asset lookup turns each into the object it created, and from there into the
   // ID3D12Resource that the replacement would write into.
   std::vector<uint32_t> textureHashes;
+
+  // Assets exported by Nioh3ModLoader's export hotkey. Empty in the probe plugin.
+  std::vector<uint32_t> exportModelHashes;
+  std::vector<uint32_t> exportTextureHashes;
 };
 
 struct SkipRule {
@@ -78,3 +88,6 @@ uint32_t ReloadSkip();
 
 // Reads the static keys, then delegates the live ones to ReloadSkip.
 void LoadConfig(const char* pluginsDirectory);
+
+// Re-reads export target lists without disturbing active mesh replacements.
+void ReloadExportConfig();

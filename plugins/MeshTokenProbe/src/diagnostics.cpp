@@ -41,7 +41,7 @@ struct ModuleEntry {
 };
 
 ModuleEntry g_modules[] = {
-    {nullptr, "MeshTokenProbe.dll"},
+    {nullptr, kPluginName},
     {L"Nioh3.exe", "Nioh3.exe"},
     {L"d3d12.dll", "d3d12.dll"},
     {L"D3D12Core.dll", "D3D12Core.dll"},
@@ -208,7 +208,7 @@ bool InitializeDiagnostics(HMODULE pluginModule) {
   }
   RefreshDiagnosticModules();
   const std::filesystem::path path =
-      PluginDirectory().parent_path() / "logs" / "MeshTokenProbe_diagnostics.log";
+      PluginDirectory().parent_path() / "logs" / (std::string(kPluginName) + "_diagnostics.log");
   std::error_code error;
   std::filesystem::create_directories(path.parent_path(), error);
   g_file = CreateFileW(path.c_str(), FILE_APPEND_DATA,

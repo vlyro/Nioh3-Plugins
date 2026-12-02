@@ -35,6 +35,7 @@ enum : uint32_t { kRowEmpty = 0, kRowBuilding = 1, kRowReady = 2 };
 struct Row {
   std::atomic<uint32_t> state{kRowEmpty};
   uint64_t hits = 0;
+  std::atomic<uint64_t> lastSeen{0};
 
   uint32_t kind = 0;    // 1 = indexed (6A), 2 = non-indexed (69)
   uint32_t marker = 0;  // marker id + 1, 0 = none seen yet
@@ -82,5 +83,5 @@ const char* MarkerName(uint32_t id);
 void SetCurrentMarker(uint32_t id);
 uint32_t CurrentMarker();
 
-// Writes the table to the log and to logs/MeshTokenProbe_draws.csv.
+// Writes the table to the log and to logs/<plugin>_draws.csv.
 void DumpDrawTable();

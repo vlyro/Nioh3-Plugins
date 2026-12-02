@@ -367,12 +367,10 @@ bool BuildDds(uint32_t width, uint32_t height, uint32_t mips, const FormatInfo& 
 
 }  // namespace
 
-bool ReadG1tAsDds(const std::filesystem::path& path, std::vector<uint8_t>& dds,
-                  std::string& error) {
+bool DecodeG1tAsDds(const std::vector<uint8_t>& raw, const std::filesystem::path& source,
+                    std::vector<uint8_t>& dds, std::string& error) {
   dds.clear();
   error.clear();
-  std::vector<uint8_t> raw;
-  if (!ReadFile(path, raw, error)) return false;
   if (raw.size() < 0x1C || std::memcmp(raw.data(), "GT1G", 4) != 0) {
     return Fail(error, "not a GT1G container");
   }
@@ -465,6 +463,13 @@ bool ReadG1tAsDds(const std::filesystem::path& path, std::vector<uint8_t>& dds,
   const uLong crc = crc32(0, reinterpret_cast<const Bytef*>(dds.data()),
                           static_cast<uInt>(dds.size()));
   _MESSAGE("%s: g1t decoded: %s | %ux%u fmt %u mips %u, DDS %zu bytes crc32=%08lX",
-           kPluginName, path.string().c_str(), width, height, format.dxgi, mips, dds.size(), crc);
+           kPluginName, source.string().c_str(), width, height, format.dxgi, mips, dds.size(), crc);
   return true;
+}
+
+bool ReadG1tAsDds(const std::filesystem::path& path, std::vector<uint8_t>& dds,
+                  std::string& error) {
+  std::vector<uint8_t> raw;
+  if (!ReadFile(path, raw, error)) return false;
+  return DecodeG1tAsDds(raw, path, dds, error);
 }

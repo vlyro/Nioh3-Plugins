@@ -19,6 +19,7 @@
 #include "geometry_signature.h"
 #include "model_identity.h"
 #include "model_texture_map.h"
+#include "root_signature_capture.h"
 #include "texture_content.h"
 
 namespace {
@@ -112,9 +113,55 @@ std::vector<uint32_t> ExportBoundTextures(const std::filesystem::path& directory
   }
   std::ostringstream metadata;
   std::unordered_map<std::string, DdsImage> exportedImages;
+  // One ID3D12Resource can be bound through several descriptors (and through several shader
+  // registers), and the old name embedded descriptorIndex, so each binding produced another
+  // byte-identical DDS. Names are now decided once per resource, and an asset hash wins over the
+  // draw-derived name whichever order the bindings are discovered in.
+  std::unordered_map<uintptr_t, std::string> nameByResource;
+  for (const DrawBoundTexture& texture : textures) {
+    if (texture.resource == 0 || texture.format == 0) continue;
+    std::string drawName;
+    char name[128] = {};
+    std::snprintf(name, sizeof(name), "textures/draw_ps_t%u_space%u_%llX.dds",
+                  texture.shaderRegister, texture.registerSpace,
+                  static_cast<unsigned long long>(texture.resource));
+    drawName = name;
+    const std::string assetName =
+        texture.assetHash != 0 ? "textures/" + HashText(texture.assetHash) + ".dds" : std::string();
+    auto found = nameByResource.find(texture.resource);
+    if (found == nameByResource.end()) {
+      nameByResource.emplace(texture.resource, assetName.empty() ? drawName : assetName);
+    } else if (!assetName.empty()) {
+      found->second = assetName;
+    }
+  }
   uint32_t index = 0;
+  uint32_t bindingIndex = 0;
   for (const DrawBoundTexture& texture : textures) {
     try {
+      // Every captured binding is listed once with the state the filters below will see, so a
+      // texture that reflection found but the export dropped can be explained without a debugger.
+      if (bindingIndex++ < 24) {
+        D3D12_RESOURCE_DESC logged{};
+        const char* dimension = "?";
+        if (texture.resource != 0) {
+          logged = reinterpret_cast<ID3D12Resource*>(texture.resource)->GetDesc();
+          switch (logged.Dimension) {
+            case D3D12_RESOURCE_DIMENSION_BUFFER: dimension = "buffer"; break;
+            case D3D12_RESOURCE_DIMENSION_TEXTURE1D: dimension = "tex1d"; break;
+            case D3D12_RESOURCE_DIMENSION_TEXTURE2D: dimension = "tex2d"; break;
+            case D3D12_RESOURCE_DIMENSION_TEXTURE3D: dimension = "tex3d"; break;
+            default: break;
+          }
+        }
+        _MESSAGE("%s: draw binding ps=t%u(space%u) root=%u desc=%u format=%u cube=%u resource=0x%llX dim=%s %ux%u mips=%u array=%u pso=0x%llX asset=%s",
+                 kPluginName, texture.shaderRegister, texture.registerSpace, texture.rootParameter,
+                 texture.descriptorIndex, texture.format, texture.cube ? 1u : 0u,
+                 static_cast<unsigned long long>(texture.resource), dimension,
+                 static_cast<uint32_t>(logged.Width), logged.Height, logged.MipLevels,
+                 logged.DepthOrArraySize, static_cast<unsigned long long>(texture.pipeline),
+                 texture.assetHash != 0 ? HashText(texture.assetHash).c_str() : "unknown");
+      }
       if (texture.resource == 0) {
         _MESSAGE("%s: draw texture export skipped ps=t%u(space%u): null resource", kPluginName,
                  texture.shaderRegister, texture.registerSpace);
@@ -129,7 +176,14 @@ std::vector<uint32_t> ExportBoundTextures(const std::filesystem::path& directory
       const D3D12_RESOURCE_DESC resourceDesc =
           reinterpret_cast<ID3D12Resource*>(texture.resource)->GetDesc();
       if (resourceDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || resourceDesc.Width == 0 ||
-          resourceDesc.Height == 0) continue;
+          resourceDesc.Height == 0) {
+        _MESSAGE("%s: draw texture export skipped ps=t%u(space%u) resource=0x%llX: dimension=%u size=%ux%u is not a copyable 2D texture",
+                 kPluginName, texture.shaderRegister, texture.registerSpace,
+                 static_cast<unsigned long long>(texture.resource),
+                 static_cast<uint32_t>(resourceDesc.Dimension),
+                 static_cast<uint32_t>(resourceDesc.Width), resourceDesc.Height);
+        continue;
+      }
       DdsImage image;
       image.width = static_cast<uint32_t>(resourceDesc.Width);
       image.height = resourceDesc.Height;
@@ -138,18 +192,19 @@ std::vector<uint32_t> ExportBoundTextures(const std::filesystem::path& directory
       image.format = texture.format;
       image.cube = texture.cube;
       std::string filename;
-      if (texture.assetHash != 0) {
-        filename = "textures/" + HashText(texture.assetHash) + ".dds";
-      } else {
-        char name[128] = {};
-        std::snprintf(name, sizeof(name), "textures/draw_ps_t%u_space%u_desc%u_%llX.dds",
-                      texture.shaderRegister, texture.registerSpace, texture.descriptorIndex,
-                      static_cast<unsigned long long>(texture.resource));
-        filename = name;
+      const auto named = nameByResource.find(texture.resource);
+      if (named != nameByResource.end()) filename = named->second;
+      if (filename.empty()) {
+        _MESSAGE("%s: draw texture export skipped ps=t%u(space%u) resource=0x%llX: no file name was assigned",
+                 kPluginName, texture.shaderRegister, texture.registerSpace,
+                 static_cast<unsigned long long>(texture.resource));
+        continue;
       }
       const auto previous = exportedImages.find(filename);
       if (previous != exportedImages.end()) {
         image = previous->second;
+        _MESSAGE("%s: draw texture binding ps=t%u(space%u) reuses %s (same resource already exported)",
+                 kPluginName, texture.shaderRegister, texture.registerSpace, filename.c_str());
       } else {
         _MESSAGE("%s: draw texture readback begin ps=t%u(space%u) asset=%s resource=0x%llX",
                  kPluginName, texture.shaderRegister, texture.registerSpace,
@@ -208,6 +263,11 @@ std::vector<uint32_t> ExportBoundTextures(const std::filesystem::path& directory
   }
   if (index != 0 && !WriteText(directory / "draw_textures.ini", metadata.str(), error)) {
     _MESSAGE("%s: cannot write draw_textures.ini: %s", kPluginName, error.c_str());
+  }
+  if (!textures.empty()) {
+    _MESSAGE("%s: draw texture export %u file(s) for %u binding(s), %u unique resource(s) -> textures/",
+             kPluginName, filesWritten, static_cast<uint32_t>(textures.size()),
+             static_cast<uint32_t>(nameByResource.size()));
   }
   return hashes;
 }
@@ -418,8 +478,19 @@ void ExportSelectedModel() {
   SelectedDraw selected;
   g_drawTextures.clear();
   if (GetSelectedDraw(selected)) {
-    RequestDrawTextureCapture(selected.count, selected.start, selected.vb[0], selected.ib);
-    const bool complete = WaitDrawTextureCapture(2000);
+    // A row is keyed by geometry only (count/start/stride/vb/ib), so the same vertices are drawn
+    // once per pass - depth prepass, shadow, main opaque - each with its own vertex/pixel shader.
+    // Capturing a single pipeline therefore reports only the textures that pass binds; the depth
+    // prepass, for example, binds the colour map for alpha-test and nothing else. collectVariants
+    // keeps the bindings of every pipeline that draws this geometry.
+    DrawTextureCaptureRequest request;
+    request.count = selected.count;
+    request.start = selected.start;
+    request.vb = selected.vb[0];
+    request.ib = selected.ib;
+    request.collectVariants = true;
+    RequestDrawTextureCaptures({request});
+    const bool complete = WaitDrawTextureCapture(3000);
     g_drawTextures = CapturedDrawTextures();
     _MESSAGE("%s: selected draw captured %zu bound texture(s), complete=%d", kPluginName,
              g_drawTextures.size(), complete ? 1 : 0);
@@ -483,9 +554,23 @@ void ExportSelectedDraw() {
     _MESSAGE("%s: selected export vertex range is outside the VB view", kPluginName);
     return;
   }
+  // The PSO of the pass that drew this geometry is what carries its vertex input layout. Take it
+  // before ExportBoundTextures() clears the captured bindings below.
+  const uintptr_t selectedPipeline =
+      g_drawTextures.empty() ? 0 : g_drawTextures.front().pipeline;
   std::ostringstream fmt;
-  fmt << "stride: " << draw.stride << "\n"
-      << "format: " << (index32 ? "DXGI_FORMAT_R32_UINT" : "DXGI_FORMAT_R16_UINT") << "\n";
+  fmt << "stride: " << draw.stride << "\n";
+  const std::string inputLayout = InputLayoutFmtForPipeline(selectedPipeline);
+  if (!inputLayout.empty()) {
+    fmt << inputLayout;
+  } else {
+    _MESSAGE("%s: selected export has no recorded input layout for pso=0x%llX (layouts recorded=%u, elements for this pso=%u, ps layout %s); .fmt keeps only stride (Blender will import it without attributes)",
+             kPluginName, static_cast<unsigned long long>(selectedPipeline),
+             InputLayoutRecordCount(), InputLayoutElementCountForPipeline(selectedPipeline),
+             FindPixelShaderLayout(reinterpret_cast<void*>(selectedPipeline)) != nullptr ? "known"
+                                                                                        : "unknown");
+  }
+  fmt << "format: " << (index32 ? "DXGI_FORMAT_R32_UINT" : "DXGI_FORMAT_R16_UINT") << "\n";
   uint32_t directTextureCount = 0;
   const std::vector<uint32_t> drawTextureHashes =
       ExportBoundTextures(directory, g_drawTextures, directTextureCount);

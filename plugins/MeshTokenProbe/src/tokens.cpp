@@ -5,12 +5,17 @@
 #include "asset_index.h"
 #include "config.h"
 #include "d3d12_texture.h"
+#include "descriptor_probe.h"
 #include "draw_table.h"
 #include "ktgl_views.h"
 #include "mesh_mods.h"
 #include "replacement.h"
 #include "replay_task.h"
 #include "texture_content.h"
+
+#ifdef NIOH3_MOD_LOADER
+#include "draw_selection.h"
+#endif
 
 namespace {
 
@@ -203,6 +208,13 @@ void HookDraw(void* ctx, void** stream) {
 }
 
 void HookDrawIndexed(void* ctx, void** stream) {
+  try {
+    void* commandList = nullptr;
+    std::memcpy(&commandList, static_cast<const uint8_t*>(ctx) + kCtxCommandList,
+                sizeof(commandList));
+    ObserveDrawBindingCommandList(commandList);
+  } catch (...) {
+  }
   // A hotkey asks for a texture hash to be resolved; the engine's asset lookups must run
   // on this thread, so the request is serviced here.
   ProcessReplayTasks();
@@ -215,9 +227,18 @@ void HookDrawIndexed(void* ctx, void** stream) {
         const uint32_t startIndex = payload[3];
         const uint32_t indexCount = payload[4];
         const DrawSample sample = RecordDraw(1, ctx, topology, startIndex, indexCount);
+#ifdef NIOH3_MOD_LOADER
+        ArmDrawTextureCapture(sample, indexCount, startIndex);
+#endif
         const bool replaced =
             ApplyReplacement(sample, indexCount, startIndex, const_cast<uint32_t*>(payload));
-        if (!replaced && sample.ok && indexCount != 0 &&
+#ifdef NIOH3_MOD_LOADER
+        const bool selectedSkipped = SkipSelectedDraw(sample, indexCount, startIndex,
+                                                       const_cast<uint32_t*>(payload));
+#else
+        const bool selectedSkipped = false;
+#endif
+        if (!selectedSkipped && !replaced && sample.ok && indexCount != 0 &&
             SkipMatches(indexCount, sample.stride, startIndex)) {
           const_cast<uint32_t*>(payload)[4] = 0;  // this frame only
         }
@@ -226,6 +247,9 @@ void HookDrawIndexed(void* ctx, void** stream) {
     }
   }
   g_origDrawIndexed(ctx, stream);
+#ifdef NIOH3_MOD_LOADER
+  DisarmDrawTextureCapture();
+#endif
 }
 
 void HookMarkerAnsi(void* ctx, void** stream) {

@@ -1,5 +1,8 @@
 #include "selection_overlay.h"
 
+#include <atomic>
+#include <cwchar>
+
 #include "draw_selection.h"
 #include "plugin.h"
 
@@ -10,6 +13,13 @@ HWND g_window = nullptr;
 HFONT g_font = nullptr;
 std::wstring g_text;
 ULONGLONG g_lastUpdate = 0;
+
+// Most recent texture readback, so a short fall in mip 0 coverage is visible while playing instead
+// of only in the log.
+std::atomic<uint32_t> g_coverageHash{0};
+std::atomic<uint32_t> g_coverageMissing{0};
+std::atomic<uint32_t> g_coverageTotal{0};
+ULONGLONG g_coverageStamp = 0;
 
 LRESULT CALLBACK OverlayProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
   switch (message) {
@@ -58,10 +68,39 @@ std::wstring CurrentText() {
                   static_cast<unsigned long long>(draw.hits), draw.count, draw.start, draw.stride,
                   static_cast<unsigned long long>(GetSelectedSkipCount()));
   }
+  const uint32_t missing = g_coverageMissing.load(std::memory_order_relaxed);
+  const uint32_t total = g_coverageTotal.load(std::memory_order_relaxed);
+  if (total != 0) {
+    const uint32_t hash = g_coverageHash.load(std::memory_order_relaxed);
+    const bool recent = GetTickCount64() - g_coverageStamp < 20000;
+    std::wstring combined = text;
+    wchar_t coverage[192] = {};
+    if (missing == 0) {
+      std::swprintf(coverage, sizeof(coverage) / sizeof(coverage[0]),
+                    L"tex 0x%08X  %u/%u tiles  OK", hash, total, total);
+      combined += L"\n";
+      combined += coverage;
+    } else {
+      std::swprintf(coverage, sizeof(coverage) / sizeof(coverage[0]),
+                    L"tex 0x%08X  %u/%u tiles  INCOMPLETE: %u unmapped%ls",
+                    hash, total - missing, total, missing, recent ? L"" : L" (old)");
+      combined += L"\n";
+      combined += coverage;
+      combined += L"\nre-export with the item close-up / at the main menu for full mip0";
+    }
+    return combined;
+  }
   return text;
 }
 
 }  // namespace
+
+void SetTextureCoverageReport(uint32_t assetHash, uint32_t missingTiles, uint32_t totalTiles) {
+  g_coverageHash.store(assetHash, std::memory_order_relaxed);
+  g_coverageMissing.store(missingTiles, std::memory_order_relaxed);
+  g_coverageTotal.store(totalTiles, std::memory_order_relaxed);
+  g_coverageStamp = GetTickCount64();
+}
 
 void InitializeSelectionOverlay() {
   if (g_window != nullptr) return;
@@ -77,7 +116,7 @@ void InitializeSelectionOverlay() {
                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                        DEFAULT_PITCH | FF_DONTCARE, L"Consolas");
   g_window = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-                             kWindowClass, L"Nioh3ModLoader Selection", WS_POPUP, 0, 0, 780, 116,
+                             kWindowClass, L"Nioh3ModLoader Selection", WS_POPUP, 0, 0, 780, 176,
                              nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
   if (g_window == nullptr) return;
   SetLayeredWindowAttributes(g_window, 0, 220, LWA_ALPHA);
@@ -112,6 +151,6 @@ void UpdateSelectionOverlay() {
   GetClientRect(game, &client);
   POINT origin{client.left, client.top};
   ClientToScreen(game, &origin);
-  SetWindowPos(g_window, HWND_TOPMOST, origin.x + 20, origin.y + 20, 780, 116,
+  SetWindowPos(g_window, HWND_TOPMOST, origin.x + 20, origin.y + 20, 780, 176,
                SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }

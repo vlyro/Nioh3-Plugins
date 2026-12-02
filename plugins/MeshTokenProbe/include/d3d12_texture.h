@@ -40,6 +40,7 @@ struct TextureInfo {
   uint32_t height = 0;
   uint32_t mips = 0;
   uint32_t format = 0;
+  uint32_t layout = 0;
   uint32_t arraySize = 0;
   uint32_t heapType = 0;  // 1 = DEFAULT, 2 = UPLOAD, 3 = READBACK, 4 = reserved
   uint64_t tick = 0;      // GetTickCount64 at creation
@@ -61,6 +62,7 @@ void SetD3D12Device(uintptr_t device);
 uint32_t TextureInventoryCount();
 bool GetTextureResource(uint32_t index, uintptr_t* resource);
 bool GetTextureInfo(uint32_t index, TextureInfo* info);
+bool GetTextureInfoForResource(uintptr_t resource, TextureInfo* info);
 
 // One line: how many 2D textures were recorded / created in total.
 void LogTextureInventorySummary();

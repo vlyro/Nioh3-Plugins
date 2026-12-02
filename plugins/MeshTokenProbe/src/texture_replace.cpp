@@ -362,7 +362,7 @@ bool ReplaceTextureFromDds(uint32_t assetHash, uintptr_t resourceAddress, uintpt
   std::snprintf(fileName, sizeof(fileName), "0x%08X.dds", assetHash);
   std::filesystem::path path = FindMeshModTexture(assetHash);
   if (path.empty()) {
-    path = PluginDirectory() / "MeshTokenProbe_textures" / std::filesystem::path(fileName);
+    path = PluginDirectory() / kTextureDirectory / std::filesystem::path(fileName);
   }
   std::error_code fileError;
   if (!std::filesystem::exists(path, fileError)) return false;
@@ -383,12 +383,18 @@ bool ReplaceTextureFromDds(uint32_t assetHash, uintptr_t resourceAddress, uintpt
     const std::string extension = path.extension().string();
     const bool packedSource = extension == ".g1t" || extension == ".g1ts";
     if (packedSource) {
-      if (!ReadG1tAsDds(path, data, parseError)) return fail(parseError);
+      if (!ReadG1tAsDds(path, data, parseError)) {
+        MarkMeshModTextureRejected(assetHash);
+        return fail(parseError);
+      }
     } else if (!ReadWholeFile(path, data)) {
       return fail("cannot read DDS");
     }
     DdsInfo dds{};
-    if (!ParseDds(data, dds, parseError)) return fail(parseError);
+    if (!ParseDds(data, dds, parseError)) {
+      MarkMeshModTextureRejected(assetHash);
+      return fail(parseError);
+    }
     DiagnosticCheckpoint("texture.decode.end", assetHash, data.size());
 
     auto* device = reinterpret_cast<ID3D12Device*>(D3D12Device());

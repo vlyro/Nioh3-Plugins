@@ -131,12 +131,14 @@ DrawSample RecordDraw(uint32_t kind, const void* ctx, uint32_t topology, uint32_
         if (row.kind == kind && row.ib == ib && row.vb[0] == vb[0] && row.count == count &&
             row.start == start && row.stride == currentStride && row.marker == marker) {
           ++row.hits;
+          row.lastSeen.store(GetTickCount64(), std::memory_order_release);
           sample.ok = true;
           return sample;
         }
       } else if (state == kRowEmpty) {
         row.state.store(kRowBuilding, std::memory_order_relaxed);
         row.hits = 1;
+        row.lastSeen.store(GetTickCount64(), std::memory_order_release);
         row.kind = kind;
         row.marker = marker;
         row.count = count;
@@ -226,7 +228,7 @@ void DumpDrawTable() {
 
   std::error_code error;
   const std::filesystem::path csvPath =
-      FileUtils::GetExecutableDirectory() / "logs" / "MeshTokenProbe_draws.csv";
+      FileUtils::GetExecutableDirectory() / "logs" / (std::string(kPluginName) + "_draws.csv");
   std::filesystem::create_directories(csvPath.parent_path(), error);
 
   FILE* file = nullptr;

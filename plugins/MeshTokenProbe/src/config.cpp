@@ -36,6 +36,24 @@ unsigned long long ParseNumber(const std::string& text) {
   }
 }
 
+std::vector<uint32_t> ParseHashList(const std::string& text) {
+  std::vector<uint32_t> hashes;
+  std::string token;
+  auto flush = [&]() {
+    if (!token.empty()) {
+      const auto value = ParseNumber(token);
+      if (value != 0 && value <= 0xFFFFFFFFull) hashes.push_back(static_cast<uint32_t>(value));
+      token.clear();
+    }
+  };
+  for (const char ch : text) {
+    if (ch == ',' || ch == ';' || ch == ' ' || ch == '\t') flush();
+    else token.push_back(ch);
+  }
+  flush();
+  return hashes;
+}
+
 // Rules are comma separated. Accepted forms:
 //   <count>
 //   <count>:<stride>
@@ -96,6 +114,14 @@ void ParsePair(const char* text, uint32_t& count, uint32_t& stride) {
   if (colon != std::string::npos) {
     stride = static_cast<uint32_t>(ParseNumber(item.substr(colon + 1)));
   }
+}
+
+void ReloadExportConfig() {
+  char hashes[2048] = {};
+  GetPrivateProfileStringA(kConfigSection, "ExportModels", "", hashes, sizeof(hashes), g_iniPath);
+  g_config.exportModelHashes = ParseHashList(hashes);
+  GetPrivateProfileStringA(kConfigSection, "ExportTextures", "", hashes, sizeof(hashes), g_iniPath);
+  g_config.exportTextureHashes = ParseHashList(hashes);
 }
 
 // Re-reads the live keys (Skip + replacement) from the ini. Called on every dump
@@ -187,31 +213,45 @@ void LoadConfig(const char* pluginsDirectory) {
         GetPrivateProfileIntA(kConfigSection, "TextureInventory", 1, iniPath.c_str()) != 0;
 
     // TextureHashes=0x4DCA9955,0xB18E6DC7 - the assets to resolve on the hotkey.
-    g_config.textureHashes.clear();
-    char hashes[512] = {};
+    char hashes[2048] = {};
     GetPrivateProfileStringA(kConfigSection, "TextureHashes", "", hashes, sizeof(hashes),
                              iniPath.c_str());
-    std::string token;
-    for (const char ch : std::string(hashes)) {
-      if (ch == ',' || ch == ';' || ch == ' ') {
-        if (!token.empty()) {
-          const auto value = ParseNumber(token);
-          if (value != 0) g_config.textureHashes.push_back(static_cast<uint32_t>(value));
-          token.clear();
-        }
-      } else {
-        token.push_back(ch);
-      }
-    }
-    if (!token.empty()) {
-      const auto value = ParseNumber(token);
-      if (value != 0) g_config.textureHashes.push_back(static_cast<uint32_t>(value));
-    }
+    g_config.textureHashes = ParseHashList(hashes);
+    GetPrivateProfileStringA(kConfigSection, "ExportModels", "", hashes, sizeof(hashes),
+                             iniPath.c_str());
+    g_config.exportModelHashes = ParseHashList(hashes);
+    GetPrivateProfileStringA(kConfigSection, "ExportTextures", "", hashes, sizeof(hashes),
+                             iniPath.c_str());
+    g_config.exportTextureHashes = ParseHashList(hashes);
 
     char hotkey[64] = {};
     GetPrivateProfileStringA(kConfigSection, "Hotkey", "F9", hotkey, sizeof(hotkey), iniPath.c_str());
     g_config.hotkey = ParseHotkey(hotkey);
     if (g_config.hotkey == 0) g_config.hotkey = VK_F9;
+    GetPrivateProfileStringA(kConfigSection, "ExportHotkey", "F10", hotkey, sizeof(hotkey),
+                             iniPath.c_str());
+    g_config.exportHotkey = ParseHotkey(hotkey);
+    if (g_config.exportHotkey == 0) g_config.exportHotkey = VK_F10;
+    GetPrivateProfileStringA(kConfigSection, "SelectPreviousHotkey", "F7", hotkey, sizeof(hotkey),
+                             iniPath.c_str());
+    g_config.selectPreviousHotkey = ParseHotkey(hotkey);
+    if (g_config.selectPreviousHotkey == 0) g_config.selectPreviousHotkey = VK_F7;
+    GetPrivateProfileStringA(kConfigSection, "SelectNextHotkey", "F8", hotkey, sizeof(hotkey),
+                             iniPath.c_str());
+    g_config.selectNextHotkey = ParseHotkey(hotkey);
+    if (g_config.selectNextHotkey == 0) g_config.selectNextHotkey = VK_F8;
+    GetPrivateProfileStringA(kConfigSection, "ToggleSelectedHotkey", "F6", hotkey, sizeof(hotkey),
+                             iniPath.c_str());
+    g_config.toggleSelectedHotkey = ParseHotkey(hotkey);
+    if (g_config.toggleSelectedHotkey == 0) g_config.toggleSelectedHotkey = VK_F6;
+    GetPrivateProfileStringA(kConfigSection, "CycleBatchHotkey", "F5", hotkey, sizeof(hotkey),
+                             iniPath.c_str());
+    g_config.cycleBatchHotkey = ParseHotkey(hotkey);
+    if (g_config.cycleBatchHotkey == 0) g_config.cycleBatchHotkey = VK_F5;
+    GetPrivateProfileStringA(kConfigSection, "SelectionModeHotkey", "F4", hotkey, sizeof(hotkey),
+                             iniPath.c_str());
+    g_config.selectionModeHotkey = ParseHotkey(hotkey);
+    if (g_config.selectionModeHotkey == 0) g_config.selectionModeHotkey = VK_F4;
 
     // SkipEnabled + Skip are owned by ReloadSkip (they can change at run time).
     const uint32_t rules = ReloadSkip();
@@ -219,6 +259,14 @@ void LoadConfig(const char* pluginsDirectory) {
     if (!exists) {
       WritePrivateProfileStringA(kConfigSection, "Enabled", "1", iniPath.c_str());
       WritePrivateProfileStringA(kConfigSection, "Hotkey", "F9", iniPath.c_str());
+      WritePrivateProfileStringA(kConfigSection, "ExportHotkey", "F10", iniPath.c_str());
+      WritePrivateProfileStringA(kConfigSection, "SelectPreviousHotkey", "F7", iniPath.c_str());
+      WritePrivateProfileStringA(kConfigSection, "SelectNextHotkey", "F8", iniPath.c_str());
+      WritePrivateProfileStringA(kConfigSection, "ToggleSelectedHotkey", "F6", iniPath.c_str());
+      WritePrivateProfileStringA(kConfigSection, "CycleBatchHotkey", "F5", iniPath.c_str());
+      WritePrivateProfileStringA(kConfigSection, "SelectionModeHotkey", "F4", iniPath.c_str());
+      WritePrivateProfileStringA(kConfigSection, "ExportModels", "", iniPath.c_str());
+      WritePrivateProfileStringA(kConfigSection, "ExportTextures", "", iniPath.c_str());
       WritePrivateProfileStringA(kConfigSection, "DumpIntervalSec", "10", iniPath.c_str());
       WritePrivateProfileStringA(kConfigSection, "TopN", "40", iniPath.c_str());
       WritePrivateProfileStringA(kConfigSection, "MinCount", "64", iniPath.c_str());

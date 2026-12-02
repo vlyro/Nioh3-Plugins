@@ -91,7 +91,7 @@ Nioh3ModLoader_exports/Export_时间/
 - VB/IB 通过 D3D12 回读真实 GPU 数据，并保留原顶点 stride、索引格式和 submesh 范围。
 - DDS 使用 DX10 头，保留所有 mip、数组层/立方体面以及 SRGB 格式；移除 GPU RowPitch 填充。
 - `mod.ini` 已包含全部资源声明。把整个 `Export_时间` 目录复制到游戏的 `mods` 下，再按 F9 即可重新加载。
-- `.fmt` 只包含重载所需的 `stride` 和索引 `format`。运行时视图不包含完整 D3D 输入语义表，因此不会伪造 `element[N]`。
+- `.fmt` 含重载所需的 `stride` 和索引 `format`，**另外写出该 draw 所用 PSO 的 `element[N]` 输入布局**（语义名、格式、slot、偏移），因此 Blender 的 3DMigoto 插件可以直接导入 `.vb`。布局取自 `CreateGraphicsPipelineState` 的 `D3D12_INPUT_ELEMENT_DESC`，按元素内容去重后以 PSO→布局 映射保存（同一会话可能创建上万条 PSO，定长数组会被填满并丢掉后面的条目）。查不到布局时只写 `stride`/`format`，并在日志里给出 `layouts recorded=` / `elements for this pso=` 便于定位。
 
 目前自动替换只支持**单顶点流**部件，多流部件会记录原因并跳过。共享 VB/IB 的保护只考虑最近仍活动的 draw；真实活动共享仍会跳过，避免影响同缓冲区的其它模型。导出的是几何缓冲，不包含完整 G1M 的材质、骨骼、布料和物理配置。
 

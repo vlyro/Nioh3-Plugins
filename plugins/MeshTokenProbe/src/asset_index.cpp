@@ -14,6 +14,11 @@
 #include "runtime_texture.h"
 #include "texture_replace.h"
 
+#ifdef NIOH3_MOD_LOADER
+#include "model_identity.h"
+#include "resource_export.h"
+#endif
+
 namespace {
 
 // ---- entry points --------------------------------------------------------
@@ -62,7 +67,7 @@ struct MeshCacheEntry {
   std::vector<MeshAssetPart> parts;
 };
 
-MeshCacheEntry g_meshCache[16];
+MeshCacheEntry g_meshCache[128];
 struct ModelWorkItem {
   uint32_t hash = 0;
   uintptr_t asset = 0;
@@ -105,6 +110,89 @@ T Read(uintptr_t address, T fallback = T{}) {
   T value{};
   std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(T));
   return value;
+}
+
+constexpr uint32_t kAssetActivitySlots = 256;
+struct AssetActivityEntry {
+  std::atomic<uint32_t> hash{0};
+  std::atomic<uint64_t> tick{0};
+};
+AssetActivityEntry g_assetActivity[kAssetActivitySlots];
+
+void NoteAssetActivity(uint32_t hash) {
+  auto& entry = g_assetActivity[hash % kAssetActivitySlots];
+  entry.tick.store(GetTickCount64(), std::memory_order_release);
+  entry.hash.store(hash, std::memory_order_release);
+}
+
+uint64_t AssetActivityTick(uint32_t hash) {
+  const auto& entry = g_assetActivity[hash % kAssetActivitySlots];
+  return entry.hash.load(std::memory_order_acquire) == hash
+             ? entry.tick.load(std::memory_order_acquire)
+             : 0;
+}
+
+struct AssetCacheEntry {
+  uint32_t hash = 0;
+  uintptr_t asset = 0;
+  uintptr_t object = 0;
+  uint64_t activity = 0;
+};
+
+AssetCacheEntry g_assetCache[128];
+
+bool FindCachedAsset(uint32_t hash, uintptr_t& asset) {
+  for (const auto& entry : g_assetCache) {
+    if (entry.hash != hash) continue;
+    if (entry.asset == 0) {
+      asset = 0;
+      return AssetActivityTick(hash) <= entry.activity;
+    }
+    if (AssetActivityTick(hash) > entry.activity) return false;
+    asset = entry.asset;
+    return true;
+  }
+  return false;
+}
+
+void RememberAsset(uint32_t hash, uintptr_t asset) {
+  for (auto& entry : g_assetCache) {
+    if (entry.hash == hash) {
+      entry.asset = asset;
+      entry.object = Read<uintptr_t>(asset + kGameAssetObject);
+      entry.activity = AssetActivityTick(hash);
+      return;
+    }
+  }
+  for (auto& entry : g_assetCache) {
+    if (entry.hash == 0) {
+      entry.hash = hash;
+      entry.asset = asset;
+      entry.object = Read<uintptr_t>(asset + kGameAssetObject);
+      entry.activity = AssetActivityTick(hash);
+      return;
+    }
+  }
+}
+
+void RememberMissingAsset(uint32_t hash) {
+  for (auto& entry : g_assetCache) {
+    if (entry.hash == hash) {
+      entry.asset = 0;
+      entry.object = 0;
+      entry.activity = AssetActivityTick(hash);
+      return;
+    }
+  }
+  for (auto& entry : g_assetCache) {
+    if (entry.hash == 0) {
+      entry.hash = hash;
+      entry.asset = 0;
+      entry.object = 0;
+      entry.activity = AssetActivityTick(hash);
+      return;
+    }
+  }
 }
 
 struct ModuleRange {
@@ -217,6 +305,7 @@ void* HookCreateFileW(const wchar_t* path, uint32_t access, uint32_t share, void
                       uint32_t disposition, uint32_t flags, void* templateFile) {
   const uint32_t hash = HashFromFileName(path);
   if (hash != 0) {
+    NoteAssetActivity(hash);
     const uint32_t slot = g_recentIndex.fetch_add(1, std::memory_order_relaxed) % kRecentFiles;
     RecentFile& entry = g_recentFiles[slot];
     entry.hash.store(hash, std::memory_order_release);
@@ -335,7 +424,7 @@ bool InitialLookupReady(const std::vector<uint32_t>& hashes,
   }
   static bool loggedWaiting = false;
   if (!loggedWaiting) {
-    _MESSAGE("%s: startup Mesh_Mods lookup is waiting for loaded assets", kPluginName);
+    _MESSAGE("%s: startup mod lookup is waiting for loaded assets", kPluginName);
     loggedWaiting = true;
   }
   return false;
@@ -349,6 +438,11 @@ void RequestAssetLookup() {
 
 void RunPendingAssetLookup() {
   const bool manual = g_pending.exchange(false, std::memory_order_acq_rel);
+#ifdef NIOH3_MOD_LOADER
+  const bool exporting = AssetExportPending();
+#else
+  const bool exporting = false;
+#endif
   const bool startup = g_initialLookupPending.load(std::memory_order_acquire);
   bool lazyOnly = false;
   bool watchAll = false;
@@ -379,6 +473,12 @@ void RunPendingAssetLookup() {
       modelHashes = std::move(lazyModels);
     } else {
       AppendMeshModModelHashes(modelHashes);
+#ifdef NIOH3_MOD_LOADER
+      if (exporting) {
+        modelHashes.insert(modelHashes.end(), g_config.exportModelHashes.begin(),
+                           g_config.exportModelHashes.end());
+      }
+#endif
     }
     std::sort(modelHashes.begin(), modelHashes.end());
     modelHashes.erase(std::unique(modelHashes.begin(), modelHashes.end()), modelHashes.end());
@@ -390,6 +490,12 @@ void RunPendingAssetLookup() {
     } else {
       hashes = g_config.textureHashes;
       AppendMeshModTextureHashes(hashes);
+#ifdef NIOH3_MOD_LOADER
+      if (exporting) {
+        hashes.insert(hashes.end(), g_config.exportTextureHashes.begin(),
+                      g_config.exportTextureHashes.end());
+      }
+#endif
       hashes.insert(hashes.end(), modelHashes.begin(), modelHashes.end());
     }
     std::sort(hashes.begin(), hashes.end());
@@ -404,7 +510,7 @@ void RunPendingAssetLookup() {
       if (!InitialLookupReady(hashes, modelHashes, archive)) return;
       g_initialLookupPending.store(false, std::memory_order_release);
       DiagnosticCheckpoint("startup-lookup.begin");
-      _MESSAGE("%s: startup Mesh_Mods lookup triggered", kPluginName);
+      _MESSAGE("%s: startup mod lookup triggered", kPluginName);
     } else {
       DiagnosticCheckpoint("lazy-lookup.begin", 0, hashes.size());
       _MESSAGE("%s: lazy model lookup triggered for %zu asset(s)", kPluginName, hashes.size());
@@ -425,8 +531,26 @@ void RunPendingAssetLookup() {
       else DiagnosticCheckpoint(phase, hash, detail);
     };
 
+    size_t cacheHits = 0;
+    const uint64_t lookupStarted = GetTickCount64();
     for (const uint32_t hash : hashes) {
+      const bool isModel = std::binary_search(modelHashes.begin(), modelHashes.end(), hash);
+      if ((lazyOnly || manual) && !exporting) {
+        uintptr_t cachedAsset = 0;
+        if (FindCachedAsset(hash, cachedAsset)) {
+          ++cacheHits;
+          if (cachedAsset != 0) {
+            if (isModel) modelWork.push_back({hash, cachedAsset});
+            else runtimeTextures.push_back({hash, cachedAsset, 0});
+          } else if (isModel) {
+            ApplyMeshModAssetMapping(hash, nullptr, 0);
+          }
+          continue;
+        }
+      }
       if (archive == 0 || g_getResIdByFileKtid == nullptr || g_getResItemById == nullptr) continue;
+      if (lazyOnly && AssetActivityTick(hash) == 0) continue;
+      if (lazyOnly && GetTickCount64() - lookupStarted >= 4) continue;
       const uintptr_t idManager = archive + kArchiveAssetManager + kAssetManagerIdManager;
       const uint64_t t0 = GetTickCount64();
       lookupCheckpoint("asset.get-res-id.begin", hash);
@@ -434,6 +558,7 @@ void RunPendingAssetLookup() {
       const uint64_t t1 = GetTickCount64();
       lookupCheckpoint("asset.get-res-id.end", hash, resId);
       if (resId == 0) {
+        RememberMissingAsset(hash);
         ApplyMeshModAssetMapping(hash, nullptr, 0);
         if (!lazyOnly) _MESSAGE("%s: asset 0x%08X - not loaded", kPluginName, hash);
         continue;
@@ -444,9 +569,11 @@ void RunPendingAssetLookup() {
       const uint64_t t2 = GetTickCount64();
       lookupCheckpoint("asset.get-item.end", hash, asset);
       if (asset == 0) {
+        RememberMissingAsset(hash);
         ApplyMeshModAssetMapping(hash, nullptr, 0);
         continue;
       }
+      RememberAsset(hash, asset);
       if (manual) {
         const uintptr_t object = Read<uintptr_t>(asset + kGameAssetObject);
         _MESSAGE("%s: asset 0x%08X -> resId 0x%X item=0x%llX object=0x%llX (resId %llu ms, item %llu ms)",
@@ -456,7 +583,7 @@ void RunPendingAssetLookup() {
                  static_cast<unsigned long long>(t2 - t1));
       }
 
-      if (std::binary_search(modelHashes.begin(), modelHashes.end(), hash)) {
+      if (isModel) {
         modelWork.push_back({hash, asset});
       } else {
         runtimeTextures.push_back({hash, asset, 0});
@@ -468,12 +595,26 @@ void RunPendingAssetLookup() {
     if (modelCount != 0 || workCount != 0) {
       {
         std::lock_guard lock(g_textureWorkMutex);
-        g_modelWork = std::move(modelWork);
-        g_textureWork = std::move(runtimeTextures);
-        g_textureWorkLazy = lazyOnly;
+        const bool hadWork = g_textureWorkPending.load(std::memory_order_relaxed);
+        auto appendUnique = [](auto& destination, const auto& source) {
+          for (const auto& item : source) {
+            const auto found = std::find_if(destination.begin(), destination.end(), [&](const auto& current) {
+              return current.hash == item.hash && current.asset == item.asset;
+            });
+            if (found == destination.end()) destination.push_back(item);
+          }
+        };
+        appendUnique(g_modelWork, modelWork);
+        appendUnique(g_textureWork, runtimeTextures);
+        g_textureWorkLazy = hadWork ? (g_textureWorkLazy && lazyOnly) : lazyOnly;
         g_textureWorkPending.store(true, std::memory_order_release);
       }
       DiagnosticCheckpoint("texture-work.queued", modelCount, workCount);
+    }
+    if (lazyOnly) {
+      _MESSAGE("%s: lazy asset lookup finished in %llu ms (%zu/%zu cached)", kPluginName,
+               static_cast<unsigned long long>(GetTickCount64() - lookupStarted), cacheHits,
+               hashes.size());
     }
     DiagnosticCheckpoint("asset-lookup.end");
   } catch (const std::exception& exception) {
@@ -497,7 +638,16 @@ void ProcessPendingTextureWork() {
     lazyOnly = g_textureWorkLazy;
   }
 
+#ifdef NIOH3_MOD_LOADER
+  const bool exporting = AssetExportPending();
+#else
+  const bool exporting = false;
+#endif
   const uint64_t started = GetTickCount64();
+#ifdef NIOH3_MOD_LOADER
+  const bool exportDiagnostics =
+      GetPrivateProfileIntA(kConfigSection, "ExportDiagnostics", 0, g_iniPath) != 0;
+#endif
   DiagnosticCheckpoint("texture-work.begin", static_cast<uint32_t>(modelWork.size()), work.size());
   try {
     for (const ModelWorkItem& item : modelWork) {
@@ -521,6 +671,9 @@ void ProcessPendingTextureWork() {
       }
       if (meshStatus != MeshAssetStatus::kReady) {
         if (cached != nullptr) *cached = {};
+#ifdef NIOH3_MOD_LOADER
+        RegisterModelDrawIdentity(item.hash, {});
+#endif
         ApplyMeshModAssetMapping(item.hash, nullptr, 0);
         if (!lazyOnly) {
           _MESSAGE("%s: model map 0x%08X - geometry is not ready or uses an unsupported layout",
@@ -529,8 +682,14 @@ void ProcessPendingTextureWork() {
         continue;
       }
 
+#ifdef NIOH3_MOD_LOADER
+      RegisterModelDrawIdentity(item.hash, meshParts);
+#endif
       if (cached != nullptr && cached->asset == item.asset && cached->object == object &&
           cached->signature == signature && !cached->parts.empty()) {
+#ifdef NIOH3_MOD_LOADER
+        if (exporting) ExportModelForMod(item.hash, cached->parts);
+#endif
         if (!lazyOnly || MeshModAssetNeedsMapping(item.hash)) {
           DiagnosticCheckpoint("asset.read-mesh.cached", item.hash, cached->parts.size());
           ApplyMeshModAssetMapping(item.hash, cached->parts.data(),
@@ -539,6 +698,9 @@ void ProcessPendingTextureWork() {
         continue;
       }
 
+#ifdef NIOH3_MOD_LOADER
+      if (exporting) ExportModelForMod(item.hash, meshParts);
+#endif
       ApplyMeshModAssetMapping(item.hash, meshParts.data(), static_cast<uint32_t>(meshParts.size()));
       if (cached == nullptr) {
         for (auto& entry : g_meshCache) {
@@ -562,6 +724,12 @@ void ProcessPendingTextureWork() {
     ResolveRuntimeTextureRecords(work.data(), static_cast<uint32_t>(work.size()));
     DiagnosticCheckpoint("runtime-links.end");
     for (const RuntimeTextureAsset& mapped : work) {
+#ifdef NIOH3_MOD_LOADER
+      if (exporting && exportDiagnostics) {
+        _MESSAGE("%s: export work item begin 0x%08X texture=0x%llX", kPluginName, mapped.hash,
+                 static_cast<unsigned long long>(mapped.texture));
+      }
+#endif
       if (mapped.texture == 0) {
         if (!lazyOnly) {
           _MESSAGE("%s: runtime texture 0x%08X has no verified runtime link", kPluginName, mapped.hash);
@@ -569,7 +737,14 @@ void ProcessPendingTextureWork() {
         continue;
       }
       const uint64_t signature = RuntimeTextureSignature(mapped);
-      if (lazyOnly && !MeshModTextureNeedsApply(mapped.hash, mapped.texture, signature)) continue;
+#ifdef NIOH3_MOD_LOADER
+      if (exporting) {
+        ExportTextureForMod(mapped);
+        if (exportDiagnostics) _MESSAGE("%s: export work item end 0x%08X", kPluginName, mapped.hash);
+        continue;
+      }
+#endif
+      if (!MeshModTextureNeedsApply(mapped.hash, mapped.texture, signature)) continue;
       const uintptr_t resource = Read<uintptr_t>(mapped.texture);
       _MESSAGE("%s: runtime texture 0x%08X tex=0x%llX resource=0x%llX srv[0]=0x%llX srv[1]=0x%llX",
                kPluginName, mapped.hash, static_cast<unsigned long long>(mapped.texture),

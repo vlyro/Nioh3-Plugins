@@ -1,283 +1,151 @@
 # Nioh3ModLoader 模型/贴图导出交接记录
 
-日期：2026-12-02
+> 本文件在 2026-12-02 23:40 被编码事故（PowerShell 用 ANSI 读写 UTF-8）破坏过一次，已重写为干净版本。
+> 旧版逐节细节见 git 历史（HEAD 是 2026-12-02 早上的版本）。
 
-## 1. 当前状态：尚未完成最终验收
+## 0. 当前状态（2026-12-02 23:40，全部实机验证）
 
-本项目目标是做成类似 3DMigoto 的模型/贴图 Mod 工具：
-
-- 点选模型，显示/隐藏并导出几何、材质贴图和配置。
-- 从实际 D3D12 draw、VB/IB、PSO 和 Pixel Shader SRV 绑定导出资源。
-- 加载导出的模型和贴图，支持继续编辑和热加载。
-
-**用户明确要求：新导出/替换流程不要依赖 RDB、G1M、G1T。它们只保留旧 Mod 兼容，不得成为新功能的必要前提。**
-
-目前模型 VB/IB 导出及回载已实际验证，PSO/SRV 材质捕获已实际验证；流式贴图的最高 mip 仍有缺块问题。GPU 来源链和创建/复制 Hook 已补齐，但**最新的 reserved 筛选及源 GPU 资源补全代码尚未经过实机验收，不能认为整个工具已经完成。**
-
-最近一次代码构建和 `Nioh3ModLoaderConfigTests` 均通过。后续测试只构建 `Nioh3ModLoader` 和配置测试，**不要生成或重新引入 `MeshTokenProbe.dll`**。
-
-## 2. 已完成的旧功能验证
-
-以下结论来自之前的实机测试，不是推测：
-
-- `0xED9B4309` 的 4 个部件均导出真实 VB/IB，并成功回载；每个部件有 2212 次实际 VB/IB/draw 替换。
-- 多 PSO 材质捕获得到 51 个绑定项，生成 23 个 DDS 文件，其中 12 个可识别资产文件，11 个未识别辅助资源文件。
-- 12 张资产贴图均完成上传，包含 BC5/BC7 数组纹理和完整 mip；4 个部件的几何也全部回载成功。
-- Pixel Shader reflection 实测 16968 pipelines、0 reflection failures。
-- 动态 VB 已改为通过 IB 推导实际使用顶点区间，再计算 VB 区间签名；不要再退回整 VB 哈希或只按 count/stride 匹配。
-- 点选、批量选择、隐藏/展示、F12 导出、F9 重载、DDS 配置生成和旧 Mod 兼容代码均保留。
-
-材质名称不要凭槽位猜成“法线”“金属度”。shader 未提供可靠 `resource_name` 时，保留 `draw_textures.ini` 中的 root/descriptor/t 寄存器、PSO 和部件信息。
-
-## 3. `0xC671A7F1` 的关键证据
-
-### 3.1 原始文件和修改文件必须分开
-
-`E:/SteamLibrary/steamapps/common/Nioh3/Mesh_Mods/YoRHa Uniform/g1t/0xC671A7F1.g1ts` **已经被用户修改过，不能作为原版对照。**
-
-仅为离线验证，从原始容器提取了原始资源并解出 DDS：
-
-```text
-D:/project/c++/Nioh3-Plugins-V3/.tmp_textures/original_c671_rdb/0xC671A7F1.TEX0.bc7.dds
-```
-
-该离线对照文件不是插件输入，也不是插件运行依赖。**不要把它变成 RDB 导出路径，也不要删除用户的修改版。**
-
-原始资源信息：
-
-| 项目 | 已确认内容 |
+| 项目 | 状态 |
 |---|---|
-| 尺寸/mip | 2048×2048、10 mips、1 层 |
-| 原始 G1T 格式 | BC7_UNORM（DXGI 98） |
-| GPU 资源格式 | BC7_TYPELESS（DXGI 97），实际 SRV 为 98 |
-| GPU 布局 | `D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE`（2） |
-| DDS 总大小 | 5592548 字节 = 148 字节 DX10 头 + 5592400 字节像素 |
-| 原始 DDS alpha mode | 0（未指定） |
-| 原始 alpha | 有真实的裁切数据，不应统一改成不透明 |
+| 模型 VB/IB 导出 | 已实机验证 |
+| 模型几何回载 | 已验证：4/4 部件替换、own view 建立、画面正常 |
+| PSO/SRV 材质捕获 | 已验证，0 reflection failures |
+| 多 pass 贴图导出 | 已验证：选中一个 VB 会导出所有 pass 的绑定（刀鞘一次 8 张） |
+| 贴图导出 mip 1-9 | 与原始逐字节一致 |
+| 贴图导出 mip 0 | **可做到与原始逐字节一致**，前提见 §3 |
+| 贴图回载 | 新会话可解析（`resolved 1/1`） |
+| Blender 导入 | 已验证：`.fmt` 带 `element[N]`，直接导入 `selected.vb` 出模型 |
 
-原始 alpha 为 0 的像素有 49489 个。它是一张衣服材质图集，不是“UV 坐标图”。黑色或透明不能一概视为错误，也不能通过填白、删 alpha 或改 UV 来掩盖。
+## 1. mip0 缺块：根因与判据（2026-12-02 17:34–18:23）
 
-### 3.2 GPU 导出的实际问题
+**结论：读回路径没有 bug。** 缺块是引擎没有映射那些 64KB tile，而 D3D12 规定未映射 tile 读出为 0。
 
-多次 GPU 回读均证明：
-
-- mip 1–9 可以与原始 DDS 逐字节一致。
-- mip 0 的部分 64KB tile 完全为 0，且缺失位置随流式加载状态变化。
-- 这不是文件总大小错误，也不是简单 BC7 行宽计算错误。
-
-一个较好的中间样本：
+判据（同一张 `0xC671A7F1`，2048²、BC7、10 mip、mip0 共 64 个 64KB tile、整卡 tile 预算 86）：
 
 ```text
-E:/SteamLibrary/steamapps/common/Nioh3/Nioh3ModLoader_exports/Export_20261202_110753_54582/textures/0xC671A7F1.dds
+mip0 64 + mip1 16 + mip2 4 + mip3 1 + packed mip tail 1 = 86
+mapped-tiles = 51 = 29 + 22，22 = 16 + 4 + 1 + 1
+=> mip1-9 全部已映射，mip0 只有 29 个；64 - 29 = 35 = 导出中的全零 tile 数
 ```
 
-它只有 mip 0 不同，差异 183733 字节，恰好是以下 3 个 tile 全部变成零：
+- 29 个已映射 tile 与原始资产**逐字节一致**，0 个冲突 —— 若是驱动丢块，不可能这么整齐
+- 同一机位连导三次结果完全相同；转 180° 再导，`mapped-mip0-tiles` 不变
+- 缺块数随会话变（29/35、21/43、0/64），每次都满足 `缺块 = 64 - mapped-mip0-tiles`
 
-```text
-(tx=3, ty=2)
-(tx=5, ty=6)
-(tx=5, ty=7)
-```
+**定性实验（GPU 采样探针，§4）**：用 Pixel Shader 把 mip0 渲染一遍再回读 —— 这是游戏自己着色用的通路。
+结果与拷贝读回**完全一致**（`copy-zero-but-sampled=0`），对照组（拷贝 16/16 有数据的贴图）探针也看到 16/16。
+所以"读回丢失"的说法被实验否证。
 
-tile 的线性布局按 BC7 每块 16 字节、tile 行宽 1024 字节、64 个块行计算。
+**因此不要再去改 `CopyTextureRegion` / `CopyTiles` / swizzle 判定**，它们本来就是对的。
 
-另一个样本 `Export_20261202_115925_541` 的 mip 0 有 343626 字节差异。**以上导出均不能作为正确参考文件或 Mod 使用。**
+## 2. 已排除的解释
 
-### 3.3 文件头不要与像素问题混淆
+- 不是快照/竞态：同机位连导三次逐 tile 相同
+- 不是"多转角度就能补"：转 180° 后映射数不变
+- 不是上传缓存没生效：`cached-bytes` 接近整张纹理，覆盖数与映射数一致
+- 不是画质设置：`MODEL_TEX_QUAL` 为 STANDARD / HIGH 两种情况都能拿到 64/64（该设置已还原为原值）
 
-当前 GPU DDS 写出格式为 98、alpha mode 为 `DDS_ALPHA_MODE_STRAIGHT`（1）；参考工具输出的 alpha mode 为 0。即使像素一致，文件头也可能有这一处差异。
+## 3. 完整导出的操作办法（已实机验证两次）
 
-不要通过把 BC7_UNORM 改成 BC7_UNORM_SRGB（99）来“修复”贴图。应保留实际 SRV/资源格式族和原始 alpha 内容。后续比较应分别检查格式、mip 尺寸、像素及 alpha mode 的含义，不要只比较整个文件哈希。
-
-## 4. 已撤销的 RDB 导出方案
-
-中间曾加入 `original_texture.cpp/.h`，按 RDB 范围读取原始 G1T 并导出。它虽然离线验证了完整原始 DDS，但不符合用户“逐步淘汰 RDB/G1M/G1T”的目标，已经移除：
-
-- 插件目标中不再有该模块或 `RdbTool.cpp` 依赖。
-- 导出函数没有 RDB 回退。
-- 对应测试和 `NIOH3_MODLOADER_TEST_PACKAGE` 测试入口已移除。
-- `plugins/Nioh3ModLoader/README.md` 不再包含该方案。
-
-`plugins/MeshTokenProbe/src/g1t_texture.cpp` 的“从内存解码 G1T”重构仍保留，供旧兼容路径使用，并有一个小型内存样本测试。**它不是新 GPU 导出流程的输入，不要将其扩展为新的 RDB 回退。**
-
-RDB 只允许作为这次离线验证的参照来源，不能进入 modder 使用流程。
-
-## 5. 当前 GPU 实现和已实际观察到的 Hook 状态
-
-### 5.1 GPU 回读
-
-`plugins/Nioh3ModLoader/src/gpu_readback.cpp`：
-
-- `ReadTextureOnce` 按 `GetCopyableFootprints` 复制各子资源，去掉 RowPitch 对齐填充。
-- `ReadTexture` 最多读取 4 次，每次间隔 100ms，要求连续快照一致。
-- 私有 `CreateCommandQueue` 加 fence 等待 GPU 完成。
-- **连续快照一致不等于内容完整**：稳定的未驻留 tile 也会稳定为零，因此还必须验证来源覆盖及实际像素。
-
-曾实验启动期队列同步 Hook，但出现启动访问冲突。该 Hook 已移除，相关 `gpu_submission_sync.*` 文件已删除；目前没有引擎队列复用或全局提交锁。启动冲突不能再简单归因于一个因素，后续优先使用 Steam 正常启动验证。
-
-### 5.2 已确认安装成功的创建与复制 Hook
-
-`plugins/MeshTokenProbe/src/texture_content.cpp` 中，曾发现多个“函数定义存在但没有安装”的遗漏，现已补齐：
-
-- `InstallResourceConstructorHooks` 安装 reserved/placed 创建 Hook。
-- `PatchCommandListCreation` 安装 `CreateCommandList` Hook，进而在命令列表使用前安装 `CopyTextureRegion` Hook。
-- `EnsureTextureContentSet` 在复制遇到清单外资源时刷新纹理集合，并加 `g_setMutex`。
-- `HookCopyResource` 也纳入整资源复制，不再只观察 `CopyTextureRegion`。
-
-实机日志已确认：
-
-```text
-texture content - CreateReservedResource hooked ...
-texture content - CreatePlacedResource hooked ...
-texture content - CreateCommandList hooked ...
-texture content - command list ... hooked at creation ...
-texture content - set rebuilt with 3 of 3 textures
-...
-texture content - set rebuilt with 277 of 277 textures
-```
-
-reserved 日志也出现了 2048×2048、BC7 typeless、10 mip、单层的资源。以上证明 Hook 已经安装，但不证明最新补全算法有效。
-
-### 5.3 GPU 来源缓存与 tile 合并
-
-`plugins/MeshTokenProbe/src/texture_upload_cache.cpp` 当前实现：
-
-- `RecordSource` 只接受宽高、mip 数、数组层数及压缩格式族都匹配的源 GPU 资源，并对源资源 `AddRef`。
-- `CaptureTextureResourceCopy` 为整资源 `CopyResource` 登记所有子资源来源。
-- `CaptureTextureUpload` 处理 `CopyTextureRegion` 的两种来源类型，并记录复制类型和布局诊断。
-- CPU placed-footprint 路径可以保存压缩字节与覆盖位图，内存上限为 512MB，按时间淘汰旧项。
-- `RestoreTextureUploads` 只针对标准 64KB swizzle，在有空 tile 且有完整覆盖证据时补齐。
-- `MergeTextureTiles` 仅在目标 tile 为空且源 tile 非空时复制源数据，不覆盖其他有效像素。
-- `FindTextureUploadSource` 提供源资源读取，`gpu_readback.cpp` 中最多尝试三层来源。
-
-**重要：最新 `info.heapType == 4 || info.layout == 2` 筛选和 `texture source rejected` 日志是在最近一次构建中加入的，尚未重新实机验证。** 之前的诊断只捕获到初始化阶段的 `type=1 layout=0`，还不能据此判断流式资源的最终复制类型。
-
-## 6. 尚未解决、不得忽略的问题
-
-1. **最新 GPU 来源补全尚未验收。** 不知道 C671 的源资源是否满足完整布局条件，也不知道三层来源是否足够。
-2. **没有完整上传记录时不能凭空恢复原数据。** 插件必须从启动/资源上传阶段开始记录。旧进程已经加载但未被 Hook 捕获的资源，不能靠本方案自动补齐。
-3. **源规格拒绝逻辑尚未分析。** 若日志出现 `texture source rejected`，先读实际尺寸、格式、mip 和数组层数，不要强制把不匹配的资源当源。
-4. **资源指针复用及场景切换失效策略还不完整。** `g_sources` 按资源地址保存来源，旧映射可能保留。必须在确认新资源/新上传代际前避免混用旧数据，必要时按目标资源清除并重建映射。
-5. **CPU footprint 的 texel/block 单位兼容尚未用实际贴图验证。** 不要只凭日志中的尺寸推断覆盖正确。
-6. **GPU 回读仍按 `COMMON -> COPY_SOURCE -> COMMON` 转换。** 普通资源及实际 shader 资源可以工作，但没有完整的逐资源状态跟踪，不能宣称覆盖所有 D3D12 状态。
-7. **空 tile 仍可能表示真实透明内容，也可能表示未驻留。** 只有具备可靠源数据时才允许补齐；若仍缺失，应明确报告不完整，不能把“导出成功”当成“内容正确”。
-8. **缓存和诊断日志的性能尚未评估。** 集合重建、缓存写入和大量 reserved/probe 日志都可能影响加载性能，验收后需要限流或改为诊断开关。
-9. **不要复制当前不完整的导出包到 `mods`。** 先通过像素与回载验证，再建立临时 Mod 包。
-
-## 7. 下次测试步骤
-
-### 7.1 构建与启动
+判据只有一个：日志里 `texture upload stats ... mapped-mip0-tiles=64`（整卡预算 86）。
 
 ```bash
-cd /d/project/c++/Nioh3-Plugins-V3
-cmake --build build --config Release --target Nioh3ModLoaderConfigTests Nioh3ModLoader -- -m:4 -v:m
-./build/bin/Release/Nioh3ModLoaderConfigTests.exe
+python plugins/Nioh3ModLoader/analysis/tools/compare_dds_tiles.py \
+  .tmp_textures/original_c671_rdb/0xC671A7F1.TEX0.bc7.dds \
+  "<导出目录>/textures/0xC671A7F1.dds"
 ```
 
-- 如果游戏正在运行导致 post-build 复制失败，先正常关闭游戏再构建，不要强杀。
-- 优先从 Steam 启动，避免把启动器差异误判为插件行为。
-- 不要重新生成或放回 `MeshTokenProbe.dll`，也不要同时启用旧探针。
-- 进入包含原来衣服的角色场景，确认目标已显示。
+输出 `RESULT: every mip is byte identical to the reference.`（退出码 0）即通过。
 
-### 7.2 先看日志，再导出
+**已验证能得到 64/64 的做法**：停在大厅主菜单（`CONTINUE / LOAD GAME / SYSTEM` 那一屏，角色以近景 LOD0
+站着），等 3–5 秒让流式加载跟上，再触发导出。角色在场景里只有约 150 px 时引擎只采样 mip2–9，mip0 基本不驻留。
 
-日志：
+HUD 现在会直接显示覆盖率：`tex 0x........  N/64 tiles  OK` 或 `INCOMPLETE: k unmapped`，
+20 秒内的结果不标 `(old)`。
 
-```text
-E:/SteamLibrary/steamapps/common/Nioh3/logs/Nioh3ModLoader.log
-```
+## 4. 诊断工具（都是本轮加的，别删）
 
-重点搜索：
+- `GpuReadback::ProbeMip0Tiles`（`gpu_readback.cpp`）：采样探针。日志
+  `texture sample probe ... both-zero= copy-zero-but-sampled= sampled-zero-but-copy= both-data= losses=[...]`；
+  出现 `READBACK LOSS CONFIRMED` 才是真丢块；`SAMPLE PROBE SUSPECT` 表示探针自身失效。
+  **注意**：探针 shader 里必须写 `uv = (floor(svpos.xy) + 0.5) / size`；写成 `(svpos.xy + 0.5)` 会整体偏移
+  一个 texel，把相邻 tile 采进空 tile，虚报丢块（本轮踩过）。
+- `analysis/tools/compare_dds_tiles.py`：逐 mip / 逐 64KB tile 对照，输出
+  `=` 一致 / `X` 冲突 / `-` 原版有数据而导出空 / `+` 多余，`--json` 可机读，有缺失时退出码 1。
+- `texture tiled read probe ... tiled=64` 那条用 `CopyTiles(FLAG_NONE)` 读 layout=2 资源，属未定义行为，
+  **不能当证据**。
 
-```text
-texture upload probe
-texture source resource
-texture source rejected
-texture upload cache
-source texture readback
-texture upload restore
-```
+## 5. 多 pass 材质捕获
 
-判断顺序：
+draw 表的 row 只按几何做 key（不含 PSO），同一段顶点每帧会被深度预pass / 阴影 / 主 pass 各画一次。
+选中导出原来用 `RequestDrawTextureCapture`（`collectVariants=false`），只收第一个 PSO 的绑定 ——
+这是"一个部件只导出一张贴图"的真正原因。改成 `collectVariants=true` 后，一次导出的刀鞘：
 
-1. 是否有 reserved 目标及正确的集合重建。
-2. `heapType=4` 的流式资源是否进入上传记录。
-3. 源资源是被接受，还是因尺寸/mip/格式不匹配而 `rejected`。
-4. 若接受，源资源读出的内容是否完整；若拒绝，按真实参数实现子资源/局部来源覆盖，不能强制使用完整资源别名。
-5. 只有存在完整覆盖证据后，才进行最终 DDS 比较。
+| register | 格式 | 尺寸 | 判断 |
+|---|---|---|---|
+| t0 | BC7 sRGB | 1024x1024 | 基础色 |
+| t1 | BC7 linear | 1024x1024 | 法线 |
+| t2 | BC4_UNORM | 1024x1024 | 单通道（金属度/粗糙度/AO） |
+| t3 | BC1 linear | 1024x1024 | 遮罩 |
+| t4 | RGBA32F | 1x1 | 常量 |
+| t16 | RGBA32F | 2x1 | LUT |
+| t17 | BC6H_UF16 | 512x512 x9 | 全局光照 |
+| t18 | BC7 | 512x512 x12 | 全局光照 |
+| t5 | buffer 3.6MB | - | 参数 buffer，不是贴图 |
 
-### 7.3 通过 CE 触发导出
+`t17`/`t18` 在同一会话里对刀身和刀鞘是**同一个 resource 指针**，属于全局资源，不是装备材质。
+paint.net 打不开它们是因为同时是 texture array 且 t17 是 BC6H；Blender 能看。
 
-每次启动都必须重新解析符号地址，不要复用旧地址：
+## 6. 导出文件去重
 
-```text
-get_symbol_info: nioh3_modloader_request_export
-execute_code_ex: 上一步返回的地址，args=[]，call_method=0
-```
+旧命名把 `descriptorIndex` 写进文件名，而同一个 `ID3D12Resource` 会被多个 descriptor / register 绑定，
+于是同一张贴图按绑定次数重复导出：51 个绑定写成 **50 个文件**。
 
-它等价于请求当前 INI 中的 `ExportModels` / `ExportTextures` 导出。需要点选导出时使用 `nioh3_modloader_export_selected`；需要重载时使用 `nioh3_modloader_reload_mods`。
+现在按 resource 决定唯一文件名：
 
-当前测试目标：
+- `textures/draw_ps_t<N>_space<S>_<resource>.dds`，不带 descriptor
+- 只要该 resource 任一次绑定有 `assetHash` 就用 `0x<hash>.dds`（与发现顺序无关）
+- `draw_textures.ini` 里所有绑定条目指向同一个文件
+- 日志 `draw texture export N file(s) for M binding(s), K unique resource(s)`
 
-```text
-模型：0xED9B4309
-贴图：0xC671A7F1
-```
+实测：51 binding → 16 个文件 / 17 unique resource，16 个文件两两 MD5 不同。
+体积相同但内容不同的（两张 2048² BC7、三张 174908 字节）是不同资源，属正常。
 
-### 7.4 逐 mip 对照
+## 7. `.fmt` 与 Blender 导入
 
-将 `EXPORT` 换成新生成的文件路径，离线比较原始终版参考和新 GPU 导出：
+`.fmt` 现在除了 `stride` / 索引 `format`，还写出该 draw 所用 PSO 的 `element[N]` 输入布局。
+`blender_3dmigoto.py` 的 **Import 3DMigoto Raw Buffers** 选 `selected.vb` 即可出模型。
 
-```bash
-python -c "from pathlib import Path
-r=Path(r'.tmp_textures/original_c671_rdb/0xC671A7F1.TEX0.bc7.dds').read_bytes()
-e=Path(r'EXPORT/0xC671A7F1.dds').read_bytes()
-print('DX10 original:',r[128:148].hex())
-print('DX10 export:  ',e[128:148].hex())
-print('sizes:',len(r),len(e))
-print('payload equal:',r[148:]==e[148:])
-o=0
-for m in range(10):
-    w=max(1,2048>>m); h=max(1,2048>>m)
-    n=((w+3)//4)*((h+3)//4)*16
-    a=r[148+o:148+o+n]; b=e[148+o:148+o+n]
-    print('mip',m,'equal:',a==b,'different:',sum(x!=y for x,y in zip(a,b)))
-    o+=n
-"
-```
+三个必须记住的坑：
 
-验收至少包括：
+1. **字段顺序固定**（`InputLayoutElement.from_file`，`blender_3dmigoto.py:189-203`）：
+   `Format -> InputSlot -> AlignedByteOffset -> InputSlotClass -> InstanceDataStepRate`，后两个**必填**
+2. `InputSlotClass` 要写 `per-vertex` / `per-instance`（小写连字符，不是 `PER_VERTEX_DATA`）
+3. 布局存储必须按元素内容去重 + `PSO -> 布局下标` 映射：一个会话创建上万条 PSO，
+   用 4096 条定长数组会填满（日志 `layouts recorded=4096`）并丢掉目标 PSO 的布局
 
-- 尺寸、格式和 mip 数正确。
-- 所有 mip 的压缩像素均与原始资源一致，或能逐项解释差异来自已加载的真实 Mod 替换。
-- 之前全零的 3 个 tile 已补齐，且没有拿其它纹理或旧场景数据填充。
-- alpha 没有被统一改成不透明；若 alpha mode 不同，有明确语义解释。
-- 读取多个场景后没有旧资源映射串用。
+查不到布局时只写 `stride`/`format`，并打印
+`no recorded input layout for pso=0x... (layouts recorded=N, elements for this pso=M, ps layout known)`。
 
-### 7.5 回载验证
+刀鞘这条 PSO 的输入签名只有 `POSITION` + `TEXCOORD0`（stride 32，只用 0..12 和 20..24 字节），
+所以 Blender 里**没有顶点法线** —— 法线在 `t1` 贴图里。
 
-只有上一步通过后才建立临时 Mod 包：
+`Cannot determine vertex buffer index from filename ... selected.vb, assuming 0` 是良性警告：
+脚本靠 `.vb0` 后缀推断流序号，单顶点流按 0 处理即可。
 
-```text
-E:/SteamLibrary/steamapps/common/Nioh3/mods/Nioh3ModLoader_C671_Test/
-```
+## 8. `runtime texture link`
 
-先运行：
+新会话正常：`runtime texture links resolved 1/1`，`asset 0xC671A7F1 -> resource=0x...`，
+`texture replace ... 10 subresources, mip 0 readback ok`。
+之前 15:22 会话的 77 次 `0/1` 是长会话退化，不是常量错误（CE 也确认旧扫描假设的结构在 2.0.2.0 已不存在）。
+**不要改 `kRuntimeTextureLinkVtableRva`。**
 
-```bash
-./build/bin/Release/Nioh3ModLoaderConfigTests.exe "E:/SteamLibrary/steamapps/common/Nioh3/mods/Nioh3ModLoader_C671_Test/mod.ini"
-```
-
-再通过 `nioh3_modloader_reload_mods` 或 F9 重载，检查：
-
-- 贴图上传和 mip 0 回读校验成功。
-- 4 个部件的几何均实际替换，不能只看扫描到配置。
-- 模型和材质显示正确，场景切换或 F9 后没有旧纹理、缺块或未加载。
-- 临时测试包验证后只删除自己创建的测试目录，不动用户的 `Mesh_Mods`、`mods_bak` 和其他 Mod。
-
-## 8. 后续实现原则
+## 9. 后续实现原则
 
 - 以真实 GPU/Shader 绑定、上传来源和顶点区间为数据来源，不以 RDB/G1M/G1T 为必要条件。
 - 先证明来源覆盖和像素正确，再宣称修复；不要用快照稳定、导出文件存在或上传成功代替内容验收。
 - 对不确定来源、旧资源复用、缺失 mip 和无法映射的 SRV，明确报告，不要静默生成貌似可用的 Mod。
-- 不修改 `LooseFileLoader`、`AppearanceRefreshHotkey`，不恢复旧的整 VB 匹配，不重新引入启动期队列 Hook 作为首选方案。
+- 不修改 `LooseFileLoader`、`AppearanceRefreshHotkey`，不恢复旧的整 VB 匹配。
+- 贴图是否完整以 `mapped-mip0-tiles` 为准；导出的 DDS 不完整时 HUD 会提示，不要当完整资产交付。
+- **不要用 PowerShell 的 `Get-Content`/`Set-Content` 改本文件**（会用 ANSI 编解码把中文写坏）；
+  用编辑器或 `[System.IO.File]::ReadAllText/WriteAllText` 显式指定 UTF-8。

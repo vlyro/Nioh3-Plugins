@@ -1,4 +1,4 @@
-// Shared constants and module helpers for MeshTokenProbe.
+// Shared constants and module helpers for MeshTokenProbe and derived mod loaders.
 //
 // The plugin is split one file per feature:
 //   module_utils.cpp  address resolution and .text validation
@@ -35,8 +35,23 @@
 #include <string_view>
 #include <vector>
 
-constexpr const char* kPluginName = "MeshTokenProbe";
-constexpr const char* kConfigSection = "MeshTokenProbe";
+#ifndef NIOH3_PLUGIN_NAME
+#define NIOH3_PLUGIN_NAME "MeshTokenProbe"
+#endif
+#ifndef NIOH3_CONFIG_SECTION
+#define NIOH3_CONFIG_SECTION "MeshTokenProbe"
+#endif
+#ifndef NIOH3_MODS_DIRECTORY
+#define NIOH3_MODS_DIRECTORY "Mesh_Mods"
+#endif
+#ifndef NIOH3_TEXTURE_DIRECTORY
+#define NIOH3_TEXTURE_DIRECTORY "MeshTokenProbe_textures"
+#endif
+
+constexpr const char* kPluginName = NIOH3_PLUGIN_NAME;
+constexpr const char* kConfigSection = NIOH3_CONFIG_SECTION;
+constexpr const char* kModsDirectory = NIOH3_MODS_DIRECTORY;
+constexpr const char* kTextureDirectory = NIOH3_TEXTURE_DIRECTORY;
 
 // A buffer returned by the engine's GpuBufferCreate keeps its ID3D12Resource here. That
 // object is a real D3D12 object (vtable inside D3D12Core.dll), which is what makes it the

@@ -1,5 +1,7 @@
 #include "asset_index.h"
 #include "d3d12_texture.h"
+#include "root_signature_capture.h"
+#include "texture_content.h"
 
 #include <safetyhook.hpp>
 
@@ -46,6 +48,7 @@ struct TextureRecord {
   uint64_t width = 0;
   uint32_t height = 0;
   uint32_t format = 0;
+  uint32_t layout = 0;
   uint16_t mips = 0;
   uint16_t arraySize = 0;
   uint32_t heapType = 0;  // D3D12_HEAP_TYPE: 1 = DEFAULT, 2 = UPLOAD, 3 = READBACK
@@ -87,6 +90,7 @@ long HookCreateCommittedResource(void* self, const void* heapProperties, uint32_
   record.width = desc->width;
   record.height = desc->height;
   record.format = desc->format;
+  record.layout = desc->layout;
   record.mips = desc->mipLevels;
   record.arraySize = desc->depthOrArraySize;
   // D3D12_HEAP_PROPERTIES::Type: 1 = DEFAULT, 2 = UPLOAD, 3 = READBACK. A UPLOAD-heap
@@ -152,7 +156,7 @@ void ObserveResource(void* resource) {
     _MESSAGE("%s: texture inventory - resource=0x%llX device=0x%llX", kPluginName,
              static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(resource)),
              static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(device)));
-    g_d3dDevice.store(reinterpret_cast<uintptr_t>(device), std::memory_order_release);
+    SetD3D12Device(reinterpret_cast<uintptr_t>(device));
     MaybeInstallTextureInventory();
   } catch (...) {
   }
@@ -231,6 +235,7 @@ void RecordTextureResource(void* resource, const void* resourceDesc, uint32_t he
   record.width = desc->width;
   record.height = desc->height;
   record.format = desc->format;
+  record.layout = desc->layout;
   record.mips = desc->mipLevels;
   record.arraySize = desc->depthOrArraySize;
   record.heapType = heapType;
@@ -266,7 +271,11 @@ bool IsKnownTexture(uintptr_t resource, uint32_t* width, uint32_t* height, uint3
 }
 
 void SetD3D12Device(uintptr_t device) {
-  if (device != 0) g_d3dDevice.store(device, std::memory_order_release);
+  if (device != 0) {
+    g_d3dDevice.store(device, std::memory_order_release);
+    InstallResourceConstructorHooks(reinterpret_cast<ID3D12Device*>(device));
+    InstallRootSignatureCaptureHooks(reinterpret_cast<void*>(device));
+  }
 }
 
 uintptr_t D3D12Device() {
@@ -291,11 +300,22 @@ bool GetTextureInfo(uint32_t index, TextureInfo* info) {
   info->height = record.height;
   info->mips = record.mips;
   info->format = record.format;
+  info->layout = record.layout;
   info->arraySize = record.arraySize;
   info->heapType = record.heapType;
   info->tick = record.tick;
   info->assetHint = record.assetHint;
   return true;
+}
+
+bool GetTextureInfoForResource(uintptr_t resource, TextureInfo* info) {
+  if (info == nullptr || resource == 0) return false;
+  const uint32_t count = g_textureCount.load(std::memory_order_acquire);
+  for (uint32_t i = 0; i < count; ++i) {
+    if (!GetTextureInfo(i, info)) continue;
+    if (info->resource == resource) return true;
+  }
+  return false;
 }
 
 void LogTextureInventorySummary() {

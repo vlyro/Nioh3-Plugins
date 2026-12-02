@@ -314,7 +314,12 @@ bool BuildOwnMesh(uint64_t stamp) {
 
 void InstallBufferHooks() {
   const int probeArgs = GetPrivateProfileIntA(kConfigSection, "ProbeArgs", 0, g_iniPath);
-  const bool wantCreate = g_config.ownEnabled || MeshModsNeedBuffers() || probeArgs > 0;
+#ifdef NIOH3_MOD_LOADER
+  const bool needBuffers = true;
+#else
+  const bool needBuffers = g_config.ownEnabled || MeshModsNeedBuffers();
+#endif
+  const bool wantCreate = needBuffers || probeArgs > 0;
   if (probeArgs > 0) g_probeArgs.store(probeArgs, std::memory_order_release);
 
   if (wantCreate && !g_hookBufferCreate) {
@@ -341,7 +346,7 @@ void InstallBufferHooks() {
     }
   }
 
-  if (g_config.ownEnabled || MeshModsNeedBuffers()) {
+  if (needBuffers) {
     // MapMode and Unmap are only called by us, so no hook is needed for them; MapMode is
     // resolved directly and only hooked in the ProbeArgs case above.
     if (g_origBufferMapMode == nullptr) {

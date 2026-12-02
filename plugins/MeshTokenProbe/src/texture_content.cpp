@@ -11,8 +11,10 @@
 
 #include "descriptor_probe.h"
 #include "d3d12_texture.h"
+#include "texture_upload_cache.h"
 
 void InstallEngineViewHooks();
+void EnsureTextureContentSet();
 
 namespace {
 
@@ -24,6 +26,10 @@ ModuleRange FindD3D12Range();
 constexpr uintptr_t kVtableCopyTextureRegion = 0x80;
 constexpr uintptr_t kVtableCopyBufferRegion = 0x78;
 constexpr uintptr_t kVtableCopyResource = 0x88;
+// Slot 18 of ID3D12GraphicsCommandList. This is the only API that is legal for uploading into a
+// D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE (tiled) resource, so if the engine's streaming
+// uploads are not going through CopyTextureRegion this is where they have to be.
+constexpr uintptr_t kVtableCopyTiles = 0x90;
 
 // A mirror of D3D12_TEXTURE_COPY_LOCATION (only the fields used here). The union at +0x10
 // holds either a subresource index (Type 0) or a placed footprint (Type 1); the placed
@@ -46,6 +52,9 @@ using FnCopyTextureRegion = void (*)(void* self, const void* dst, uint32_t dstX,
 using FnCopyResource = void (*)(void* self, void* dst, void* src);
 using FnCopyBufferRegion = void (*)(void* self, void* dst, uint64_t dstOffset, void* src,
                                     uint64_t srcOffset, uint64_t bytes);
+using FnCopyTiles = void (*)(void* self, void* tiledResource, const void* startCoordinate,
+                             const void* regionSize, void* buffer, uint64_t bufferOffset,
+                             uint32_t flags);
 using FnMap = long (*)(void* self, uint32_t subresource, const void* readRange, void** data);
 using FnUnmap = void (*)(void* self, uint32_t subresource, const void* writtenRange);
 
@@ -63,6 +72,9 @@ FnCopyTextureRegion g_origCopyTextureRegion = nullptr;
 // texture a shader samples.
 FnCopyResource g_origCopyResource = nullptr;
 FnCopyBufferRegion g_origCopyBufferRegion = nullptr;
+FnCopyTiles g_origCopyTiles = nullptr;
+std::atomic<uint64_t> g_copyTilesCalls{0};
+std::atomic<uint32_t> g_copyTilesLog{0};
 std::atomic<uint32_t> g_copyResourceEdges{0};
 // Retries are allowed: the first attempts can run before the device is ready, and latching
 // on the first failure disabled the whole feature for the session.
@@ -75,6 +87,7 @@ std::atomic<void*> g_commandList{nullptr};
 constexpr uint32_t kSetSlots = 65536;  // power of two; 8192 lost 22 of 3203 textures to probe depth
 std::atomic<uintptr_t> g_textureSet[kSetSlots];
 std::atomic<uint32_t> g_setBuiltCount{0xFFFFFFFFu};
+std::mutex g_setMutex;
 
 struct ContentEntry {
   std::atomic<uintptr_t> resource{0};
@@ -149,6 +162,25 @@ uint32_t BlockBytesForFormat(uint32_t format) {
       return 0;
   }
 }
+
+// The concrete member of a typeless family. A placed-footprint copy needs a real format, so a
+// TYPELESS texture description cannot be used verbatim.
+uint32_t ConcreteFormat(uint32_t format) {
+  switch (format) {
+    case 70: return 71;   // BC1
+    case 73: return 74;   // BC2
+    case 76: return 77;   // BC3
+    case 79: return 80;   // BC4
+    case 82: return 83;   // BC5
+    case 94: return 95;   // BC6H
+    case 97: return 98;   // BC7
+    case 28: return 29;   // R8G8B8A8
+    case 90: return 91;   // B8G8R8A8
+    default: return format;
+  }
+}
+
+uint32_t ConcreteBlockBytes(uint32_t format) { return BlockBytesForFormat(ConcreteFormat(format)); }
 
 // FNV-1a 64, mixed in the same order the offline tool uses: every block row of the mip in
 // order, without the row padding the copy needs.
@@ -228,7 +260,11 @@ void HookCapture(void* self, const void* dst, uint32_t dstX, uint32_t dstY, uint
       // A texture upload always targets a subresource; the placed-footprint form is used
       // for buffers, which are not interesting here.
       const uintptr_t dstResource = reinterpret_cast<uintptr_t>(dstLocation->resource);
-      const bool inSet = InTextureSet(dstResource);
+      bool inSet = InTextureSet(dstResource);
+      if (!inSet && g_setBuiltCount.load(std::memory_order_acquire) != TextureInventoryCount()) {
+        ::EnsureTextureContentSet();
+        inSet = InTextureSet(dstResource);
+      }
       if (inSet) g_inSet.fetch_add(1, std::memory_order_relaxed);
       if (inSet && dstLocation->type != 0) g_inSetType1.fetch_add(1, std::memory_order_relaxed);
 
@@ -236,6 +272,63 @@ void HookCapture(void* self, const void* dst, uint32_t dstX, uint32_t dstY, uint
         const auto* srcLocation = static_cast<const CopyLocation*>(src);
         const uint32_t subresource =
             *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(dst) + 0x10);
+        TextureInfo uploadInfo{};
+        const bool known = GetTextureInfoForResource(dstResource, &uploadInfo);
+        if (known) {
+          CaptureTextureUpload(dstResource, subresource, dstX, dstY,
+                               *static_cast<const D3D12_TEXTURE_COPY_LOCATION*>(src), uploadInfo);
+        }
+        // A tiled streaming texture keeps only the tiles it currently needs, so anything not
+        // resident at export time is lost. Texture-to-texture copies are the one upload path the
+        // footprint cache cannot see (the source is a texture, not a mappable buffer), so the same
+        // source region is copied a second time into a persistent readback buffer and replayed
+        // into the tile cache when the export runs.
+        if (known && srcLocation->type == 0 && srcLocation->resource != nullptr &&
+            IsSwizzledTextureLayout(uploadInfo.layout) && uploadInfo.mips > 1 &&
+            uploadInfo.width >= 1024) {
+          auto* sourceTexture = static_cast<ID3D12Resource*>(srcLocation->resource);
+          if (sourceTexture != nullptr) {
+            const D3D12_RESOURCE_DESC sourceDesc = sourceTexture->GetDesc();
+            // Both block sizes must agree, otherwise this is not a plain block copy and the
+            // snapshot footprint would be invalid. The source's own format is used because the
+            // inventory description can be stale for a reused address.
+            const uint32_t blockBytes = ConcreteBlockBytes(sourceDesc.Format);
+            if (blockBytes != 0 && blockBytes == BlockBytesForFormat(uploadInfo.format)) {
+              const auto* sourceBox = static_cast<const D3D12_BOX*>(box);
+              uint32_t copyWidth = 0;
+              uint32_t copyHeight = 0;
+              if (sourceBox != nullptr && sourceBox->right > sourceBox->left &&
+                  sourceBox->bottom > sourceBox->top) {
+                copyWidth = sourceBox->right - sourceBox->left;
+                copyHeight = sourceBox->bottom - sourceBox->top;
+              } else {
+                copyWidth = static_cast<uint32_t>(sourceDesc.Width);
+                copyHeight = sourceDesc.Height;
+              }
+              const uint32_t columns = (copyWidth + 3) / 4;
+              const uint32_t rows = (copyHeight + 3) / 4;
+              const uint32_t rowPitch = static_cast<uint32_t>(
+                  (static_cast<uint64_t>(columns) * blockBytes + 255) & ~255ull);
+              uint64_t offset = 0;
+              ID3D12Resource* snapshotBuffer = BeginTextureSnapshot(rowPitch, rows, offset);
+              if (snapshotBuffer != nullptr) {
+                D3D12_TEXTURE_COPY_LOCATION snapshotDestination{};
+                snapshotDestination.pResource = snapshotBuffer;
+                snapshotDestination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                snapshotDestination.PlacedFootprint.Offset = offset;
+                snapshotDestination.PlacedFootprint.Footprint.Format =
+                    static_cast<DXGI_FORMAT>(ConcreteFormat(sourceDesc.Format));
+                snapshotDestination.PlacedFootprint.Footprint.Width = copyWidth;
+                snapshotDestination.PlacedFootprint.Footprint.Height = copyHeight;
+                snapshotDestination.PlacedFootprint.Footprint.Depth = 1;
+                snapshotDestination.PlacedFootprint.Footprint.RowPitch = rowPitch;
+                original(self, &snapshotDestination, 0, 0, 0, src, box);
+                CommitTextureSnapshot(dstResource, subresource, dstX / 4, dstY / 4, columns, rows,
+                                      rowPitch, offset);
+              }
+            }
+          }
+        }
         if (subresource != 0) {
           g_inSetSub0.fetch_add(1, std::memory_order_relaxed);
         } else if (srcLocation->type != 1) {
@@ -330,8 +423,17 @@ void HookCopyResource(void* self, void* dst, void* src) {
   if (original == nullptr) return;
   try {
     const uintptr_t dstResource = reinterpret_cast<uintptr_t>(dst);
-    if (InTextureSet(dstResource)) {
+    bool inSet = InTextureSet(dstResource);
+    if (!inSet && g_setBuiltCount.load(std::memory_order_acquire) != TextureInventoryCount()) {
+      ::EnsureTextureContentSet();
+      inSet = InTextureSet(dstResource);
+    }
+    if (inSet) {
       RecordDerivation(dstResource, reinterpret_cast<uintptr_t>(src));
+      TextureInfo info{};
+      if (GetTextureInfoForResource(dstResource, &info)) {
+        CaptureTextureResourceCopy(dstResource, static_cast<ID3D12Resource*>(src), info);
+      }
       g_copyResourceEdges.fetch_add(1, std::memory_order_relaxed);
     }
   } catch (...) {
@@ -352,6 +454,38 @@ void HookCopyBufferRegion(void* self, void* dst, uint64_t dstOffset, void* src, 
   } catch (...) {
   }
   original(self, dst, dstOffset, src, srcOffset, bytes);
+}
+
+// CopyTiles carries the data for tiled (64KB swizzled) resources. Nothing else can populate them,
+// so seeing these is what would explain - and let us fix - mip 0 tiles that read back as zeros.
+void HookCopyTiles(void* self, void* tiledResource, const void* startCoordinate,
+                   const void* regionSize, void* buffer, uint64_t bufferOffset, uint32_t flags) {
+  const FnCopyTiles original = g_origCopyTiles;
+  if (original == nullptr) return;
+  try {
+    g_copyTilesCalls.fetch_add(1, std::memory_order_relaxed);
+    const uintptr_t resource = reinterpret_cast<uintptr_t>(tiledResource);
+    const uint32_t index = g_copyTilesLog.fetch_add(1, std::memory_order_relaxed);
+    if (index < 24 || resource == DiagnosticTextureResource()) {
+      uint32_t tiles = 0;
+      uint32_t subresource = 0;
+      if (regionSize != nullptr) {
+        const auto* size = static_cast<const D3D12_TILE_REGION_SIZE*>(regionSize);
+        tiles = size->UseBox != 0 ? size->Width * size->Height * size->Depth : size->NumTiles;
+      }
+      if (startCoordinate != nullptr) {
+        subresource =
+            static_cast<const D3D12_TILED_RESOURCE_COORDINATE*>(startCoordinate)->Subresource;
+      }
+      _MESSAGE("%s: copy tiles resource=0x%llX sub=%u tiles=%u buffer=0x%llX offset=0x%llX flags=0x%X total=%llu",
+               kPluginName, static_cast<unsigned long long>(resource), subresource, tiles,
+               static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(buffer)),
+               static_cast<unsigned long long>(bufferOffset), flags,
+               static_cast<unsigned long long>(g_copyTilesCalls.load()));
+    }
+  } catch (...) {
+  }
+  original(self, tiledResource, startCoordinate, regionSize, buffer, bufferOffset, flags);
 }
 
 }  // namespace
@@ -391,6 +525,7 @@ void ObserveCommandListForTextures(void* commandList) {
 }
 
 void EnsureTextureContentSet() {
+  std::lock_guard lock(g_setMutex);
   const uint32_t known = TextureInventoryCount();
   if (g_setBuiltCount.load(std::memory_order_acquire) == known) return;
 
@@ -548,6 +683,8 @@ void PatchCommandListCopy(void* list) {
             reinterpret_cast<void**>(&g_origCopyResource));
   patchSlot(kVtableCopyBufferRegion, reinterpret_cast<void*>(&HookCopyBufferRegion),
             reinterpret_cast<void**>(&g_origCopyBufferRegion));
+  patchSlot(kVtableCopyTiles, reinterpret_cast<void*>(&HookCopyTiles),
+            reinterpret_cast<void**>(&g_origCopyTiles));
 
   // The renderer binds descriptors per draw on this same list; the probe watches that.
   PatchDescriptorProbe(vtable, d3d12.start, d3d12.end);
@@ -560,28 +697,160 @@ void PatchCommandListCopy(void* list) {
 }
 
 void PatchReservedResource(void* device) {
-  if (device == nullptr || g_origCreateReservedResource != nullptr) return;
+  if (device == nullptr) return;
   void** vtable = nullptr;
   std::memcpy(&vtable, device, sizeof(vtable));
   if (vtable == nullptr) return;
   const ModuleRange d3d12 = FindD3D12Range();
-  void* target = vtable[kVtableCreateReservedResource / sizeof(void*)];
+  if (d3d12.start == 0) return;
+  if (g_origCreateReservedResource == nullptr) {
+    void* target = vtable[kVtableCreateReservedResource / sizeof(void*)];
+    const uintptr_t value = reinterpret_cast<uintptr_t>(target);
+    if (target == nullptr || value < d3d12.start || value >= d3d12.end) return;
+    g_origCreateReservedResource = reinterpret_cast<FnCreateReservedResource>(target);
+    DWORD previous = 0;
+    if (VirtualProtect(&vtable[kVtableCreateReservedResource / sizeof(void*)], sizeof(void*),
+                       PAGE_READWRITE, &previous) == 0) {
+      g_origCreateReservedResource = nullptr;
+      return;
+    }
+    vtable[kVtableCreateReservedResource / sizeof(void*)] =
+        reinterpret_cast<void*>(&HookCreateReservedResource);
+    VirtualProtect(&vtable[kVtableCreateReservedResource / sizeof(void*)], sizeof(void*), previous,
+                   &previous);
+    _MESSAGE("%s: texture content - CreateReservedResource hooked on device at %p", kPluginName,
+             target);
+  }
+  if (g_origCreatePlacedResource == nullptr) {
+    void* target = vtable[kVtableCreatePlacedResource / sizeof(void*)];
+    const uintptr_t value = reinterpret_cast<uintptr_t>(target);
+    if (target == nullptr || value < d3d12.start || value >= d3d12.end) return;
+    g_origCreatePlacedResource = reinterpret_cast<FnCreatePlacedResource>(target);
+    DWORD previous = 0;
+    if (VirtualProtect(&vtable[kVtableCreatePlacedResource / sizeof(void*)], sizeof(void*),
+                       PAGE_READWRITE, &previous) == 0) {
+      g_origCreatePlacedResource = nullptr;
+      return;
+    }
+    vtable[kVtableCreatePlacedResource / sizeof(void*)] =
+        reinterpret_cast<void*>(&HookCreatePlacedResource);
+    VirtualProtect(&vtable[kVtableCreatePlacedResource / sizeof(void*)], sizeof(void*), previous,
+                   &previous);
+    _MESSAGE("%s: texture content - CreatePlacedResource hooked on device at %p", kPluginName,
+             target);
+  }
+}
+
+// ID3D12CommandQueue::UpdateTileMappings. Reserved resources only receive pixels through tiles
+// that have been mapped into a heap, so this is the other half of the residency question: a tile
+// that was never mapped cannot be read back no matter how the copy is done.
+constexpr uintptr_t kVtableCreateCommandQueue = 0x40;
+constexpr uintptr_t kVtableQueueUpdateTileMappings = 0x40;
+
+using FnCreateCommandQueue = long (*)(void* self, const void* desc, const Guid* iid, void** out);
+using FnUpdateTileMappings = void (*)(void* self, void* resource, uint32_t regions,
+                                      const void* startCoords, const void* regionSizes, void* heap,
+                                      uint32_t ranges, const void* rangeFlags,
+                                      const void* heapStartOffsets, const void* rangeTileCounts,
+                                      uint32_t flags);
+
+FnCreateCommandQueue g_origCreateCommandQueue = nullptr;
+FnUpdateTileMappings g_origUpdateTileMappings = nullptr;
+
+void HookUpdateTileMappings(void* self, void* resource, uint32_t regions, const void* startCoords,
+                            const void* regionSizes, void* heap, uint32_t ranges,
+                            const void* rangeFlags, const void* heapStartOffsets,
+                            const void* rangeTileCounts, uint32_t flags) {
+  const FnUpdateTileMappings original = g_origUpdateTileMappings;
+  if (original == nullptr) return;
+  try {
+    if (resource != nullptr && regions != 0 && regionSizes != nullptr) {
+      const auto* sizes = static_cast<const D3D12_TILE_REGION_SIZE*>(regionSizes);
+      const auto* coords = static_cast<const D3D12_TILED_RESOURCE_COORDINATE*>(startCoords);
+      for (uint32_t index = 0; index < regions; ++index) {
+        const uint32_t width = sizes[index].UseBox != 0 ? sizes[index].Width : sizes[index].NumTiles;
+        const uint32_t height = sizes[index].UseBox != 0 ? sizes[index].Height : 1;
+        const uint32_t subresource = coords != nullptr ? coords[index].Subresource : 0;
+        const uint32_t x = coords != nullptr ? coords[index].X : 0;
+        const uint32_t y = coords != nullptr ? coords[index].Y : 0;
+        RecordTiledResourceMapping(reinterpret_cast<uintptr_t>(resource), subresource, x, y, width,
+                                   height, heap != nullptr);
+      }
+    }
+  } catch (...) {
+  }
+  original(self, resource, regions, startCoords, regionSizes, heap, ranges, rangeFlags,
+           heapStartOffsets, rangeTileCounts, flags);
+}
+
+void PatchCommandQueue(void* queue) {
+  if (queue == nullptr || g_origUpdateTileMappings != nullptr) return;
+  void** vtable = nullptr;
+  std::memcpy(&vtable, queue, sizeof(vtable));
+  if (vtable == nullptr) return;
+  const ModuleRange d3d12 = FindD3D12Range();
+  void* target = vtable[kVtableQueueUpdateTileMappings / sizeof(void*)];
   const uintptr_t value = reinterpret_cast<uintptr_t>(target);
   if (target == nullptr || d3d12.start == 0 || value < d3d12.start || value >= d3d12.end) return;
-
-  g_origCreateReservedResource = reinterpret_cast<FnCreateReservedResource>(target);
   DWORD previous = 0;
-  if (VirtualProtect(&vtable[kVtableCreateReservedResource / sizeof(void*)], sizeof(void*),
+  if (VirtualProtect(&vtable[kVtableQueueUpdateTileMappings / sizeof(void*)], sizeof(void*),
                      PAGE_READWRITE, &previous) == 0) {
-    g_origCreateReservedResource = nullptr;
     return;
   }
-  vtable[kVtableCreateReservedResource / sizeof(void*)] =
-      reinterpret_cast<void*>(&HookCreateReservedResource);
-  VirtualProtect(&vtable[kVtableCreateReservedResource / sizeof(void*)], sizeof(void*), previous,
+  g_origUpdateTileMappings = reinterpret_cast<FnUpdateTileMappings>(target);
+  vtable[kVtableQueueUpdateTileMappings / sizeof(void*)] =
+      reinterpret_cast<void*>(&HookUpdateTileMappings);
+  VirtualProtect(&vtable[kVtableQueueUpdateTileMappings / sizeof(void*)], sizeof(void*), previous,
                  &previous);
-  _MESSAGE("%s: texture content - CreateReservedResource hooked on device at %p", kPluginName,
-           target);
+  _MESSAGE("%s: texture content - UpdateTileMappings hooked on queue at %p", kPluginName, target);
+}
+
+long HookCreateCommandQueue(void* self, const void* desc, const Guid* iid, void** out) {
+  const FnCreateCommandQueue original = g_origCreateCommandQueue;
+  if (original == nullptr) return -1;
+  const long result = original(self, desc, iid, out);
+  if (result >= 0 && out != nullptr && *out != nullptr) PatchCommandQueue(*out);
+  return result;
+}
+
+void PatchCommandListCreation(void* device) {
+  if (device == nullptr || g_origCreateCommandList != nullptr) return;
+  void** vtable = nullptr;
+  std::memcpy(&vtable, device, sizeof(vtable));
+  if (vtable == nullptr) return;
+  const ModuleRange d3d12 = FindD3D12Range();
+  void* target = vtable[kVtableCreateCommandList / sizeof(void*)];
+  const uintptr_t value = reinterpret_cast<uintptr_t>(target);
+  if (target == nullptr || d3d12.start == 0 || value < d3d12.start || value >= d3d12.end) return;
+  g_origCreateCommandList = reinterpret_cast<FnCreateCommandList>(target);
+  DWORD previous = 0;
+  if (VirtualProtect(&vtable[kVtableCreateCommandList / sizeof(void*)], sizeof(void*),
+                     PAGE_READWRITE, &previous) == 0) {
+    g_origCreateCommandList = nullptr;
+    return;
+  }
+  vtable[kVtableCreateCommandList / sizeof(void*)] = reinterpret_cast<void*>(&HookCreateCommandList);
+  VirtualProtect(&vtable[kVtableCreateCommandList / sizeof(void*)], sizeof(void*), previous,
+                 &previous);
+  _MESSAGE("%s: texture content - CreateCommandList hooked on device at %p", kPluginName, target);
+
+  if (g_origCreateCommandQueue == nullptr) {
+    void* queueTarget = vtable[kVtableCreateCommandQueue / sizeof(void*)];
+    const uintptr_t queueValue = reinterpret_cast<uintptr_t>(queueTarget);
+    if (queueTarget != nullptr && queueValue >= d3d12.start && queueValue < d3d12.end) {
+      DWORD old = 0;
+      if (VirtualProtect(&vtable[kVtableCreateCommandQueue / sizeof(void*)], sizeof(void*),
+                         PAGE_READWRITE, &old) != 0) {
+        g_origCreateCommandQueue = reinterpret_cast<FnCreateCommandQueue>(queueTarget);
+        vtable[kVtableCreateCommandQueue / sizeof(void*)] =
+            reinterpret_cast<void*>(&HookCreateCommandQueue);
+        VirtualProtect(&vtable[kVtableCreateCommandQueue / sizeof(void*)], sizeof(void*), old,
+                       &old);
+        _MESSAGE("%s: texture content - CreateCommandQueue hooked on device at %p", kPluginName,
+                 queueTarget);
+      }
+    }
+  }
 }
 
 constexpr uintptr_t kVtableGetDescriptorHandleIncrementSize = 0x78;
@@ -1201,6 +1470,11 @@ void HashUploadHeapTextures() {
 }
 
 }  // namespace
+
+void InstallResourceConstructorHooks(ID3D12Device* device) {
+  PatchReservedResource(device);
+  PatchCommandListCreation(device);
+}
 
 bool D3D12DeviceHookLive() {
   return g_deviceHooked.load(std::memory_order_acquire) && g_origCreateDevice != nullptr;

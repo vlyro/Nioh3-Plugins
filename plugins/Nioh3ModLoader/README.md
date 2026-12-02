@@ -190,9 +190,11 @@ filename = textures\0xC671A7F1.dds
 
 ## 构建与测试
 
+当前测试只构建 `Nioh3ModLoader` 和它的配置测试，不生成 `MeshTokenProbe.dll`，避免与旧探针同时加载。
+
 ```bash
 cmake -S . -B build
-cmake --build build --config Release --target Nioh3ModLoaderConfigTests Nioh3ModLoader MeshTokenProbe -- -m:4 -v:m
+cmake --build build --config Release --target Nioh3ModLoaderConfigTests Nioh3ModLoader -- -m:4 -v:m
 ./build/bin/Release/Nioh3ModLoaderConfigTests.exe
 ```
 

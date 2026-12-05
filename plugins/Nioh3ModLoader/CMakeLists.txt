@@ -1,10 +1,9 @@
 get_filename_component(PROJECT_NAME ${CMAKE_CURRENT_SOURCE_DIR} NAME)
 project(${PROJECT_NAME})
 
-set(PROBE_DIR ${CMAKE_SOURCE_DIR}/plugins/MeshTokenProbe)
-file(GLOB PROBE_SOURCES CONFIGURE_DEPENDS
-    "${PROBE_DIR}/src/*.cpp"
-    "${PROBE_DIR}/include/*.h"
+file(GLOB CORE_SOURCES CONFIGURE_DEPENDS
+    "core/src/*.cpp"
+    "core/include/*.h"
 )
 file(GLOB_RECURSE LOADER_SOURCES CONFIGURE_DEPENDS
     "src/*.cpp"
@@ -14,7 +13,7 @@ file(GLOB_RECURSE LOADER_SOURCES CONFIGURE_DEPENDS
 configure_plugin_project(${PROJECT_NAME})
 target_sources(${PROJECT_NAME} PRIVATE
     main.cpp
-    ${PROBE_SOURCES}
+    ${CORE_SOURCES}
     ${LOADER_SOURCES}
 )
 
@@ -23,8 +22,8 @@ target_include_directories(${PROJECT_NAME} PRIVATE
     ${CMAKE_SOURCE_DIR}/common/include/common
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/include
-    ${PROBE_DIR}/src
-    ${PROBE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/core/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/core/include
 )
 
 target_compile_definitions(${PROJECT_NAME} PRIVATE
@@ -45,25 +44,19 @@ endif()
 target_compile_features(${PROJECT_NAME} PUBLIC cxx_std_23)
 
 add_executable(${PROJECT_NAME}ConfigTests
-    tests/migoto_parser_tests.cpp
+    tests/tests_main.cpp
     tests/draw_selection_tests.cpp
-    src/migoto_parser.cpp
-    src/dds_export.cpp
     src/draw_selection.cpp
-    src/model_identity.cpp
-    src/model_texture_map.cpp
-    ${PROBE_DIR}/src/g1t_texture.cpp
+    core/src/config.cpp
 )
 target_include_directories(${PROJECT_NAME}ConfigTests PRIVATE
     ${CMAKE_SOURCE_DIR}/common/include
     ${CMAKE_CURRENT_SOURCE_DIR}/include
-    ${PROBE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/core/include
 )
 target_compile_features(${PROJECT_NAME}ConfigTests PRIVATE cxx_std_23)
 target_link_libraries(${PROJECT_NAME}ConfigTests PRIVATE
     common_lib
-    nlohmann_json::nlohmann_json
-    ZLIB::ZLIB
 )
 if(MSVC)
     target_compile_options(${PROJECT_NAME}ConfigTests PRIVATE /EHsc)

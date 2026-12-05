@@ -16,7 +16,7 @@ ULONGLONG g_lastUpdate = 0;
 
 // Most recent texture readback, so a short fall in mip 0 coverage is visible while playing instead
 // of only in the log.
-std::atomic<uint32_t> g_coverageHash{0};
+std::atomic<uint64_t> g_coverageHash{0};
 std::atomic<uint32_t> g_coverageMissing{0};
 std::atomic<uint32_t> g_coverageTotal{0};
 ULONGLONG g_coverageStamp = 0;
@@ -32,7 +32,7 @@ LRESULT CALLBACK OverlayProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
       GetClientRect(window, &client);
       FillRect(device, &client, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
       SetBkMode(device, TRANSPARENT);
-      SetTextColor(device, IsSelectedDrawHidden() ? RGB(255, 100, 100) : RGB(255, 230, 120));
+      SetTextColor(device, RGB(255, 230, 120));
       SelectObject(device, g_font);
       DrawTextW(device, g_text.c_str(), static_cast<int>(g_text.size()), &client,
                 DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
@@ -49,54 +49,39 @@ LRESULT CALLBACK OverlayProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
 std::wstring CurrentText() {
   SelectedDraw draw;
   if (!GetSelectedDraw(draw)) return L"Nioh3 ModLoader | no valid selection";
-  wchar_t text[768] = {};
-  if (draw.modelHash != 0) {
-    std::swprintf(text, sizeof(text) / sizeof(text[0]),
-                  L"Nioh3 ModLoader %ls [%ls] %u/%u x%u\nModel 0x%08X | row %u | part %u/%u | draws %u\ncount %u  start %u  stride %u  | skip %llu\nF7/F8 switch   F6 hide/show   F12 export",
-                  IsG1mSelectionMode() ? L"G1M" : L"VB",
-                  IsSelectionFlashActive() ? L"FLASH" : IsSelectedDrawHidden() ? L"HIDDEN" : L"VISIBLE",
-                  draw.selectionPosition, draw.selectionCount, GetSelectedBatchSize(), draw.modelHash,
-                  draw.rowIndex, draw.modelPart + 1, draw.modelPartCount, draw.groupDrawCount,
-                  draw.count, draw.start, draw.stride,
-                  static_cast<unsigned long long>(GetSelectedSkipCount()));
-  } else {
-    std::swprintf(text, sizeof(text) / sizeof(text[0]),
-                  L"Nioh3 ModLoader %ls [%ls] %u/%u x%u\nUnmatched draw %u | hits %llu\ncount %u  start %u  stride %u  | skip %llu\nF7/F8 switch   F6 hide/show   F12 export",
-                  IsG1mSelectionMode() ? L"G1M" : L"VB",
-                  IsSelectionFlashActive() ? L"FLASH" : IsSelectedDrawHidden() ? L"HIDDEN" : L"VISIBLE",
-                  draw.selectionPosition, draw.selectionCount, GetSelectedBatchSize(), draw.rowIndex,
-                  static_cast<unsigned long long>(draw.hits), draw.count, draw.start, draw.stride,
-                  static_cast<unsigned long long>(GetSelectedSkipCount()));
-  }
+  wchar_t text[512] = {};
+  std::swprintf(text, sizeof(text) / sizeof(text[0]),
+                L"Nioh3 ModLoader %ls  %u/%u x%u\nrow %u | hits %llu\ncount %u  start %u  stride %u\nF5 batch   F6 hide/show   F7/F8 switch   F12 export",
+                IsSelectionFlashActive()
+                    ? L"[FLASH]"
+                    : (IsSelectedDrawHidden() ? L"[HIDDEN]" : L"[VISIBLE]"), draw.selectionPosition + 1,
+                draw.selectionCount, GetSelectedBatchSize(), draw.rowIndex,
+                static_cast<unsigned long long>(draw.hits), draw.count, draw.start, draw.stride);
+  std::wstring combined = text;
   const uint32_t missing = g_coverageMissing.load(std::memory_order_relaxed);
   const uint32_t total = g_coverageTotal.load(std::memory_order_relaxed);
   if (total != 0) {
-    const uint32_t hash = g_coverageHash.load(std::memory_order_relaxed);
-    const bool recent = GetTickCount64() - g_coverageStamp < 20000;
-    std::wstring combined = text;
+    const uint64_t hash = g_coverageHash.load(std::memory_order_relaxed);
     wchar_t coverage[192] = {};
     if (missing == 0) {
       std::swprintf(coverage, sizeof(coverage) / sizeof(coverage[0]),
-                    L"tex 0x%08X  %u/%u tiles  OK", hash, total, total);
-      combined += L"\n";
-      combined += coverage;
+                    L"tex 0x%016llX  %u/%u tiles  OK",
+                    static_cast<unsigned long long>(hash), total, total);
     } else {
       std::swprintf(coverage, sizeof(coverage) / sizeof(coverage[0]),
-                    L"tex 0x%08X  %u/%u tiles  INCOMPLETE: %u unmapped%ls",
-                    hash, total - missing, total, missing, recent ? L"" : L" (old)");
-      combined += L"\n";
-      combined += coverage;
-      combined += L"\nre-export with the item close-up / at the main menu for full mip0";
+                    L"tex 0x%016llX  %u/%u tiles  INCOMPLETE: %u unmapped",
+                    static_cast<unsigned long long>(hash), total - missing, total, missing);
     }
-    return combined;
+    combined += L"\n";
+    combined += coverage;
   }
-  return text;
+  return combined;
 }
 
 }  // namespace
 
-void SetTextureCoverageReport(uint32_t assetHash, uint32_t missingTiles, uint32_t totalTiles) {
-  g_coverageHash.store(assetHash, std::memory_order_relaxed);
+void SetTextureCoverageReport(uint64_t resource, uint32_t missingTiles, uint32_t totalTiles) {
+  g_coverageHash.store(resource, std::memory_order_relaxed);
   g_coverageMissing.store(missingTiles, std::memory_order_relaxed);
   g_coverageTotal.store(totalTiles, std::memory_order_relaxed);
   g_coverageStamp = GetTickCount64();

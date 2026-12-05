@@ -12,29 +12,22 @@ struct SelectedDraw {
   uintptr_t ib = 0;
   uintptr_t vb[kStreamSlots] = {};
   uint64_t hits = 0;
-  uint32_t modelHash = 0;
-  uint32_t modelPart = 0;
-  uint32_t modelPartCount = 0;
-  uint32_t groupDrawCount = 0;
   uint32_t selectionPosition = 0;
   uint32_t selectionCount = 0;
 };
 
 void SelectNextDraw();
 void SelectPreviousDraw();
-void ToggleSelectionMode();
-bool IsG1mSelectionMode();
 void CycleSelectionBatchSize();
-void UpdateSelectionFlash();
 void ToggleSelectedDraw();
+void UpdateSelectionFlash();
 void ClearDrawSelection();
 bool HasSelectedDraw();
 bool IsSelectedDrawHidden();
 bool IsSelectionFlashActive();
 uint32_t GetSelectedBatchSize();
-uint64_t GetSelectedSkipCount();
-uint32_t GetSelectedModelHash();
 bool GetSelectedDraw(SelectedDraw& draw);
-void LogSelectedDraw();
 
+// Called on the replay thread from the draw token: zeroes the index count of every draw
+// in the selected batch while it is hidden.
 bool SkipSelectedDraw(const DrawSample& sample, uint32_t count, uint32_t start, uint32_t* payload);

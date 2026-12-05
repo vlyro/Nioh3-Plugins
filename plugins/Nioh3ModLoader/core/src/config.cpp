@@ -1,0 +1,80 @@
+#include "config.h"
+
+#include <algorithm>
+#include <cstring>
+#include <string>
+#include <string_view>
+
+Config g_config;
+char g_iniPath[MAX_PATH] = {};
+
+namespace {
+
+constexpr const char* kSection = NIOH3_CONFIG_SECTION;
+
+std::string Trim(std::string text) {
+  while (!text.empty() && (text.front() == ' ' || text.front() == '\t')) text.erase(0, 1);
+  while (!text.empty() && (text.back() == ' ' || text.back() == '\t')) text.pop_back();
+  return text;
+}
+
+}  // namespace
+
+int ParseHotkey(std::string_view text) {
+  std::string key;
+  for (const char raw : text) {
+    const auto ch = static_cast<unsigned char>(raw);
+    if (ch == ' ' || ch == '\t') continue;
+    key.push_back(static_cast<char>(ch >= 'a' && ch <= 'z' ? ch - 0x20 : ch));
+  }
+  if (key.size() >= 2 && key[0] == 'F') {
+    try {
+      const int number = std::stoi(key.substr(1));
+      if (number >= 1 && number <= 24) return VK_F1 + number - 1;
+    } catch (...) {
+    }
+  }
+  return 0;
+}
+
+void LoadConfig(const char* pluginsDirectory) {
+  const std::string directory = pluginsDirectory != nullptr && pluginsDirectory[0] != '\0'
+                                    ? std::string(pluginsDirectory)
+                                    : std::string(".");
+  const std::string ini = directory + "\\" + kPluginName + ".ini";
+  std::strncpy(g_iniPath, ini.c_str(), sizeof(g_iniPath) - 1);
+
+  g_config.enabled = GetPrivateProfileIntA(kSection, "Enabled", 1, g_iniPath) != 0;
+  char value[64] = {};
+  GetPrivateProfileStringA(kSection, "Hotkey", "F9", value, sizeof(value), g_iniPath);
+  const int hotkey = ParseHotkey(Trim(value));
+  if (hotkey != 0) g_config.hotkey = hotkey;
+  GetPrivateProfileStringA(kSection, "ExportHotkey", "F12", value, sizeof(value), g_iniPath);
+  const int exportHotkey = ParseHotkey(Trim(value));
+  if (exportHotkey != 0) g_config.exportHotkey = exportHotkey;
+  GetPrivateProfileStringA(kSection, "SelectPreviousHotkey", "F7", value, sizeof(value),
+                           g_iniPath);
+  const int previous = ParseHotkey(Trim(value));
+  if (previous != 0) g_config.selectPreviousHotkey = previous;
+  GetPrivateProfileStringA(kSection, "SelectNextHotkey", "F8", value, sizeof(value), g_iniPath);
+  const int next = ParseHotkey(Trim(value));
+  if (next != 0) g_config.selectNextHotkey = next;
+  GetPrivateProfileStringA(kSection, "CycleBatchHotkey", "F5", value, sizeof(value), g_iniPath);
+  const int cycleBatch = ParseHotkey(Trim(value));
+  if (cycleBatch != 0) g_config.cycleBatchHotkey = cycleBatch;
+  GetPrivateProfileStringA(kSection, "ToggleSelectedHotkey", "F6", value, sizeof(value), g_iniPath);
+  const int toggleSelected = ParseHotkey(Trim(value));
+  if (toggleSelected != 0) g_config.toggleSelectedHotkey = toggleSelected;
+  g_config.probeIndexed = GetPrivateProfileIntA(kSection, "ProbeIndexed", 1, g_iniPath) != 0;
+  g_config.probeNonIndexed =
+      GetPrivateProfileIntA(kSection, "ProbeNonIndexed", 0, g_iniPath) != 0;
+  g_config.minCount = static_cast<uint32_t>(
+      std::max<int>(0, GetPrivateProfileIntA(kSection, "MinCount", 64, g_iniPath)));
+
+  g_config.applyGeometry = GetPrivateProfileIntA(kSection, "ApplyGeometry", 1, g_iniPath) != 0;
+  g_config.applyTextures = GetPrivateProfileIntA(kSection, "ApplyTextures", 1, g_iniPath) != 0;
+
+  _MESSAGE("%s: config %s | F9=%d F12=%d F7=%d F8=%d F5=%d F6=%d", kPluginName, g_iniPath,
+           g_config.hotkey, g_config.exportHotkey, g_config.selectPreviousHotkey,
+           g_config.selectNextHotkey, g_config.cycleBatchHotkey, g_config.toggleSelectedHotkey);
+}

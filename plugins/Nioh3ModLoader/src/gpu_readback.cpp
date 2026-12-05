@@ -6,7 +6,6 @@
 #include <limits>
 
 #include "d3d12_texture.h"
-#include "runtime_texture.h"
 #include "selection_overlay.h"
 #include "texture_upload_cache.h"
 
@@ -819,7 +818,7 @@ bool GpuReadback::ReadTextureOnce(uintptr_t resourceAddress, DdsImage& image, st
       const uint32_t tileColumnsWide = (std::max)(1u, 1024u / blockBytes);
       const uint32_t coverageGridX = (columns + tileColumnsWide - 1) / tileColumnsWide;
       const uint32_t coverageGridY = (rows + 63) / 64;
-      SetTextureCoverageReport(FindRuntimeTextureHashByResource(resourceAddress), linearZero,
+      SetTextureCoverageReport(resourceAddress, linearZero,
                                coverageGridX * coverageGridY);
       std::vector<uint8_t> tiled;
       std::string tiledError;

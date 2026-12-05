@@ -46,7 +46,9 @@ target_compile_features(${PROJECT_NAME} PUBLIC cxx_std_23)
 add_executable(${PROJECT_NAME}ConfigTests
     tests/tests_main.cpp
     tests/draw_selection_tests.cpp
+    tests/dds_export_coverage_tests.cpp
     src/draw_selection.cpp
+    src/dds_export.cpp
     core/src/config.cpp
 )
 target_include_directories(${PROJECT_NAME}ConfigTests PRIVATE

@@ -56,6 +56,37 @@ bool Fail(std::string& error, const std::string& message) {
 
 }  // namespace
 
+void DdsExportCoverage::Add(uint64_t textureResource, const DdsImage& image) {
+  if (image.mip0TileCount == 0) return;
+  resource = textureResource;
+  totalTiles = image.mip0TileCount;
+  if (image.zeroMip0Tiles == 0) return;
+  zeroResource = textureResource;
+  zeroTiles = image.zeroMip0Tiles;
+  zeroTotalTiles = image.mip0TileCount;
+}
+
+void DdsExportCoverage::Fail() {
+  ++issues;
+}
+
+void DdsExportCoverage::OverlayReport(uint64_t& textureResource, uint32_t& zeroMip0Tiles,
+                                      uint32_t& tileCount, bool& failed) const {
+  textureResource = 0;
+  zeroMip0Tiles = 0;
+  tileCount = 0;
+  failed = issues != 0;
+  if (failed) return;
+  if (zeroResource != 0) {
+    textureResource = zeroResource;
+    zeroMip0Tiles = zeroTiles;
+    tileCount = zeroTotalTiles;
+  } else if (totalTiles != 0) {
+    textureResource = resource;
+    tileCount = totalTiles;
+  }
+}
+
 uint32_t DdsFormatFromResource(uint32_t format) {
   switch (static_cast<DXGI_FORMAT>(format)) {
     case DXGI_FORMAT_BC1_TYPELESS:

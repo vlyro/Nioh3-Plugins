@@ -19,11 +19,12 @@ ULONGLONG g_lastUpdate = 0;
 uint32_t g_matchRow = UINT32_MAX;
 std::string g_matchText;
 
-// Most recent texture readback, so a short fall in mip 0 coverage is visible while playing instead
-// of only in the log.
+// Aggregate result of the most recent export, so one texture's report cannot be hidden by a
+// later one.
 std::atomic<uint64_t> g_coverageHash{0};
-std::atomic<uint32_t> g_coverageMissing{0};
+std::atomic<uint32_t> g_coverageZeroTiles{0};
 std::atomic<uint32_t> g_coverageTotal{0};
+std::atomic<bool> g_coverageFailed{false};
 ULONGLONG g_coverageStamp = 0;
 
 LRESULT CALLBACK OverlayProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -58,13 +59,16 @@ std::wstring CurrentText() {
     g_matchRow = draw.rowIndex;
     if (!BuildSelectedDrawMatch(g_matchText)) g_matchText.clear();
   }
-  const uint32_t missing = g_coverageMissing.load(std::memory_order_relaxed);
+  const uint32_t zeroTiles = g_coverageZeroTiles.load(std::memory_order_relaxed);
   const uint32_t total = g_coverageTotal.load(std::memory_order_relaxed);
+  const bool exportFailed = g_coverageFailed.load(std::memory_order_relaxed);
   const wchar_t* status = IsSelectionFlashActive()
                               ? L"[FLASH]"
                               : (IsSelectedDrawHidden()
                                      ? L"[HIDDEN]"
-                                     : (missing != 0 ? L"[INCOMPLETE]" : L"[VISIBLE]"));
+                                     : (exportFailed ? L"[INCOMPLETE]"
+                                                     : (zeroTiles != 0 ? L"[ZERO TILES]"
+                                                                       : L"[VISIBLE]")));
   wchar_t text[512] = {};
   std::swprintf(text, sizeof(text) / sizeof(text[0]),
                 L"Nioh3 ModLoader %ls  %u/%u x%u\nrow %u | hits %llu\ncount %u  start %u  stride %u\nF5 batch  F6 hide  F7/F8 switch  F10 copy match  F12 export",
@@ -81,14 +85,14 @@ std::wstring CurrentText() {
   if (total != 0) {
     const uint64_t hash = g_coverageHash.load(std::memory_order_relaxed);
     wchar_t coverage[192] = {};
-    if (missing == 0) {
+    if (zeroTiles == 0) {
       std::swprintf(coverage, sizeof(coverage) / sizeof(coverage[0]),
                     L"tex 0x%016llX  %u/%u tiles  OK",
                     static_cast<unsigned long long>(hash), total, total);
     } else {
       std::swprintf(coverage, sizeof(coverage) / sizeof(coverage[0]),
-                    L"tex 0x%016llX  %u/%u tiles  INCOMPLETE: %u unmapped",
-                    static_cast<unsigned long long>(hash), total - missing, total, missing);
+                    L"tex 0x%016llX  %u/%u non-zero  ZERO TILES: %u (unverified)",
+                    static_cast<unsigned long long>(hash), total - zeroTiles, total, zeroTiles);
     }
     combined += L"\n";
     combined += coverage;
@@ -98,10 +102,20 @@ std::wstring CurrentText() {
 
 }  // namespace
 
-void SetTextureCoverageReport(uint64_t resource, uint32_t missingTiles, uint32_t totalTiles) {
+void ResetTextureCoverageReport() {
+  g_coverageHash.store(0, std::memory_order_relaxed);
+  g_coverageZeroTiles.store(0, std::memory_order_relaxed);
+  g_coverageTotal.store(0, std::memory_order_relaxed);
+  g_coverageFailed.store(false, std::memory_order_relaxed);
+  g_coverageStamp = 0;
+}
+
+void SetTextureCoverageReport(uint64_t resource, uint32_t zeroTiles, uint32_t totalTiles,
+                              bool failed) {
   g_coverageHash.store(resource, std::memory_order_relaxed);
-  g_coverageMissing.store(missingTiles, std::memory_order_relaxed);
+  g_coverageZeroTiles.store(zeroTiles, std::memory_order_relaxed);
   g_coverageTotal.store(totalTiles, std::memory_order_relaxed);
+  g_coverageFailed.store(failed, std::memory_order_relaxed);
   g_coverageStamp = GetTickCount64();
 }
 

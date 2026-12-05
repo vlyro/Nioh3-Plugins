@@ -6,7 +6,6 @@
 #include <limits>
 
 #include "d3d12_texture.h"
-#include "selection_overlay.h"
 #include "texture_upload_cache.h"
 
 namespace {
@@ -714,6 +713,8 @@ bool GpuReadback::ProbeMip0Tiles(uintptr_t resourceAddress, uint32_t blockBytes,
 
 bool GpuReadback::ReadTextureOnce(uintptr_t resourceAddress, DdsImage& image, std::string& error) {
   image.pixels.clear();
+  image.zeroMip0Tiles = 0;
+  image.mip0TileCount = 0;
   error.clear();
   auto* resource = reinterpret_cast<ID3D12Resource*>(resourceAddress);
   if (resource == nullptr || state_ == nullptr || state_->device == nullptr) {
@@ -814,14 +815,10 @@ bool GpuReadback::ReadTextureOnce(uintptr_t resourceAddress, DdsImage& image, st
       const uint32_t rows = ((std::max)(1u, desc.Height) + 3) / 4;
       const uint64_t mipBytes = static_cast<uint64_t>(columns) * blockBytes * rows;
       const uint32_t linearZero = CountZeroTiles(image.pixels.data(), columns, rows, blockBytes);
-      // Surface the coverage on screen as well: the log line is easy to miss while playing, and a
-      // DDS that is short a few mip0 tiles is exactly what a modder must not ship.
       const uint32_t tileColumnsWide = (std::max)(1u, 1024u / blockBytes);
       const uint32_t coverageGridX = (columns + tileColumnsWide - 1) / tileColumnsWide;
       const uint32_t coverageGridY = (rows + 63) / 64;
       coverageTotal = coverageGridX * coverageGridY;
-      SetTextureCoverageReport(resourceAddress, linearZero,
-                               coverageGridX * coverageGridY);
       std::vector<uint8_t> tiled;
       std::string tiledError;
       // Only pay for the second submission when the first read actually lost something.
@@ -962,12 +959,6 @@ bool GpuReadback::ReadTextureOnce(uintptr_t resourceAddress, DdsImage& image, st
     _MESSAGE("%s: restored %u tile(s) from captured upload bytes; %u empty tile(s) remain",
              kPluginName, restored.restoredTiles, restored.emptyTiles);
   }
-  // The linear-copy zero-tile count misses partial holes, so after the upload cache has done its
-  // best, any remaining empty tile means the DDS is not complete and the HUD title must say so.
-  if (coverageTotal != 0 && restored.emptyTiles != 0) {
-    const uint32_t missing = (std::min)(restored.emptyTiles, coverageTotal);
-    SetTextureCoverageReport(resourceAddress, missing, coverageTotal);
-  }
   for (uint32_t depth = 0; depth < 3; ++depth) {
     const uintptr_t sourceResource = FindTextureUploadSource(resourceAddress, 0);
     if (sourceResource == 0) break;
@@ -987,6 +978,13 @@ bool GpuReadback::ReadTextureOnce(uintptr_t resourceAddress, DdsImage& image, st
              static_cast<unsigned long long>(sourceResource),
              static_cast<unsigned long long>(resourceAddress), merged);
     reinterpret_cast<ID3D12Resource*>(sourceResource)->Release();
+  }
+  if (coverageTotal != 0) {
+    const uint32_t blockBytes = BlockByteCount(image.format);
+    const uint32_t columns = (image.width + 3) / 4;
+    const uint32_t rows = (image.height + 3) / 4;
+    image.zeroMip0Tiles = CountZeroTiles(image.pixels.data(), columns, rows, blockBytes);
+    image.mip0TileCount = coverageTotal;
   }
   return true;
 }
@@ -1015,6 +1013,8 @@ bool GpuReadback::ReadTexture(uintptr_t resourceAddress, DdsImage& image, std::s
                       candidate.height == previous.height && candidate.mips == previous.mips &&
                       candidate.arraySize == previous.arraySize &&
                       candidate.format == previous.format && candidate.cube == previous.cube &&
+                      candidate.zeroMip0Tiles == previous.zeroMip0Tiles &&
+                      candidate.mip0TileCount == previous.mip0TileCount &&
                       candidate.pixels == previous.pixels;
     if (same) {
       image = std::move(candidate);

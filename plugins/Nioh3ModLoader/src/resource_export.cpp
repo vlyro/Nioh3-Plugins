@@ -18,6 +18,7 @@
 #include "gpu_readback.h"
 #include "plugin.h"
 #include "root_signature_capture.h"
+#include "selection_overlay.h"
 
 namespace {
 
@@ -123,14 +124,17 @@ bool ReadViewBuffer(GpuReadback& reader, uintptr_t view, bool vertex, uint64_t r
   return reader.ReadBuffer(resourceAddress, offset, size, data, error);
 }
 
-void ExportBoundTextures(const std::filesystem::path& directory,
-                         const std::vector<DrawBoundTexture>& textures,
-                         std::vector<ExportedTextureBinding>& bindings) {
+uint32_t ExportBoundTextures(const std::filesystem::path& directory,
+                             const std::vector<DrawBoundTexture>& textures,
+                             std::vector<ExportedTextureBinding>& bindings) {
+  ResetTextureCoverageReport();
+  DdsExportCoverage coverage;
   GpuReadback reader;
   std::string error;
   if (!reader.Initialize(error)) {
     _MESSAGE("%s: texture readback unavailable: %s", kPluginName, error.c_str());
-    return;
+    SetTextureCoverageReport(0, 0, 0, true);
+    return 1;
   }
   std::unordered_map<uintptr_t, std::string> nameByResource;
   std::unordered_map<uintptr_t, DdsImage> images;
@@ -144,14 +148,37 @@ void ExportBoundTextures(const std::filesystem::path& directory,
                     texture.shaderRegister, texture.registerSpace,
                     static_cast<unsigned long long>(texture.resource));
       filename = name;
+      auto* resource = reinterpret_cast<ID3D12Resource*>(texture.resource);
+      const D3D12_RESOURCE_DESC desc = resource->GetDesc();
+      if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+        _MESSAGE("%s: texture export skipped ps=t%u: resource is not a 2D texture", kPluginName,
+                 texture.shaderRegister);
+        continue;
+      }
+      const bool auxiliary = desc.MipLevels == 1 && desc.DepthOrArraySize == 1 &&
+                             desc.Width * desc.Height <= 16;
       DdsImage image;
       std::string readError;
       if (!reader.ReadTexture(texture.resource, image, readError)) {
-        _MESSAGE("%s: texture readback failed ps=t%u: %s", kPluginName, texture.shaderRegister,
-                 readError.c_str());
+        if (auxiliary) {
+          _MESSAGE("%s: dynamic auxiliary texture skipped ps=t%u: %s", kPluginName,
+                   texture.shaderRegister, readError.c_str());
+        } else {
+          coverage.Fail();
+          _MESSAGE("%s: texture readback failed ps=t%u: %s", kPluginName, texture.shaderRegister,
+                   readError.c_str());
+        }
         continue;
       }
+      coverage.Add(texture.resource, image);
+      if (image.zeroMip0Tiles != 0) {
+        _MESSAGE("%s: texture ZERO TILES ps=t%u space=%u: %u/%u mip0 tile(s) are zero; "
+                 "source completeness is unverified",
+                 kPluginName, texture.shaderRegister, texture.registerSpace,
+                 image.zeroMip0Tiles, image.mip0TileCount);
+      }
       if (!WriteDdsFile(directory / filename, image, readError)) {
+        coverage.Fail();
         _MESSAGE("%s: DDS write failed %s: %s", kPluginName, filename.c_str(), readError.c_str());
         continue;
       }
@@ -190,6 +217,15 @@ void ExportBoundTextures(const std::filesystem::path& directory,
              kPluginName, binding.shaderRegister, binding.registerSpace, binding.width,
              binding.height, binding.format, binding.mips, binding.arraySize, filename.c_str());
   }
+  uint64_t reportResource = 0;
+  uint32_t reportZeroTiles = 0;
+  uint32_t reportTotal = 0;
+  bool reportFailed = false;
+  coverage.OverlayReport(reportResource, reportZeroTiles, reportTotal, reportFailed);
+  if (reportFailed || reportZeroTiles != 0 || reportTotal != 0) {
+    SetTextureCoverageReport(reportResource, reportZeroTiles, reportTotal, reportFailed);
+  }
+  return coverage.issues;
 }
 
 }  // namespace
@@ -317,7 +353,7 @@ void ExportSelectedDraw() {
     return;
   }
   std::vector<ExportedTextureBinding> bindings;
-  ExportBoundTextures(directory, textures, bindings);
+  const uint32_t textureIssues = ExportBoundTextures(directory, textures, bindings);
 
   // The same geometry row is drawn by the depth, shadow and main passes; keep the pass that
   // bound the most textures and record its pixel shader hash so F9 can tell them apart.
@@ -397,6 +433,10 @@ void ExportSelectedDraw() {
   if (!identified) {
     _MESSAGE("%s: selected export signature is not stable (%s); package is disabled",
              kPluginName, stabilityError.c_str());
+  } else if (textureIssues != 0) {
+    _MESSAGE("%s: selected export INCOMPLETE: texture-issues=%u; "
+             "package remains enabled for modder review -> %s",
+             kPluginName, textureIssues, directory.string().c_str());
   } else {
     _MESSAGE("%s: selected export finished: count=%u start=%u stride=%u vb=%zu ib=%zu "
              "textures=%zu -> %s",

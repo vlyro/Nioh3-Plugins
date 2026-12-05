@@ -38,7 +38,7 @@ ApplyTextures=1
 - **F6**：停止闪烁，并隐藏/恢复当前批量（隐藏时 draw 的索引数被置 0，只影响当前帧）。
 - **F7 / F8**：每次向前 / 向后移动一个候选 draw；按住每秒切换一次。
 - **F9**：重新扫描 `mods`，上传 VB/IB 和 DDS，并清除当前点选。
-- **F12**：导出当前点选的 draw。没有点选时不会导出。
+- **F12**：导出当前点选的 draw。没有点选时不会导出。mip0 出现全零 tile 时，HUD 显示 `ZERO TILES (unverified)`，只提示全零事实，不据此断定原始像素缺失；普通 2D 贴图读回失败或 DDS 写入失败才显示 `INCOMPLETE`。非 2D buffer 和持续变化的小辅助纹理会跳过，不计为导出失败。几何签名稳定时包内 `mod.ini` 保持 `Enabled = 1`，由 modder 判断是否使用；只有几何签名不稳定才设为 `0`。文件会保留用于检查，需要完整贴图时可换到近景、等待流式加载完成后重新导出。`stable texture readback` 只表示读回稳定，不代表内容完整。
 
 日志：`logs/Nioh3ModLoader.log`。
 

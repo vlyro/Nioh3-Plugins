@@ -11,6 +11,7 @@ struct Config {
   int selectNextHotkey = VK_F8;     // next candidate draw
   int cycleBatchHotkey = VK_F5;     // batch 1 / 10 / 25
   int toggleSelectedHotkey = VK_F6; // hide / show the selected batch
+  int copyMatchHotkey = VK_F10;     // copy the selected draw's match string
   bool probeIndexed = true;
   bool probeNonIndexed = false;
   uint32_t minCount = 64;  // ignore UI quads and other tiny draws

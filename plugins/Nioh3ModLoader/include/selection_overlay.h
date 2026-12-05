@@ -4,6 +4,7 @@
 
 void InitializeSelectionOverlay();
 void UpdateSelectionOverlay();
+void CopySelectedMatchToClipboard();
 
 // Result of the most recent texture readback, shown under the selection overlay. missingTiles is
 // mip 0's all-zero 64KB tile count: the engine only maps the tiles it needs, and an unmapped tile

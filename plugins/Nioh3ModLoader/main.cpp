@@ -39,6 +39,7 @@ void WorkerThread() {
     bool nextWasDown = false;
     bool batchWasDown = false;
     bool hideWasDown = false;
+    bool copyMatchWasDown = false;
     constexpr ULONGLONG kHoldDelayMs = 450;
 constexpr ULONGLONG kHoldRepeatMs = 150;
 ULONGLONG previousRepeatAt = 0;
@@ -54,6 +55,7 @@ ULONGLONG previousRepeatAt = 0;
       const bool nextDown = (GetAsyncKeyState(g_config.selectNextHotkey) & 0x8000) != 0;
       const bool batchDown = (GetAsyncKeyState(g_config.cycleBatchHotkey) & 0x8000) != 0;
       const bool hideDown = (GetAsyncKeyState(g_config.toggleSelectedHotkey) & 0x8000) != 0;
+      const bool copyMatchDown = (GetAsyncKeyState(g_config.copyMatchHotkey) & 0x8000) != 0;
       const ULONGLONG now = GetTickCount64();
       if (previousDown && (!previousWasDown || now >= previousRepeatAt)) {
         SelectPreviousDraw();
@@ -67,6 +69,7 @@ ULONGLONG previousRepeatAt = 0;
       if (!nextDown) nextRepeatAt = 0;
       if (batchDown && !batchWasDown) CycleSelectionBatchSize();
       if (hideDown && !hideWasDown) ToggleSelectedDraw();
+      if (copyMatchDown && !copyMatchWasDown) CopySelectedMatchToClipboard();
       if (reloadDown && !reloadWasDown) {
         try {
           ReloadMods();
@@ -95,6 +98,7 @@ ULONGLONG previousRepeatAt = 0;
       nextWasDown = nextDown;
       batchWasDown = batchDown;
       hideWasDown = hideDown;
+      copyMatchWasDown = copyMatchDown;
       UpdateSelectionFlash();
       UpdateSelectionOverlay();
     }

@@ -65,6 +65,9 @@ void LoadConfig(const char* pluginsDirectory) {
   GetPrivateProfileStringA(kSection, "ToggleSelectedHotkey", "F6", value, sizeof(value), g_iniPath);
   const int toggleSelected = ParseHotkey(Trim(value));
   if (toggleSelected != 0) g_config.toggleSelectedHotkey = toggleSelected;
+  GetPrivateProfileStringA(kSection, "CopyMatchHotkey", "F10", value, sizeof(value), g_iniPath);
+  const int copyMatch = ParseHotkey(Trim(value));
+  if (copyMatch != 0) g_config.copyMatchHotkey = copyMatch;
   g_config.probeIndexed = GetPrivateProfileIntA(kSection, "ProbeIndexed", 1, g_iniPath) != 0;
   g_config.probeNonIndexed =
       GetPrivateProfileIntA(kSection, "ProbeNonIndexed", 0, g_iniPath) != 0;
@@ -74,7 +77,8 @@ void LoadConfig(const char* pluginsDirectory) {
   g_config.applyGeometry = GetPrivateProfileIntA(kSection, "ApplyGeometry", 1, g_iniPath) != 0;
   g_config.applyTextures = GetPrivateProfileIntA(kSection, "ApplyTextures", 1, g_iniPath) != 0;
 
-  _MESSAGE("%s: config %s | F9=%d F12=%d F7=%d F8=%d F5=%d F6=%d", kPluginName, g_iniPath,
+  _MESSAGE("%s: config %s | F9=%d F12=%d F7=%d F8=%d F5=%d F6=%d F10=%d", kPluginName, g_iniPath,
            g_config.hotkey, g_config.exportHotkey, g_config.selectPreviousHotkey,
-           g_config.selectNextHotkey, g_config.cycleBatchHotkey, g_config.toggleSelectedHotkey);
+           g_config.selectNextHotkey, g_config.cycleBatchHotkey, g_config.toggleSelectedHotkey,
+           g_config.copyMatchHotkey);
 }

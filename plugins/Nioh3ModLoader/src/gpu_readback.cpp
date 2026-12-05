@@ -806,6 +806,7 @@ bool GpuReadback::ReadTextureOnce(uintptr_t resourceAddress, DdsImage& image, st
   // so the upload cache and tile-residency counters are pointed at it here.
   SetDiagnosticTextureResource(resourceAddress);
   LogTextureUploadStats(resourceAddress);
+  uint32_t coverageTotal = 0;
   if (IsSwizzledTextureLayout(desc.Layout) && desc.MipLevels >= 1) {
     const uint32_t blockBytes = BlockByteCount(image.format);
     if (blockBytes != 0) {
@@ -818,6 +819,7 @@ bool GpuReadback::ReadTextureOnce(uintptr_t resourceAddress, DdsImage& image, st
       const uint32_t tileColumnsWide = (std::max)(1u, 1024u / blockBytes);
       const uint32_t coverageGridX = (columns + tileColumnsWide - 1) / tileColumnsWide;
       const uint32_t coverageGridY = (rows + 63) / 64;
+      coverageTotal = coverageGridX * coverageGridY;
       SetTextureCoverageReport(resourceAddress, linearZero,
                                coverageGridX * coverageGridY);
       std::vector<uint8_t> tiled;
@@ -959,6 +961,12 @@ bool GpuReadback::ReadTextureOnce(uintptr_t resourceAddress, DdsImage& image, st
   if (restored.restoredTiles != 0) {
     _MESSAGE("%s: restored %u tile(s) from captured upload bytes; %u empty tile(s) remain",
              kPluginName, restored.restoredTiles, restored.emptyTiles);
+  }
+  // The linear-copy zero-tile count misses partial holes, so after the upload cache has done its
+  // best, any remaining empty tile means the DDS is not complete and the HUD title must say so.
+  if (coverageTotal != 0 && restored.emptyTiles != 0) {
+    const uint32_t missing = (std::min)(restored.emptyTiles, coverageTotal);
+    SetTextureCoverageReport(resourceAddress, missing, coverageTotal);
   }
   for (uint32_t depth = 0; depth < 3; ++depth) {
     const uintptr_t sourceResource = FindTextureUploadSource(resourceAddress, 0);

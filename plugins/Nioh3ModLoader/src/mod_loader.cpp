@@ -85,6 +85,13 @@ struct HideSpec {
   uint32_t count = 0;
   uint32_t stride = 0;
   uint32_t start = 0;
+  uint64_t vbHash = 0;
+  uint64_t ibHash = 0;
+  uint32_t firstVertex = 0;
+  uint32_t vertexCount = 0;
+  bool verified = false;
+  uintptr_t verifiedVb = 0;
+  uintptr_t verifiedIb = 0;
 };
 
 struct ModSlot {
@@ -584,7 +591,16 @@ bool ParseModIni(const std::filesystem::path& ini, std::unique_ptr<ModSlot>& out
       break;
     }
     HideSpec spec;
-    if (std::sscanf(value.c_str(), "%u:%u:%u", &spec.count, &spec.stride, &spec.start) == 3) {
+    unsigned long long vbHash = 0;
+    unsigned long long ibHash = 0;
+    const int fields = std::sscanf(value.c_str(), "%u:%u:%u:%llx:%llx:%u:%u", &spec.count,
+                                   &spec.stride, &spec.start, &vbHash, &ibHash,
+                                   &spec.firstVertex, &spec.vertexCount);
+    if (fields >= 3) {
+      if (fields >= 5) {
+        spec.vbHash = vbHash;
+        spec.ibHash = ibHash;
+      }
       slot->hides.push_back(spec);
     }
   }
@@ -638,7 +654,6 @@ void ScanMods() {
     const std::filesystem::recursive_directory_iterator end;
     while (!error && iterator != end) {
       const auto& entry = *iterator;
-      if (entry.is_directory(error) && iterator.depth() >= 3) iterator.disable_recursion_pending();
       if (entry.is_regular_file(error) && entry.path().extension() == ".ini") {
         std::unique_ptr<ModSlot> slot;
         if (ParseModIni(entry.path(), slot)) parsed.push_back(std::move(slot));
@@ -954,8 +969,25 @@ bool SkipModDraws(const DrawSample& sample, uint32_t count, uint32_t start, uint
   const auto snapshot = GetSnapshot();
   for (ModSlot* slot : *snapshot) {
     if (!slot->enabled || !slot->verified.load(std::memory_order_acquire)) continue;
-    for (const HideSpec& hide : slot->hides) {
+    for (HideSpec& hide : slot->hides) {
       if (hide.count != count || hide.stride != sample.stride || hide.start != start) continue;
+      if (hide.vbHash != 0 && hide.ibHash != 0) {
+        if (hide.verified) {
+          if (hide.verifiedVb != sample.vb0 || hide.verifiedIb != sample.ib) continue;
+        } else {
+          uint64_t vbHash = 0;
+          uint64_t ibHash = 0;
+          std::string error;
+          if (!ReadGeometrySignatures(sample.vb0, sample.ib, count, sample.stride, start,
+                                      hide.firstVertex, hide.vertexCount, vbHash, ibHash, error)) {
+            continue;
+          }
+          if (vbHash != hide.vbHash || ibHash != hide.ibHash) continue;
+          hide.verified = true;
+          hide.verifiedVb = sample.vb0;
+          hide.verifiedIb = sample.ib;
+        }
+      }
       payload[3] = 0;
       payload[4] = 0;
       static std::atomic<uint64_t> hideLog{0};

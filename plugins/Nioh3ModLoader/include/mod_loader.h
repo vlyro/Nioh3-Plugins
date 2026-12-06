@@ -33,10 +33,21 @@ void LogMods();
 // D3D12 DrawIndexedInstanced hook on the same thread.
 void ArmTextureOverrides(const DrawSample& sample, uint32_t count, uint32_t start);
 uint32_t ArmedTextureOverrides(TextureOverrideArm* arms, uint32_t capacity);
-bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, std::string& error);
+// `descriptor` is the CPU handle the replacement view must be written to (the plugin's own heap
+// slice), `original` is the resource the engine's own descriptor binds for that slot.
+bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, uintptr_t original,
+                          std::string& error);
 
-// Token-layer replacements for the selected draw's geometry.
+// Token-layer replacement for the draws that match a package.
+//
+// The bind tokens are only observed: the engine's bind handler has an "already bound" fast
+// path that compares the token payload with the replay context, so rewriting a payload
+// leaves a value the engine will trust on a later replay and skip a bind that is no longer
+// in effect (the weapon parts then draw with each other's buffers). Geometry is swapped at
+// the draw token instead, and RestoreModDrawBinding puts the engine's own binding back.
 bool ApplyModVertexBinding(uint32_t* payload);
 bool ApplyModIndexBinding(uint32_t* payload);
-bool ApplyModDraw(const DrawSample& sample, uint32_t count, uint32_t start, uint32_t* payload);
+bool ApplyModDraw(const DrawSample& sample, uint32_t count, uint32_t start, uint32_t* payload,
+                  void* ctx);
+void RestoreModDrawBinding(void* ctx, const DrawSample& sample);
 bool SkipModDraws(const DrawSample& sample, uint32_t count, uint32_t start, uint32_t* payload);

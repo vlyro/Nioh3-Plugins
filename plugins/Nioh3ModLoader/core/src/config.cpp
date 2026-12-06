@@ -76,6 +76,10 @@ void LoadConfig(const char* pluginsDirectory) {
 
   g_config.applyGeometry = GetPrivateProfileIntA(kSection, "ApplyGeometry", 1, g_iniPath) != 0;
   g_config.applyTextures = GetPrivateProfileIntA(kSection, "ApplyTextures", 1, g_iniPath) != 0;
+  g_config.textureDescriptorFix =
+      GetPrivateProfileIntA(kSection, "TextureDescriptorFix", 0, g_iniPath) != 0;
+  g_config.textureTileWrite =
+      GetPrivateProfileIntA(kSection, "TextureTileWrite", 0, g_iniPath) != 0;
 
   _MESSAGE("%s: config %s | F9=%d F12=%d F7=%d F8=%d F5=%d F6=%d F10=%d", kPluginName, g_iniPath,
            g_config.hotkey, g_config.exportHotkey, g_config.selectPreviousHotkey,

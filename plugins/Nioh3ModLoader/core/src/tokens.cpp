@@ -146,24 +146,47 @@ void HookDrawIndexed(void* ctx, void** stream) {
     ObserveDrawBindingCommandList(commandList);
   } catch (...) {
   }
+  uint32_t* payload = nullptr;
+  uint32_t savedStart = 0;
+  uint32_t savedCount = 0;
+  bool payloadChanged = false;
+  bool modApplied = false;
+  DrawSample appliedSample;
   if (g_config.enabled && g_config.probeIndexed) {
     try {
-      const uint32_t* payload = reinterpret_cast<const uint32_t*>(*stream);
+      payload = reinterpret_cast<uint32_t*>(*stream);
       if (payload != nullptr && (payload[0] & 0xFF) == kOpDrawIndexed) {
         const uint32_t topology = payload[0] >> 16;
         const uint32_t startIndex = payload[3];
         const uint32_t indexCount = payload[4];
+        savedStart = startIndex;
+        savedCount = indexCount;
         const DrawSample sample = RecordDraw(1, ctx, topology, startIndex, indexCount);
         ArmDrawTextureCapture(sample, indexCount, startIndex);
         ArmTextureOverrides(sample, indexCount, startIndex);
-        ApplyModDraw(sample, indexCount, startIndex, const_cast<uint32_t*>(payload));
-        SkipSelectedDraw(sample, indexCount, startIndex, const_cast<uint32_t*>(payload));
-  SkipModDraws(sample, indexCount, startIndex, const_cast<uint32_t*>(payload));
+        modApplied = ApplyModDraw(sample, indexCount, startIndex, payload, ctx);
+        if (modApplied) appliedSample = sample;
+        SkipSelectedDraw(sample, indexCount, startIndex, payload);
+        SkipModDraws(sample, indexCount, startIndex, payload);
+        payloadChanged = payload[3] != savedStart || payload[4] != savedCount;
       }
     } catch (...) {
     }
   }
   g_origDrawIndexed(ctx, stream);
+  // The token stream is the engine's recorded data: leave it exactly as it was, or a later
+  // replay of the same token sees a rewritten pointer/count and the engine's "already bound"
+  // fast path skips a bind that is no longer in effect (the weapon parts then cross-draw).
+  if (payloadChanged) {
+    payload[3] = savedStart;
+    payload[4] = savedCount;
+  }
+  if (modApplied) {
+    try {
+      RestoreModDrawBinding(ctx, appliedSample);
+    } catch (...) {
+    }
+  }
   DisarmDrawTextureCapture();
 }
 

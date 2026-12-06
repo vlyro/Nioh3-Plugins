@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -19,17 +20,16 @@
 #include "ktgl_views.h"
 #include "own_mesh.h"
 #include "plugin.h"
+#include "source_set.h"
 #include "texture_content.h"
+#include "texture_upload_cache.h"
+#include "tile_layout.h"
 
 namespace {
 
 constexpr uint32_t kMaxTextureRules = 128;
 constexpr uint32_t kMaxArmedOverrides = 16;
 constexpr uintptr_t kGpuBufferResourceOffset = 0x18;
-constexpr uintptr_t kCtxBoundIb = 0x30;
-constexpr uintptr_t kCtxVertexBuffer = 0x260;
-constexpr uintptr_t kCtxVbStride = 0x360;
-constexpr uintptr_t kCtxVbOffset = 0x3E0;
 
 bool IsTypelessFormat(uint32_t format) {
   switch (format) {
@@ -95,6 +95,12 @@ struct HideSpec {
 };
 
 struct ModSlot {
+  struct ProbeRejection {
+    uintptr_t vb = 0;
+    uintptr_t ib = 0;
+    uint64_t nextTry = 0;
+  };
+
   std::string key;
   std::filesystem::path iniPath;
   std::filesystem::path vbPath;
@@ -115,14 +121,11 @@ struct ModSlot {
   std::atomic<bool> ready{false};
   std::atomic<bool> configured{false};
   std::atomic<bool> appliedLogged{false};
-  std::atomic<uintptr_t> fromVb{0};
-  std::atomic<uintptr_t> fromIb{0};
-  // The engine can hand the same mesh through more than one view object (double buffering);
-  // every source view observed on a matching draw is remembered so every bind is redirected.
-  uintptr_t sourceVbs[8] = {};
-  int sourceVbCount = 0;
-  uintptr_t sourceIbs[8] = {};
-  int sourceIbCount = 0;
+  // The engine hands the same mesh through view objects that change on a resource reload, so the
+  // package is identified by the content hash of the pair that is being drawn and every accepted
+  // pair is remembered here. `Contains` is the whole test: a pair the probe never accepted is not
+  // the mesh this package replaces.
+  std::atomic<SourceSetPtr> sources{std::shared_ptr<const SourceSet>()};
   std::atomic<uintptr_t> vb{0};
   std::atomic<uintptr_t> ib{0};
   std::atomic<uint64_t> vbBytes{0};
@@ -130,17 +133,36 @@ struct ModSlot {
   std::atomic<uint32_t> indexCount{0};
   std::atomic<bool> index32{false};
   uint64_t stamp = 0;
-  uint64_t loadedStamp = 0;
   bool buildFailed = false;
   MeshView vbView;
   MeshView ibView;
-  // The reference view used to construct ours is pinned after the first build: the engine
-  // may alternate its own view object per frame, and rebuilding on every switch overwrote
-  // a view that the GPU could still be reading (visible as frame-to-frame flicker).
+  // The reference view used to construct ours is pinned after the first build: the engine may
+  // alternate its own view object per frame, and rebuilding on every switch overwrote a view that
+  // the GPU could still be reading (visible as frame-to-frame flicker).
   uintptr_t vbViewRef = 0;
   uintptr_t ibViewRef = 0;
+  std::atomic<bool> forceVbRebuild{false};
+  std::atomic<bool> forceIbRebuild{false};
+  // A reload replaces the engine's buffers but not their content. Re-adopting the pair keeps the
+  // views alive without rebuilding them from scratch: the old view object is still valid.
   std::vector<HideSpec> hides;
   std::vector<std::shared_ptr<TextureRule>> textures;
+
+  // Probe handoff from the replay thread (which sees the live draw) to the worker (which can do a
+  // GPU readback). The replay thread only ever publishes a request; the worker validates it.
+  std::atomic<uint32_t> probeSeq{0};
+  std::atomic<uintptr_t> probeVb{0};
+  std::atomic<uintptr_t> probeIb{0};
+  std::atomic<uint32_t> probeCount{0};
+  std::atomic<uint32_t> probeStride{0};
+  std::atomic<uint32_t> probeStart{0};
+  uint32_t probeSeen = 0;
+  uint64_t probeNotBefore = 0;
+  uint32_t probeLogs = 0;
+  uint64_t lastAdoptTick = 0;
+  uint32_t rejectionNext = 0;
+  ProbeRejection rejections[8];
+  uint32_t mismatchLogs = 0;
 };
 
 std::mutex g_mutex;
@@ -157,6 +179,15 @@ std::atomic<uint64_t> g_diagVbSwaps{0};
 std::atomic<uint64_t> g_diagIbSwaps{0};
 std::atomic<uint64_t> g_diagDrawApplied{0};
 std::atomic<uint64_t> g_diagDrawMissed{0};
+std::atomic<uint64_t> g_diagAdopted{0};
+std::atomic<uint64_t> g_diagProbes{0};
+std::atomic<uint64_t> g_diagProbeMisses{0};
+std::atomic<uint64_t> g_diagHides{0};
+std::atomic<uint64_t> g_diagHideReverified{0};
+std::atomic<uint64_t> g_diagTextureRewrites{0};
+std::atomic<uint64_t> g_diagTextureUnknown{0};
+std::atomic<uint64_t> g_diagDescriptorCopies{0};
+std::atomic<uint64_t> g_diagDescriptorFixes{0};
 uint64_t g_lastDiagLog = 0;
 
 ID3D12CommandQueue* g_uploadQueue = nullptr;
@@ -356,6 +387,54 @@ void Transition(ID3D12GraphicsCommandList* list, ID3D12Resource* resource,
   list->ResourceBarrier(1, &barrier);
 }
 
+// Serialises one upload/copy submission on the plugin's own queue and waits for it, so the caller
+// can release the source buffer right afterwards.
+bool SubmitAndWait(ID3D12Device* device, ID3D12GraphicsCommandList* list, const char* what,
+                   std::string& error) {
+  if (FAILED(list->Close())) {
+    error = std::string(what) + ": command list Close failed";
+    return false;
+  }
+  ID3D12CommandList* lists[] = {list};
+  g_uploadQueue->ExecuteCommandLists(1, lists);
+  ComPtr<ID3D12Fence> fence;
+  if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence.value)))) {
+    error = std::string(what) + ": CreateFence failed";
+    return false;
+  }
+  HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  if (event == nullptr) {
+    error = std::string(what) + ": CreateEvent failed";
+    return false;
+  }
+  bool completed = false;
+  if (SUCCEEDED(g_uploadQueue->Signal(fence.value, 1))) {
+    if (fence.value->GetCompletedValue() >= 1) {
+      completed = true;
+    } else if (SUCCEEDED(fence.value->SetEventOnCompletion(1, event))) {
+      completed = WaitForSingleObject(event, 30000) == WAIT_OBJECT_0;
+    }
+  }
+  CloseHandle(event);
+  if (!completed) {
+    error = std::string(what) + ": GPU wait timed out";
+    return false;
+  }
+  return true;
+}
+
+bool EnsureUploadQueue(ID3D12Device* device, std::string& error) {
+  if (g_uploadQueue != nullptr) return true;
+  D3D12_COMMAND_QUEUE_DESC queueDesc{};
+  queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+  if (FAILED(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&g_uploadQueue))) ||
+      g_uploadQueue == nullptr) {
+    error = "CreateCommandQueue failed";
+    return false;
+  }
+  return true;
+}
+
 bool UploadDds(const std::filesystem::path& path, uintptr_t* resource, LoadedTexture* out,
                std::string& error) {
   auto* device = reinterpret_cast<ID3D12Device*>(D3D12Device());
@@ -452,15 +531,7 @@ bool UploadDds(const std::filesystem::path& path, uintptr_t* resource, LoadedTex
   }
   upload->Unmap(0, nullptr);
 
-  if (g_uploadQueue == nullptr) {
-    D3D12_COMMAND_QUEUE_DESC queueDesc{};
-    queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-    hr = device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&g_uploadQueue));
-    if (FAILED(hr) || g_uploadQueue == nullptr) {
-      error = "CreateCommandQueue failed";
-      return false;
-    }
-  }
+  if (!EnsureUploadQueue(device, error)) return false;
   ComPtr<ID3D12CommandAllocator> allocator;
   hr = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
                                       IID_PPV_ARGS(&allocator.value));
@@ -489,45 +560,7 @@ bool UploadDds(const std::filesystem::path& path, uintptr_t* resource, LoadedTex
   }
   Transition(list.value, target.value, D3D12_RESOURCE_STATE_COPY_DEST,
              D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
-  hr = list->Close();
-  if (FAILED(hr)) {
-    error = "command list Close failed";
-    return false;
-  }
-  ID3D12CommandList* lists[] = {list.value};
-  g_uploadQueue->ExecuteCommandLists(1, lists);
-  ComPtr<ID3D12Fence> fence;
-  hr = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence.value));
-  if (FAILED(hr)) {
-    error = "CreateFence failed";
-    return false;
-  }
-  HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-  if (event == nullptr) {
-    error = "CreateEvent failed";
-    return false;
-  }
-  hr = g_uploadQueue->Signal(fence.value, 1);
-  if (FAILED(hr)) {
-    CloseHandle(event);
-    error = "queue Signal failed";
-    return false;
-  }
-  if (fence->GetCompletedValue() < 1) {
-    hr = fence->SetEventOnCompletion(1, event);
-    if (FAILED(hr)) {
-      CloseHandle(event);
-      error = "SetEventOnCompletion failed";
-      return false;
-    }
-    const DWORD wait = WaitForSingleObject(event, 30000);
-    if (wait != WAIT_OBJECT_0) {
-      CloseHandle(event);
-      error = "GPU upload wait timed out";
-      return false;
-    }
-  }
-  CloseHandle(event);
+  if (!SubmitAndWait(device, list.value, "DDS upload", error)) return false;
 
   *resource = reinterpret_cast<uintptr_t>(target.Detach());
   out->width = dds.width;
@@ -539,7 +572,7 @@ bool UploadDds(const std::filesystem::path& path, uintptr_t* resource, LoadedTex
   return true;
 }
 
-// --- parsing ---------------------------------------------------------------
+// --- package parsing -------------------------------------------------------
 
 bool ParseFmt(const std::filesystem::path& path, uint32_t& stride, bool& index32) {
   std::ifstream stream(path);
@@ -631,20 +664,272 @@ bool ParseModIni(const std::filesystem::path& ini, std::unique_ptr<ModSlot>& out
   return true;
 }
 
-// --- scanning / building ----------------------------------------------------
-
 bool IsModsRoot(const std::filesystem::path& root) {
   std::error_code error;
   return std::filesystem::exists(root, error) && std::filesystem::is_directory(root, error);
 }
 
-std::mutex g_copiedMutex;
-std::unordered_set<uintptr_t> g_copiedTextures;
+// --- source probes ---------------------------------------------------------
+//
+// A package replaces one mesh. The engine hands that mesh to the GPU through view objects that are
+// replaced on a resource reload (a glamour switch), so "the view I saw when the package was
+// verified" stops matching. The package is instead identified by the content hash of the vertex and
+// index data of the pair that is being drawn; a pair is adopted once those hashes match, and every
+// adopted pair is remembered so the draw token can swap geometry again without another readback.
+
+struct RecentProbe {
+  uintptr_t vb = 0;
+  uintptr_t ib = 0;
+  uint64_t tick = 0;
+};
+thread_local RecentProbe g_recentProbes[8];
+thread_local uint32_t g_recentProbeNext = 0;
+
+uint64_t HashSourcePair(const ModSlot& slot, uintptr_t vb, uintptr_t ib, uint64_t& vbHash,
+                        uint64_t& ibHash, std::string& error) {
+  vbHash = 0;
+  ibHash = 0;
+  if (!ReadGeometrySignatures(vb, ib, slot.count, slot.stride, slot.start, slot.firstVertex,
+                              slot.vertexCount, vbHash, ibHash, error)) {
+    return 0;
+  }
+  return vbHash ^ ibHash;
+}
+
+void AdoptSourcePair(ModSlot& slot, uintptr_t vb, uintptr_t ib) {
+  auto previous = slot.sources.load(std::memory_order_acquire);
+  auto next = std::make_shared<SourceSet>();
+  if (previous != nullptr) *next = *previous;
+  const bool added = next->Add(vb, ib);
+  slot.sources.store(SourceSetPtr(next), std::memory_order_release);
+  const bool first = !slot.verified.exchange(true, std::memory_order_acq_rel);
+  if (!first && !added) return;
+  slot.forceVbRebuild.store(true, std::memory_order_release);
+  slot.forceIbRebuild.store(true, std::memory_order_release);
+  slot.lastAdoptTick = GetTickCount64();
+  g_diagAdopted.fetch_add(1, std::memory_order_relaxed);
+  if (first) {
+    _MESSAGE("%s: mod verified: %s | count=%u stride=%u start=%u vb=0x%llX ib=0x%llX", kPluginName,
+             slot.key.c_str(), slot.count, slot.stride, slot.start,
+             static_cast<unsigned long long>(vb), static_cast<unsigned long long>(ib));
+  } else {
+    _MESSAGE("%s: mod source re-adopted: %s | vb=0x%llX ib=0x%llX", kPluginName, slot.key.c_str(),
+             static_cast<unsigned long long>(vb), static_cast<unsigned long long>(ib));
+  }
+}
+
+// Rejection bookkeeping: a pair that hashes wrong is remembered with a backoff so a streamed-in
+// level does not re-read every mismatching draw every frame.
+void RememberProbeRejection(ModSlot& slot, uintptr_t vb, uintptr_t ib, uint64_t now) {
+  ModSlot::ProbeRejection* entry = nullptr;
+  for (auto& candidate : slot.rejections) {
+    if (candidate.vb == vb && candidate.ib == ib) {
+      entry = &candidate;
+      break;
+    }
+  }
+  if (entry == nullptr) {
+    entry = &slot.rejections[slot.rejectionNext++ & 7];
+    entry->vb = vb;
+    entry->ib = ib;
+    entry->nextTry = 0;
+  }
+  const uint64_t previous = entry->nextTry;
+  const uint64_t backoff = previous == 0 ? 1000 : std::min<uint64_t>(previous, 15000) * 2;
+  entry->nextTry = now + std::min<uint64_t>(backoff, 15000);
+}
+
+bool ProbeAllowed(const ModSlot& slot, uintptr_t vb, uintptr_t ib, uint64_t now,
+                  uint64_t& notBefore) {
+  notBefore = slot.probeNotBefore;
+  for (const auto& entry : slot.rejections) {
+    if (entry.vb != vb || entry.ib != ib) continue;
+    if (entry.nextTry > now) return false;
+  }
+  return notBefore <= now;
+}
+
+// Worker thread: turn the pairs the replay thread published into accepted sources.
+void ProcessSourceProbes() {
+  const auto snapshot = GetSnapshot();
+  const uint64_t now = GetTickCount64();
+  for (ModSlot* slot : *snapshot) {
+    if (!slot->enabled) continue;
+    const uint32_t seq = slot->probeSeq.load(std::memory_order_acquire);
+    if (seq == slot->probeSeen) continue;
+    const uintptr_t vb = slot->probeVb.load(std::memory_order_acquire);
+    const uintptr_t ib = slot->probeIb.load(std::memory_order_acquire);
+    if (vb == 0 || ib == 0) {
+      slot->probeSeen = seq;
+      continue;
+    }
+    uint64_t notBefore = 0;
+    if (!ProbeAllowed(*slot, vb, ib, now, notBefore)) continue;
+    slot->probeSeen = seq;
+    slot->probeNotBefore = now + 200;  // one readback per package per 200ms at most
+    g_diagProbes.fetch_add(1, std::memory_order_relaxed);
+    uint64_t vbHash = 0;
+    uint64_t ibHash = 0;
+    std::string error;
+    HashSourcePair(*slot, vb, ib, vbHash, ibHash, error);
+    if (vbHash == 0 && ibHash == 0) {
+      g_diagProbeMisses.fetch_add(1, std::memory_order_relaxed);
+      if (slot->probeLogs++ < 8) {
+        _MESSAGE("%s: mod source probe failed: %s | vb=0x%llX ib=0x%llX: %s", kPluginName,
+                 slot->key.c_str(), static_cast<unsigned long long>(vb),
+                 static_cast<unsigned long long>(ib), error.c_str());
+      }
+      RememberProbeRejection(*slot, vb, ib, now);
+      continue;
+    }
+    if (vbHash != slot->vbHash || ibHash != slot->ibHash) {
+      g_diagProbeMisses.fetch_add(1, std::memory_order_relaxed);
+      if (slot->probeLogs++ < 8) {
+        _MESSAGE("%s: mod source probe rejected: %s | vb=0x%llX ib=0x%llX vbHash=0x%llX (want 0x%llX) ibHash=0x%llX (want 0x%llX)",
+                 kPluginName, slot->key.c_str(), static_cast<unsigned long long>(vb),
+                 static_cast<unsigned long long>(ib), static_cast<unsigned long long>(vbHash),
+                 static_cast<unsigned long long>(slot->vbHash),
+                 static_cast<unsigned long long>(ibHash),
+                 static_cast<unsigned long long>(slot->ibHash));
+      }
+      RememberProbeRejection(*slot, vb, ib, now);
+      continue;
+    }
+    AdoptSourcePair(*slot, vb, ib);
+  }
+}
+
+// Replay thread: publish a pair for the worker to validate. Never blocks and never read-backs.
+void RequestSourceProbe(ModSlot& slot, const DrawSample& sample, uint32_t count, uint32_t stride,
+                        uint32_t start) {
+  const uint64_t now = GetTickCount64();
+  for (const auto& recent : g_recentProbes) {
+    if (recent.vb != sample.vb0 || recent.ib != sample.ib) continue;
+    if (now - recent.tick < 1500) return;  // asked recently; do not flood the worker
+  }
+  g_recentProbes[g_recentProbeNext++ & 7] = RecentProbe{sample.vb0, sample.ib, now};
+  slot.probeVb.store(sample.vb0, std::memory_order_relaxed);
+  slot.probeIb.store(sample.ib, std::memory_order_relaxed);
+  slot.probeCount.store(count, std::memory_order_relaxed);
+  slot.probeStride.store(stride, std::memory_order_relaxed);
+  slot.probeStart.store(start, std::memory_order_relaxed);
+  slot.probeSeq.fetch_add(1, std::memory_order_release);
+}
+
+// --- texture state ---------------------------------------------------------
+
+// One entry per engine texture the mod wrote into in place. The engine streams these textures and
+// overwrites the pixels after the fact, so the number of engine writes is tracked and the copy is
+// repeated when it changed.
+struct CopiedTexture {
+  bool copied = false;
+  uint32_t uploads = 0;
+  uint32_t copiedUploads = 0;
+  uint64_t nextCopy = 0;
+  uint64_t width = 0;
+  uint64_t height = 0;
+  uint32_t format = 0;
+  uint32_t mips = 0;
+  uint32_t arraySize = 0;
+};
+
+// One entry per engine texture the mod filled through the tile path (see EnsureTiledWrite).
+struct TiledTarget {
+  std::vector<uint8_t> pixels;  // the replacement's mip 0, rows padded to rowPitch
+  uint32_t rowPitch = 0;
+  uint32_t rows = 0;
+  uint32_t blockBytes = 0;
+  uint32_t writes = 0;
+  bool ready = false;   // pixels were read back from the replacement
+  bool failed = false;  // the writes are measured to do nothing; leave it to the SRV override
+  std::atomic<bool> dirty{true};
+  uint64_t nextWrite = 0;
+};
+
+std::mutex g_textureMutex;
+std::unordered_map<uintptr_t, CopiedTexture> g_copiedTextures;
+std::atomic<uint32_t> g_copiedTextureCount{0};
+// Textures the mod uploaded itself: they are the source of its own copies, so they must never be
+// counted as an engine write (every copy would immediately mark itself stale).
+std::unordered_set<uintptr_t> g_replacementTextures;
+// Original texture resource -> the view the mod binds in its place, used by the SRV-creation hook.
+std::unordered_map<uintptr_t, TextureOverrideArm> g_textureTargets;
+// Descriptors the mod wrote an override into (only used by the opt-in descriptor-copy fix).
+std::unordered_map<uintptr_t, TextureOverrideArm> g_overriddenDescriptors;
+std::atomic<uint32_t> g_overriddenCount{0};
+std::atomic<uintptr_t> g_overriddenLow{0};
+std::atomic<uintptr_t> g_overriddenHigh{0};
+
+std::mutex g_tiledMutex;
+std::unordered_map<uintptr_t, TiledTarget> g_tiledTargets;  // key: the engine's original resource
+std::atomic<uint32_t> g_tiledTargetCount{0};
+std::atomic<uint64_t> g_diagTiledWrites{0};
+std::atomic<uint64_t> g_diagTiledDirty{0};
+std::atomic<uint64_t> g_diagTiledFailures{0};
+
+std::mutex g_verifyMutex;
+std::unordered_set<uintptr_t> g_verifiedTiledCopies;
+std::mutex g_copyIneffectiveMutex;
+std::unordered_set<uintptr_t> g_copyIneffective;
+std::atomic<uint32_t> g_copyIneffectiveCount{0};
+
+// Called from the engine's CopyTiles hook for every tile upload; the engine streams constantly, so
+// this has to be free until a resource of ours is involved.
+void ObserveTiledUpload(uintptr_t resource) {
+  if (resource == 0) return;
+  if (g_tiledTargetCount.load(std::memory_order_relaxed) == 0) return;
+  bool tracked = false;
+  {
+    std::lock_guard lock(g_tiledMutex);
+    const auto found = g_tiledTargets.find(resource);
+    if (found != g_tiledTargets.end()) {
+      found->second.dirty.store(true, std::memory_order_relaxed);
+      tracked = true;
+    }
+  }
+  if (tracked) g_diagTiledDirty.fetch_add(1, std::memory_order_relaxed);
+}
+
+// The engine writes textures in two forms: a texture-to-texture copy and a placed-footprint copy
+// from a buffer. Both are engine writes, so both stale a copy the mod made and both invalidate the
+// tiles it wrote.
+void ObserveTextureUpload(uintptr_t destination, uintptr_t source) {
+  if (destination == 0) return;
+  ObserveTiledUpload(destination);
+  std::lock_guard lock(g_textureMutex);
+  if (source != 0 && g_replacementTextures.count(source) != 0) return;  // the mod's own copy
+  const auto found = g_copiedTextures.find(destination);
+  if (found == g_copiedTextures.end()) return;  // nothing of ours in that resource
+  ++found->second.uploads;
+}
+
+// --- scanning / building ----------------------------------------------------
 
 void ScanMods() {
   {
-    std::lock_guard lock(g_copiedMutex);
+    std::lock_guard lock(g_textureMutex);
     g_copiedTextures.clear();
+    g_copiedTextureCount.store(0, std::memory_order_release);
+    g_replacementTextures.clear();
+    g_textureTargets.clear();
+    g_overriddenDescriptors.clear();
+    g_overriddenCount.store(0, std::memory_order_release);
+    g_overriddenLow.store(0, std::memory_order_relaxed);
+    g_overriddenHigh.store(0, std::memory_order_relaxed);
+  }
+  {
+    std::lock_guard lock(g_tiledMutex);
+    g_tiledTargets.clear();
+    g_tiledTargetCount.store(0, std::memory_order_release);
+  }
+  {
+    std::lock_guard lock(g_verifyMutex);
+    g_verifiedTiledCopies.clear();
+  }
+  {
+    std::lock_guard lock(g_copyIneffectiveMutex);
+    g_copyIneffective.clear();
+    g_copyIneffectiveCount.store(0, std::memory_order_release);
   }
   const std::filesystem::path root = PluginDirectory().parent_path() / kModsDirectory;
   std::vector<std::unique_ptr<ModSlot>> parsed;
@@ -673,6 +958,8 @@ void ScanMods() {
   _MESSAGE("%s: mod scan found %zu package(s)", kPluginName, parsed.size());
 }
 
+// Before the mod has ever seen a matching draw, find one pair by hashing the rows that are live in
+// the draw table. Runs on the worker thread; the replay thread never reads geometry back.
 void VerifyPending() {
   const auto snapshot = GetSnapshot();
   bool any = false;
@@ -697,7 +984,9 @@ void VerifyPending() {
           row.lastSeen.load(std::memory_order_acquire) + 2000 < now) {
         continue;
       }
-      if (row.count != slot->count || row.stride != slot->stride || row.start != slot->start) continue;
+      if (row.count != slot->count || row.stride != slot->stride || row.start != slot->start) {
+        continue;
+      }
       uint64_t vbHash = 0;
       uint64_t ibHash = 0;
       std::string error;
@@ -706,13 +995,7 @@ void VerifyPending() {
         continue;
       }
       if (vbHash != slot->vbHash || ibHash != slot->ibHash) continue;
-      slot->fromVb.store(row.vb[0], std::memory_order_release);
-      slot->fromIb.store(row.ib, std::memory_order_release);
-      slot->verified.store(true, std::memory_order_release);
-      _MESSAGE("%s: mod verified: %s | count=%u stride=%u start=%u vb=0x%llX ib=0x%llX",
-               kPluginName, slot->key.c_str(), slot->count, slot->stride, slot->start,
-               static_cast<unsigned long long>(row.vb[0]),
-               static_cast<unsigned long long>(row.ib));
+      AdoptSourcePair(*slot, row.vb[0], row.ib);
       break;
     }
   }
@@ -778,6 +1061,10 @@ void BuildPending() {
       texture->loaded = loaded;
       texture->resource.store(resource, std::memory_order_release);
       texture->ready.store(true, std::memory_order_release);
+      {
+        std::lock_guard lock(g_textureMutex);
+        g_replacementTextures.insert(resource);
+      }
       _MESSAGE("%s: texture ready %s | ps=t%u space=%u %ux%u fmt %u mips %u array %u", kPluginName,
                texture->path.filename().string().c_str(), texture->shaderRegister,
                texture->registerSpace, loaded.width, loaded.height, loaded.format, loaded.mips,
@@ -786,7 +1073,7 @@ void BuildPending() {
   }
 }
 
-// --- runtime ----------------------------------------------------------------
+// --- replay-context helpers -------------------------------------------------
 
 bool MatchesDraw(const ModSlot& slot, const DrawSample& sample, uint32_t count, uint32_t start) {
   if (!sample.ok) return false;
@@ -795,23 +1082,578 @@ bool MatchesDraw(const ModSlot& slot, const DrawSample& sample, uint32_t count, 
   return true;
 }
 
-bool HasSource(const uintptr_t* list, int count, uintptr_t value) {
-  for (int i = 0; i < count; ++i) {
-    if (list[i] == value) return true;
-  }
-  return false;
+ID3D12GraphicsCommandList* ContextCommandList(void* ctx) {
+  if (ctx == nullptr) return nullptr;
+  return *reinterpret_cast<ID3D12GraphicsCommandList**>(static_cast<uint8_t*>(ctx) +
+                                                        kCtxCommandList);
 }
 
-void RememberSource(uintptr_t* list, int& count, uintptr_t value) {
-  if (value == 0 || count >= 8 || HasSource(list, count, value)) return;
-  list[count++] = value;
+uint32_t ReadContextU32(void* ctx, uintptr_t offset) {
+  uint32_t value = 0;
+  if (ctx != nullptr) std::memcpy(&value, static_cast<uint8_t*>(ctx) + offset, sizeof(value));
+  return value;
+}
+
+void WriteContextU32(void* ctx, uintptr_t offset, uint32_t value) {
+  if (ctx == nullptr) return;
+  std::memcpy(static_cast<uint8_t*>(ctx) + offset, &value, sizeof(value));
+}
+
+void WriteContextPointer(void* ctx, uintptr_t offset, uintptr_t value) {
+  if (ctx == nullptr) return;
+  std::memcpy(static_cast<uint8_t*>(ctx) + offset, &value, sizeof(value));
+}
+
+// The last vertex/index bind the engine recorded, so the engine's own view can be put back after a
+// swapped draw.
+struct BoundVertexView {
+  uintptr_t object = 0;
+  uint32_t offset = 0;
+  uint32_t stride = 0;
+};
+thread_local BoundVertexView g_boundVb[3];
+thread_local uintptr_t g_boundIb = 0;
+thread_local uint32_t g_engineVbOffset = 0;
+thread_local bool g_engineVbOffsetValid = false;
+
+// Rebuilds the view the engine's 3C handler would have produced for `object`:
+//   BufferLocation = [obj+50] + [obj+40] + offset, SizeInBytes = [obj+58] - offset.
+bool EngineVertexView(uintptr_t object, uint32_t offset, uint32_t stride,
+                      D3D12_VERTEX_BUFFER_VIEW& view) {
+  if (object == 0) return false;
+  uint64_t gpu = 0;
+  uint32_t objectOffset = 0;
+  uint32_t size = 0;
+  std::memcpy(&gpu, reinterpret_cast<const void*>(object + 0x50), sizeof(gpu));
+  std::memcpy(&objectOffset, reinterpret_cast<const void*>(object + 0x40), sizeof(objectOffset));
+  // The 3C handler builds SizeInBytes from this field, and D3D12's SizeInBytes is 32 bit.
+  std::memcpy(&size, reinterpret_cast<const void*>(object + 0x58), sizeof(size));
+  if (gpu == 0) return false;
+  view.BufferLocation = gpu + objectOffset + offset;
+  view.SizeInBytes = size > offset ? size - offset : 0;
+  view.StrideInBytes = stride;
+  return view.SizeInBytes != 0;
+}
+
+// Our own buffers are engine buffer objects; the resource sits at +0x18 (see ktgl_views.h).
+ID3D12Resource* OwnBufferResource(uintptr_t object) {
+  if (object == 0) return nullptr;
+  return *reinterpret_cast<ID3D12Resource**>(object + kGpuBufferResourceOffset);
+}
+
+uint32_t OurVertexStride(const ModSlot& slot) {
+  uint32_t stride = slot.stride;
+  uint32_t fmtStride = 0;
+  bool index32 = false;
+  if (!slot.fmtPath.empty() && ParseFmt(slot.fmtPath, fmtStride, index32) && fmtStride != 0) {
+    stride = fmtStride;
+  }
+  return stride;
+}
+
+// Swaps the geometry of one draw: the engine's views are replaced on the command list and the
+// replay context is pointed at our buffers so a later bind of the same mesh is not skipped.
+bool BindOwnGeometry(ModSlot& slot, void* ctx, uint32_t indexOffset, std::string& error) {
+  auto* list = ContextCommandList(ctx);
+  if (list == nullptr) {
+    error = "no command list";
+    return false;
+  }
+  const uintptr_t ownVb = slot.vb.load(std::memory_order_acquire);
+  const uintptr_t ownIb = slot.ib.load(std::memory_order_acquire);
+  auto* vbResource = OwnBufferResource(ownVb);
+  auto* ibResource = OwnBufferResource(ownIb);
+  if (vbResource == nullptr || ibResource == nullptr) {
+    error = "buffers not ready";
+    return false;
+  }
+  const uint64_t vbBytes = slot.vbBytes.load(std::memory_order_acquire);
+  const uint64_t ibBytes = slot.ibBytes.load(std::memory_order_acquire);
+  if (vbBytes == 0 || ibBytes == 0) {
+    error = "buffers are empty";
+    return false;
+  }
+  D3D12_VERTEX_BUFFER_VIEW vertex{};
+  vertex.BufferLocation = vbResource->GetGPUVirtualAddress();
+  vertex.SizeInBytes = static_cast<uint32_t>(vbBytes);
+  vertex.StrideInBytes = OurVertexStride(slot);
+  D3D12_INDEX_BUFFER_VIEW indices{};
+  indices.BufferLocation = ibResource->GetGPUVirtualAddress();
+  indices.SizeInBytes = static_cast<uint32_t>(ibBytes);
+  indices.Format =
+      slot.index32.load(std::memory_order_acquire) ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT;
+  list->IASetVertexBuffers(0, 1, &vertex);
+  list->IASetIndexBuffer(&indices);
+  WriteContextPointer(ctx, kCtxVertexBuffer, ownVb);
+  WriteContextPointer(ctx, kCtxBoundIb, ownIb);
+  WriteContextU32(ctx, kCtxVbOffset, 0);
+  slot.forceVbRebuild.store(false, std::memory_order_release);
+  slot.forceIbRebuild.store(false, std::memory_order_release);
+  g_diagVbSwaps.fetch_add(1, std::memory_order_relaxed);
+  g_diagIbSwaps.fetch_add(1, std::memory_order_relaxed);
+  (void)indexOffset;
+  return true;
+}
+
+// --- texture writes --------------------------------------------------------
+
+uint32_t CompressedBlockBytes(uint32_t format) {
+  switch (static_cast<DXGI_FORMAT>(format)) {
+    case DXGI_FORMAT_BC1_TYPELESS:
+    case DXGI_FORMAT_BC1_UNORM:
+    case DXGI_FORMAT_BC1_UNORM_SRGB:
+    case DXGI_FORMAT_BC4_TYPELESS:
+    case DXGI_FORMAT_BC4_UNORM:
+    case DXGI_FORMAT_BC4_SNORM:
+      return 8;
+    case DXGI_FORMAT_BC2_TYPELESS:
+    case DXGI_FORMAT_BC2_UNORM:
+    case DXGI_FORMAT_BC2_UNORM_SRGB:
+    case DXGI_FORMAT_BC3_TYPELESS:
+    case DXGI_FORMAT_BC3_UNORM:
+    case DXGI_FORMAT_BC3_UNORM_SRGB:
+    case DXGI_FORMAT_BC5_TYPELESS:
+    case DXGI_FORMAT_BC5_UNORM:
+    case DXGI_FORMAT_BC5_SNORM:
+    case DXGI_FORMAT_BC6H_TYPELESS:
+    case DXGI_FORMAT_BC6H_UF16:
+    case DXGI_FORMAT_BC6H_SF16:
+    case DXGI_FORMAT_BC7_TYPELESS:
+    case DXGI_FORMAT_BC7_UNORM:
+    case DXGI_FORMAT_BC7_UNORM_SRGB:
+      return 16;
+    default:
+      return 0;
+  }
+}
+
+uint32_t ConcreteFormat(uint32_t format) {
+  switch (format) {
+    case 1: return 2;    // R32G32B32A32_TYPELESS -> FLOAT
+    case 10: return 11;  // R16G16B16A16_TYPELESS -> FLOAT
+    case 15: return 16;  // R32G32_TYPELESS -> FLOAT
+    case 23: return 24;  // R10G10B10A2_TYPELESS -> UNORM
+    case 27: return 28;  // R8G8B8A8_TYPELESS -> UNORM
+    case 34: return 35;  // R16G16_TYPELESS -> FLOAT
+    case 48: return 49;  // R8G8_TYPELESS -> UNORM
+    case 70: return 71;  // BC1_TYPELESS -> UNORM
+    case 73: return 74;  // BC2_TYPELESS -> UNORM
+    case 76: return 77;  // BC3_TYPELESS -> UNORM
+    case 79: return 80;  // BC4_TYPELESS -> UNORM
+    case 82: return 83;  // BC5_TYPELESS -> UNORM
+    case 90: return 91;  // B8G8R8A8_TYPELESS -> UNORM
+    case 94: return 95;  // BC6H_TYPELESS -> UF16
+    case 97: return 98;  // BC7_TYPELESS -> UNORM
+    default: return 0;
+  }
+}
+
+// The view desc a replacement texture needs: its own format and shape, with a typeless DDS variant
+// mapped to the concrete member of its family (a typeless SRV is invalid and removes the device).
+bool BuildReplacementViewDesc(const TextureOverrideArm& arm, D3D12_SHADER_RESOURCE_VIEW_DESC& view,
+                              std::string& error) {
+  DXGI_FORMAT format = static_cast<DXGI_FORMAT>(arm.replaceFormat);
+  if (IsTypelessFormat(arm.replaceFormat)) {
+    const uint32_t concrete = ConcreteFormat(arm.replaceFormat);
+    if (concrete == 0) {
+      error = "replacement format is typeless";
+      return false;
+    }
+    format = static_cast<DXGI_FORMAT>(concrete);
+  }
+  view = D3D12_SHADER_RESOURCE_VIEW_DESC{};
+  view.Format = format;
+  view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  const uint32_t layers =
+      arm.replaceCube ? std::max(1u, arm.replaceArraySize / 6) : std::max(1u, arm.replaceArraySize);
+  if (arm.replaceCube) {
+    view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+    view.TextureCube.MipLevels = std::max(1u, arm.replaceMips);
+  } else if (layers > 1) {
+    view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+    view.Texture2DArray.MipLevels = std::max(1u, arm.replaceMips);
+    view.Texture2DArray.ArraySize = layers;
+  } else {
+    view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    view.Texture2D.MipLevels = std::max(1u, arm.replaceMips);
+  }
+  return true;
+}
+
+// Texture-to-texture copy of every subresource. This is what the engine itself does for linear
+// textures; for the 64KB swizzled ones it is a no-op, which the copy verification measures.
+bool CopyReplacementIntoOriginal(ID3D12Resource* destination, ID3D12Resource* source,
+                                 const D3D12_RESOURCE_DESC& desc, std::string& error) {
+  auto* device = reinterpret_cast<ID3D12Device*>(D3D12Device());
+  if (device == nullptr || destination == nullptr || source == nullptr) {
+    error = "device or resource missing";
+    return false;
+  }
+  if (!EnsureUploadQueue(device, error)) return false;
+  ComPtr<ID3D12CommandAllocator> allocator;
+  if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                            IID_PPV_ARGS(&allocator.value)))) {
+    error = "CreateCommandAllocator failed";
+    return false;
+  }
+  ComPtr<ID3D12GraphicsCommandList> list;
+  if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.value, nullptr,
+                                       IID_PPV_ARGS(&list.value)))) {
+    error = "CreateCommandList failed";
+    return false;
+  }
+  Transition(list.value, source, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+             D3D12_RESOURCE_STATE_COPY_SOURCE);
+  Transition(list.value, destination, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+             D3D12_RESOURCE_STATE_COPY_DEST);
+  for (uint32_t layer = 0; layer < desc.DepthOrArraySize; ++layer) {
+    for (uint32_t mip = 0; mip < desc.MipLevels; ++mip) {
+      D3D12_TEXTURE_COPY_LOCATION dst{};
+      dst.pResource = destination;
+      dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+      dst.SubresourceIndex = mip + layer * desc.MipLevels;
+      D3D12_TEXTURE_COPY_LOCATION src{};
+      src.pResource = source;
+      src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+      src.SubresourceIndex = dst.SubresourceIndex;
+      list.value->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    }
+  }
+  Transition(list.value, destination, D3D12_RESOURCE_STATE_COPY_DEST,
+             D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+  Transition(list.value, source, D3D12_RESOURCE_STATE_COPY_SOURCE,
+             D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+  return SubmitAndWait(device, list.value, "in-place copy", error);
+}
+
+// Reads mip 0 of any texture into rows of `rowPitch` bytes. This is the read the texture export
+// uses, and it returns correct pixels for the engine's 64KB swizzled textures, so it measures
+// whether a write into one landed.
+bool ReadMip0Into(ID3D12Resource* resource, std::vector<uint8_t>& pixels, uint32_t& rowPitch,
+                  uint32_t& rows, std::string& error) {
+  auto* device = reinterpret_cast<ID3D12Device*>(D3D12Device());
+  if (device == nullptr || resource == nullptr) {
+    error = "device or resource missing";
+    return false;
+  }
+  const D3D12_RESOURCE_DESC desc = resource->GetDesc();
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+  UINT64 totalBytes = 0;
+  UINT numRows = 0;
+  UINT64 rowSize = 0;
+  device->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, &numRows, &rowSize, &totalBytes);
+  if (totalBytes == 0 || totalBytes > (256ull << 20) || numRows == 0 || rowSize == 0) {
+    error = "mip 0 has no copyable footprint";
+    return false;
+  }
+  if (!EnsureUploadQueue(device, error)) return false;
+  ComPtr<ID3D12Resource> readback;
+  if (FAILED(CreateBuffer(device, D3D12_HEAP_TYPE_READBACK, totalBytes,
+                          D3D12_RESOURCE_STATE_COPY_DEST, readback)) ||
+      readback.value == nullptr) {
+    error = "CreateCommittedResource(readback) failed";
+    return false;
+  }
+  ComPtr<ID3D12CommandAllocator> allocator;
+  if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                            IID_PPV_ARGS(&allocator.value)))) {
+    error = "CreateCommandAllocator failed";
+    return false;
+  }
+  ComPtr<ID3D12GraphicsCommandList> list;
+  if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.value, nullptr,
+                                       IID_PPV_ARGS(&list.value)))) {
+    error = "CreateCommandList failed";
+    return false;
+  }
+  Transition(list.value, resource, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+             D3D12_RESOURCE_STATE_COPY_SOURCE);
+  D3D12_TEXTURE_COPY_LOCATION destination{};
+  destination.pResource = readback.value;
+  destination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+  destination.PlacedFootprint = footprint;
+  D3D12_TEXTURE_COPY_LOCATION origin{};
+  origin.pResource = resource;
+  origin.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+  origin.SubresourceIndex = 0;
+  list.value->CopyTextureRegion(&destination, 0, 0, 0, &origin, nullptr);
+  Transition(list.value, resource, D3D12_RESOURCE_STATE_COPY_SOURCE,
+             D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+  if (FAILED(list.value->Close())) {
+    error = "command list Close failed";
+    return false;
+  }
+  ID3D12CommandList* lists[] = {list.value};
+  g_uploadQueue->ExecuteCommandLists(1, lists);
+  ComPtr<ID3D12Fence> fence;
+  if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence.value)))) {
+    error = "CreateFence failed";
+    return false;
+  }
+  HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  if (event == nullptr) {
+    error = "CreateEvent failed";
+    return false;
+  }
+  bool completed = false;
+  if (SUCCEEDED(g_uploadQueue->Signal(fence.value, 1))) {
+    if (fence.value->GetCompletedValue() >= 1) {
+      completed = true;
+    } else if (SUCCEEDED(fence.value->SetEventOnCompletion(1, event))) {
+      completed = WaitForSingleObject(event, 5000) == WAIT_OBJECT_0;
+    }
+  }
+  CloseHandle(event);
+  if (!completed) {
+    error = "GPU readback wait timed out";
+    return false;
+  }
+  uint8_t* mapped = nullptr;
+  D3D12_RANGE range{0, static_cast<SIZE_T>(totalBytes)};
+  if (FAILED(readback.value->Map(0, &range, reinterpret_cast<void**>(&mapped))) ||
+      mapped == nullptr) {
+    error = "readback Map failed";
+    return false;
+  }
+  rowPitch = static_cast<uint32_t>(footprint.Footprint.RowPitch);
+  rows = static_cast<uint32_t>(numRows);
+  pixels.resize(static_cast<size_t>(rowPitch) * rows);
+  for (uint32_t row = 0; row < rows; ++row) {
+    std::memcpy(pixels.data() + static_cast<size_t>(row) * rowPitch,
+                mapped + static_cast<size_t>(row) * footprint.Footprint.RowPitch,
+                static_cast<size_t>(rowPitch));
+  }
+  readback.value->Unmap(0, nullptr);
+  return true;
+}
+
+// Fills the engine's texture the way the engine fills it: a placed-footprint copy from a linear
+// buffer. That is the only copy form that reaches a 64KB swizzled resource (the runtime swizzles
+// buffer->texture copies; a texture->texture copy into one is a no-op).
+bool WriteMip0FromBuffer(ID3D12Resource* destination, const D3D12_RESOURCE_DESC& desc,
+                         const TiledTarget& target, std::string& error) {
+  auto* device = reinterpret_cast<ID3D12Device*>(D3D12Device());
+  if (device == nullptr || destination == nullptr) {
+    error = "device or resource missing";
+    return false;
+  }
+  if (target.pixels.empty() || target.rows == 0) {
+    error = "replacement pixels are not loaded";
+    return false;
+  }
+  if (!EnsureUploadQueue(device, error)) return false;
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+  UINT64 totalBytes = 0;
+  UINT rows = 0;
+  UINT64 rowSize = 0;
+  device->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, &rows, &rowSize, &totalBytes);
+  if (totalBytes == 0 || rows == 0 || rowSize == 0) {
+    error = "original mip 0 has no copyable footprint";
+    return false;
+  }
+  if (rows != target.rows) {
+    error = "replacement and original disagree on mip 0 rows";
+    return false;
+  }
+  const uint32_t destinationPitch = footprint.Footprint.RowPitch;
+  if (destinationPitch < rowSize || target.rowPitch < rowSize) {
+    error = "mip 0 row pitch is too small";
+    return false;
+  }
+  ComPtr<ID3D12Resource> upload;
+  if (FAILED(CreateBuffer(device, D3D12_HEAP_TYPE_UPLOAD, totalBytes,
+                          D3D12_RESOURCE_STATE_GENERIC_READ, upload)) ||
+      upload.value == nullptr) {
+    error = "CreateCommittedResource(upload) failed";
+    return false;
+  }
+  void* mapped = nullptr;
+  D3D12_RANGE noRead{0, 0};
+  if (FAILED(upload.value->Map(0, &noRead, &mapped)) || mapped == nullptr) {
+    error = "upload Map failed";
+    return false;
+  }
+  auto* destinationBytes = static_cast<uint8_t*>(mapped) + footprint.Offset;
+  for (uint32_t row = 0; row < rows; ++row) {
+    std::memcpy(destinationBytes + static_cast<size_t>(row) * destinationPitch,
+                target.pixels.data() + static_cast<size_t>(row) * target.rowPitch,
+                static_cast<size_t>(rowSize));
+  }
+  upload.value->Unmap(0, nullptr);
+  ComPtr<ID3D12CommandAllocator> allocator;
+  if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                            IID_PPV_ARGS(&allocator.value)))) {
+    error = "CreateCommandAllocator failed";
+    return false;
+  }
+  ComPtr<ID3D12GraphicsCommandList> list;
+  if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.value, nullptr,
+                                       IID_PPV_ARGS(&list.value)))) {
+    error = "CreateCommandList failed";
+    return false;
+  }
+  Transition(list.value, destination, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+             D3D12_RESOURCE_STATE_COPY_DEST);
+  D3D12_TEXTURE_COPY_LOCATION targetLocation{};
+  targetLocation.pResource = destination;
+  targetLocation.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+  targetLocation.SubresourceIndex = 0;
+  D3D12_TEXTURE_COPY_LOCATION sourceLocation{};
+  sourceLocation.pResource = upload.value;
+  sourceLocation.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+  sourceLocation.PlacedFootprint = footprint;
+  list.value->CopyTextureRegion(&targetLocation, 0, 0, 0, &sourceLocation, nullptr);
+  Transition(list.value, destination, D3D12_RESOURCE_STATE_COPY_DEST,
+             D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+  return SubmitAndWait(device, list.value, "texture write", error);
+}
+
+// One-shot check per attempt: does the engine's texture now hold the mod's pixels? Returns
+// 1 (landed), 0 (did not land), -1 (unknown / already measured).
+int VerifyTiledCopy(uintptr_t original, const TextureOverrideArm& arm, const char* attempt) {
+  {
+    std::lock_guard lock(g_verifyMutex);
+    if (!g_verifiedTiledCopies.insert(original).second) return -1;
+  }
+  std::vector<uint8_t> expected;
+  std::vector<uint8_t> actual;
+  uint32_t expectedPitch = 0;
+  uint32_t expectedRows = 0;
+  uint32_t actualPitch = 0;
+  uint32_t actualRows = 0;
+  std::string error;
+  if (!ReadMip0Into(reinterpret_cast<ID3D12Resource*>(arm.resource), expected, expectedPitch,
+                    expectedRows, error) ||
+      !ReadMip0Into(reinterpret_cast<ID3D12Resource*>(original), actual, actualPitch, actualRows,
+                    error)) {
+    _MESSAGE("%s: %s verify ps=t%u unavailable: %s", kPluginName, attempt, arm.shaderRegister,
+             error.c_str());
+    return -1;
+  }
+  if (expectedPitch != actualPitch || expectedRows != actualRows) {
+    _MESSAGE("%s: %s verify ps=t%u shape differs (rows=%u pitch=%u vs rows=%u pitch=%u)", kPluginName,
+             attempt, arm.shaderRegister, expectedRows, expectedPitch, actualRows, actualPitch);
+    return -1;
+  }
+  size_t differing = 0;
+  size_t firstDifference = 0;
+  for (size_t i = 0; i < expected.size(); ++i) {
+    if (expected[i] == actual[i]) continue;
+    if (differing == 0) firstDifference = i;
+    ++differing;
+  }
+  _MESSAGE("%s: %s verify ps=t%u resource=0x%llX differing=%zu/%zu first=%zu landed=%d",
+           kPluginName, attempt, arm.shaderRegister, static_cast<unsigned long long>(original),
+           differing, expected.size(), firstDifference, differing == 0 ? 1 : 0);
+  return differing == 0 ? 1 : 0;
+}
+
+bool CopyKnownIneffective(uintptr_t resource) {
+  if (g_copyIneffectiveCount.load(std::memory_order_relaxed) == 0) return false;
+  std::lock_guard lock(g_copyIneffectiveMutex);
+  return g_copyIneffective.contains(resource);
+}
+
+void MarkCopyIneffective(uintptr_t resource, uint32_t shaderRegister) {
+  {
+    // The copy was already measured; let the next attempt be measured on its own.
+    std::lock_guard lock(g_verifyMutex);
+    g_verifiedTiledCopies.erase(resource);
+  }
+  std::lock_guard lock(g_copyIneffectiveMutex);
+  if (!g_copyIneffective.insert(resource).second) return;
+  g_copyIneffectiveCount.store(static_cast<uint32_t>(g_copyIneffective.size()),
+                               std::memory_order_release);
+  _MESSAGE("%s: in-place copy does not reach ps=t%u resource=0x%llX - switching that texture to buffer writes",
+           kPluginName, shaderRegister, static_cast<unsigned long long>(resource));
+}
+
+void MarkTiledWriteFailed(uintptr_t original) {
+  std::lock_guard lock(g_tiledMutex);
+  const auto found = g_tiledTargets.find(original);
+  if (found == g_tiledTargets.end() || found->second.failed) return;
+  found->second.failed = true;
+  _MESSAGE("%s: texture write does not land for resource=0x%llX - leaving it to the SRV override",
+           kPluginName, static_cast<unsigned long long>(original));
+}
+
+// Writes the mod's pixels into the engine's texture through the buffer path, reading the mod's own
+// texture back once so the rows are in the layout the copy wants. Returns true when the resource
+// currently holds the mod's pixels.
+bool EnsureTiledWrite(uintptr_t original, const TextureOverrideArm& arm,
+                      const D3D12_RESOURCE_DESC& desc, std::string& error) {
+  if (CompressedBlockBytes(static_cast<uint32_t>(desc.Format)) == 0) {
+    error = "original format is not block compressed";
+    return false;
+  }
+  // Only the replay thread inserts entries, so a pointer taken here stays valid; the GPU work below
+  // must not run under the lock or the upload hook would stall behind a fence wait.
+  TiledTarget* target = nullptr;
+  {
+    std::lock_guard lock(g_tiledMutex);
+    const bool fresh = g_tiledTargets.find(original) == g_tiledTargets.end();
+    target = &g_tiledTargets[original];
+    target->blockBytes = CompressedBlockBytes(static_cast<uint32_t>(desc.Format));
+    if (fresh) {
+      g_tiledTargetCount.store(static_cast<uint32_t>(g_tiledTargets.size()),
+                               std::memory_order_release);
+    }
+  }
+  if (target->failed) {
+    error = "previous attempt failed";
+    return false;
+  }
+  if (!target->ready) {
+    if (!ReadMip0Into(reinterpret_cast<ID3D12Resource*>(arm.resource), target->pixels,
+                      target->rowPitch, target->rows, error)) {
+      target->failed = true;
+      g_diagTiledFailures.fetch_add(1, std::memory_order_relaxed);
+      return false;
+    }
+    target->ready = true;
+  }
+  const uint64_t now = GetTickCount64();
+  if (target->writes > 0 &&
+      (!target->dirty.load(std::memory_order_relaxed) || now < target->nextWrite)) {
+    return true;  // our pixels are the most recent write
+  }
+  std::string writeError;
+  if (!WriteMip0FromBuffer(reinterpret_cast<ID3D12Resource*>(original), desc, *target,
+                           writeError)) {
+    error = writeError;
+    target->dirty.store(true, std::memory_order_relaxed);
+    target->nextWrite = now + 1000;
+    g_diagTiledFailures.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+  target->dirty.store(false, std::memory_order_relaxed);
+  target->nextWrite = now + 250;
+  ++target->writes;
+  g_diagTiledWrites.fetch_add(1, std::memory_order_relaxed);
+  return true;
 }
 
 }  // namespace
 
+// Registered as the SRV substitution callback; defined below.
+bool SubstituteModTexture(uintptr_t resource, D3D12_SHADER_RESOURCE_VIEW_DESC& desc,
+                          uintptr_t& replacement);
+// Registered as the descriptor-copy observer; defined below.
+void ObserveDescriptorCopy(uintptr_t destination, uintptr_t source, uint32_t count,
+                           uint32_t increment);
+
 void InitializeModLoader() {
   if (g_initialized) return;
   g_initialized = true;
+  // The engine's own writes tell us when an in-place copy went stale (see CopiedTexture).
+  SetTextureUploadObserver(&ObserveTextureUpload);
+  // Building the engine's SRVs for the replacement keeps them stable for every frame.
+  SetSrvSubstitutionCallback(&SubstituteModTexture);
+  // Re-pointing the engine's copied descriptors is opt-in: writing into its descriptor heaps from
+  // that hook crashed the game.
+  if (g_config.textureDescriptorFix) SetDescriptorCopyObserver(&ObserveDescriptorCopy);
+  // Tile uploads invalidate whatever the mod wrote into a streamed texture.
+  SetTiledUploadObserver(&ObserveTiledUpload);
   ScanMods();
 }
 
@@ -820,17 +1662,29 @@ void PollMods(bool force) {
     g_initialized = true;
     ScanMods();
   }
+  ProcessSourceProbes();
   VerifyPending();
   BuildPending();
   const uint64_t now = GetTickCount64();
-  if (now - g_lastDiagLog >= 5000) {
-    g_lastDiagLog = now;
-    _MESSAGE("%s: mod diag: vbSwap=%llu ibSwap=%llu drawApplied=%llu drawMissed=%llu", kPluginName,
-             static_cast<unsigned long long>(g_diagVbSwaps.load(std::memory_order_relaxed)),
-             static_cast<unsigned long long>(g_diagIbSwaps.load(std::memory_order_relaxed)),
-             static_cast<unsigned long long>(g_diagDrawApplied.load(std::memory_order_relaxed)),
-             static_cast<unsigned long long>(g_diagDrawMissed.load(std::memory_order_relaxed)));
-  }
+  if (now - g_lastDiagLog < 5000) return;
+  g_lastDiagLog = now;
+  _MESSAGE("%s: mod diag: vbSwap=%llu ibSwap=%llu drawApplied=%llu drawMissed=%llu adopt=%llu probe=%llu probeMiss=%llu hide=%llu hideVerify=%llu texRewrite=%llu texUnknown=%llu descCopy=%llu descFix=%llu tileWrite=%llu tileDirty=%llu tileFail=%llu",
+           kPluginName, static_cast<unsigned long long>(g_diagVbSwaps.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagIbSwaps.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagDrawApplied.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagDrawMissed.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagAdopted.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagProbes.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagProbeMisses.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagHides.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagHideReverified.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagTextureRewrites.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagTextureUnknown.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagDescriptorCopies.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagDescriptorFixes.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagTiledWrites.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagTiledDirty.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagTiledFailures.load(std::memory_order_relaxed)));
 }
 
 void LogMods() {
@@ -848,119 +1702,111 @@ void LogMods() {
   _MESSAGE("%s: mod loader: %zu package(s), %u verified, %u ready, %u texture(s) ready", kPluginName,
            snapshot->size(), verified, ready, textures);
   for (ModSlot* slot : *snapshot) {
-    _MESSAGE("%s: mod %s | count=%u stride=%u start=%u verified=%d ready=%d textures=%zu",
+    const auto sources = slot->sources.load(std::memory_order_acquire);
+    _MESSAGE("%s: mod %s | count=%u stride=%u start=%u verified=%d ready=%d sources=%zu textures=%zu",
              kPluginName, slot->key.c_str(), slot->count, slot->stride, slot->start,
-             slot->verified.load() ? 1 : 0, slot->ready.load() ? 1 : 0, slot->textures.size());
+             slot->verified.load() ? 1 : 0, slot->ready.load() ? 1 : 0,
+             sources != nullptr ? sources->count : 0, slot->textures.size());
   }
 }
 
 bool ApplyModVertexBinding(uint32_t* payload) {
-  if (!g_config.applyGeometry) return false;
   if (payload == nullptr || (payload[0] & 0xFF) != 0x3C) return false;
-  uint64_t bound = 0;
-  std::memcpy(&bound, payload + 2, sizeof(bound));
-  const auto snapshot = GetSnapshot();
-  for (ModSlot* slot : *snapshot) {
-    if (!slot->enabled || !slot->ready.load(std::memory_order_acquire) ||
-        !slot->verified.load(std::memory_order_acquire)) {
-      continue;
-    }
-    const uintptr_t fromVb = slot->fromVb.load(std::memory_order_acquire);
-    if (bound == 0) continue;
-    if (bound != fromVb && !HasSource(slot->sourceVbs, slot->sourceVbCount,
-                                       static_cast<uintptr_t>(bound))) {
-      continue;
-    }
-    uintptr_t replacement = slot->vb.load(std::memory_order_acquire);
-    if (replacement == 0) continue;
-    g_ownVbBytes.store(slot->vbBytes.load(std::memory_order_acquire), std::memory_order_release);
-    if (slot->vbViewRef == 0) slot->vbViewRef = bound;
-    const uintptr_t view = EnsureMeshView(slot->vbView, replacement, slot->vbViewRef);
-    if (view == 0) return false;
-    const uint64_t value = view;
-    std::memcpy(payload + 2, &value, sizeof(value));
-    payload[1] = 0;
-    g_diagVbSwaps.fetch_add(1, std::memory_order_relaxed);
-    if (!slot->appliedLogged.exchange(true, std::memory_order_acq_rel)) {
-      _MESSAGE("%s: mod applied: %s | vb=0x%llX view=0x%llX", kPluginName, slot->key.c_str(),
-               static_cast<unsigned long long>(replacement),
-               static_cast<unsigned long long>(view));
-    }
-    return true;
-  }
+  uint64_t object = 0;
+  std::memcpy(&object, payload + 2, sizeof(object));
+  g_boundVb[0].object = static_cast<uintptr_t>(object);
+  g_boundVb[0].offset = payload[1];
+  g_boundVb[0].stride = 0;
+  g_engineVbOffset = payload[1];
+  g_engineVbOffsetValid = true;
+  // Observation only: the engine's bind handler skips a bind when the token payload equals the
+  // value in the replay context, so a rewritten payload makes it skip a bind that is no longer in
+  // effect and the parts draw with each other's buffers.
   return false;
 }
 
 bool ApplyModIndexBinding(uint32_t* payload) {
-  if (!g_config.applyGeometry) return false;
   if (payload == nullptr || (payload[0] & 0xFF) != 0x3D) return false;
-  uint64_t bound = 0;
-  std::memcpy(&bound, payload + 1, sizeof(bound));
+  uint64_t object = 0;
+  std::memcpy(&object, payload + 1, sizeof(object));
+  g_boundIb = static_cast<uintptr_t>(object);
+  return false;
+}
+
+bool ApplyModDraw(const DrawSample& sample, uint32_t count, uint32_t start, uint32_t* payload,
+                  void* ctx) {
+  if (!g_config.applyGeometry) return false;
+  if (payload == nullptr || ctx == nullptr) return false;
+  if (sample.vb0 == 0 || sample.ib == 0) return false;
   const auto snapshot = GetSnapshot();
   for (ModSlot* slot : *snapshot) {
-    if (!slot->enabled || !slot->ready.load(std::memory_order_acquire) ||
-        !slot->verified.load(std::memory_order_acquire)) {
+    if (!slot->enabled) continue;
+    if (!MatchesDraw(*slot, sample, count, start)) continue;
+    if (!slot->ready.load(std::memory_order_acquire)) continue;
+    const auto sources = slot->sources.load(std::memory_order_acquire);
+    const bool known = sources != nullptr && sources->Contains(sample.vb0, sample.ib);
+    if (!known) {
+      // A pair that was never hashed may be this package after a resource reload; only a readback
+      // can tell, so ask the worker for one and let the engine's draw through unchanged meanwhile.
+      RequestSourceProbe(*slot, sample, count, sample.stride, start);
+      g_diagDrawMissed.fetch_add(1, std::memory_order_relaxed);
+      const uint64_t now = GetTickCount64();
+      static std::atomic<uint64_t> mismatchLog{0};
+      if (slot->mismatchLogs < 8 || now - slot->lastAdoptTick > 5000) {
+        ++slot->mismatchLogs;
+        if (mismatchLog.fetch_add(1, std::memory_order_relaxed) < 12) {
+          _MESSAGE("%s: mod draw mismatch: %s | vb=0x%llX src=%d ib=0x%llX src=%d", kPluginName,
+                   slot->key.c_str(), static_cast<unsigned long long>(sample.vb0),
+                   sources != nullptr && sources->ContainsVb(sample.vb0) ? 1 : 0,
+                   static_cast<unsigned long long>(sample.ib),
+                   sources != nullptr && sources->ContainsIb(sample.ib) ? 1 : 0);
+        }
+      }
       continue;
     }
-    if (bound == 0) continue;
-    if (bound != slot->fromIb.load(std::memory_order_acquire) &&
-        !HasSource(slot->sourceIbs, slot->sourceIbCount, static_cast<uintptr_t>(bound))) {
-      continue;
+    const uint32_t indexCount = slot->indexCount.load(std::memory_order_acquire);
+    if (indexCount == 0) continue;
+    std::string error;
+    if (!BindOwnGeometry(*slot, ctx, 0, error)) continue;
+    // Index range of the draw: from the first index, the whole replacement mesh.
+    payload[3] = 0;
+    payload[4] = indexCount;
+    g_diagDrawApplied.fetch_add(1, std::memory_order_relaxed);
+    if (!slot->appliedLogged.exchange(true, std::memory_order_acq_rel)) {
+      _MESSAGE("%s: mod applied: %s | vb=0x%llX view=0x%llX", kPluginName, slot->key.c_str(),
+               static_cast<unsigned long long>(slot->vb.load(std::memory_order_acquire)),
+               static_cast<unsigned long long>(sample.vb0));
     }
-    const uintptr_t replacement = slot->ib.load(std::memory_order_acquire);
-    if (replacement == 0) continue;
-    g_ownIbBytes.store(slot->ibBytes.load(std::memory_order_acquire), std::memory_order_release);
-    g_ownIbFormat.store(slot->index32.load(std::memory_order_acquire) ? 42u : 57u,
-                        std::memory_order_release);
-    if (slot->ibViewRef == 0) slot->ibViewRef = bound;
-    const uintptr_t view = EnsureMeshIbView(slot->ibView, replacement, slot->ibViewRef);
-    if (view == 0) return false;
-    const uint64_t value = view;
-    std::memcpy(payload + 1, &value, sizeof(value));
-    g_diagIbSwaps.fetch_add(1, std::memory_order_relaxed);
     return true;
   }
   return false;
 }
 
-bool ApplyModDraw(const DrawSample& sample, uint32_t count, uint32_t start, uint32_t* payload) {
-  if (!g_config.applyGeometry) return false;
-  if (payload == nullptr) return false;
-  const auto snapshot = GetSnapshot();
-  for (ModSlot* slot : *snapshot) {
-    if (!MatchesDraw(*slot, sample, count, start)) continue;
-    if (!slot->ready.load(std::memory_order_acquire) ||
-        !slot->verified.load(std::memory_order_acquire)) {
-      continue;
-    }
-    const uintptr_t ownVb = slot->vb.load(std::memory_order_acquire);
-    const uintptr_t ownVbView = slot->vbView.view.load(std::memory_order_acquire);
-    const uintptr_t ownIb = slot->ib.load(std::memory_order_acquire);
-    const uintptr_t ownIbView = slot->ibView.view.load(std::memory_order_acquire);
-    RememberSource(slot->sourceVbs, slot->sourceVbCount, sample.vb0);
-    RememberSource(slot->sourceIbs, slot->sourceIbCount, sample.ib);
-    const bool vbBound = sample.vb0 == ownVb || (ownVbView != 0 && sample.vb0 == ownVbView);
-    const bool ibBound = sample.ib == ownIb || (ownIbView != 0 && sample.ib == ownIbView);
-    if (!vbBound || !ibBound) {
-      g_diagDrawMissed.fetch_add(1, std::memory_order_relaxed);
-      static std::atomic<uint64_t> mismatchLog{0};
-      if (mismatchLog.fetch_add(1, std::memory_order_relaxed) < 12) {
-        _MESSAGE("%s: mod draw mismatch: sample vb=0x%llX ib=0x%llX own vb=0x%llX view=0x%llX ib=0x%llX view=0x%llX",
-                 kPluginName, static_cast<unsigned long long>(sample.vb0),
-                 static_cast<unsigned long long>(sample.ib),
-                 static_cast<unsigned long long>(ownVb),
-                 static_cast<unsigned long long>(ownVbView),
-                 static_cast<unsigned long long>(ownIb),
-                 static_cast<unsigned long long>(ownIbView));
-      }
-      continue;
-    }
-    payload[3] = 0;
-    payload[4] = slot->indexCount.load(std::memory_order_acquire);
-    g_diagDrawApplied.fetch_add(1, std::memory_order_relaxed);
-    return true;
+void RestoreModDrawBinding(void* ctx, const DrawSample& sample) {
+  if (ctx == nullptr) return;
+  auto* list = ContextCommandList(ctx);
+  if (list == nullptr) return;
+  D3D12_VERTEX_BUFFER_VIEW vertex{};
+  uint32_t offset = 0;
+  uint32_t stride = sample.stride;
+  if (g_boundVb[0].object == sample.vb0) {
+    offset = g_boundVb[0].offset;
+    if (g_boundVb[0].stride != 0) stride = g_boundVb[0].stride;
   }
-  return false;
+  if (EngineVertexView(sample.vb0, offset, stride, vertex)) {
+    list->IASetVertexBuffers(0, 1, &vertex);
+  }
+  if (sample.ib != 0) {
+    // The engine's 3D handler hands &object[0x40] to IASetIndexBuffer, so the view is stored inline
+    // at that offset.
+    list->IASetIndexBuffer(reinterpret_cast<const D3D12_INDEX_BUFFER_VIEW*>(sample.ib + 0x40));
+  }
+  WriteContextPointer(ctx, kCtxVertexBuffer, sample.vb0);
+  WriteContextPointer(ctx, kCtxBoundIb, sample.ib);
+  if (g_engineVbOffsetValid) {
+    WriteContextU32(ctx, kCtxVbOffset, g_engineVbOffset);
+    g_engineVbOffsetValid = false;
+  }
 }
 
 bool SkipModDraws(const DrawSample& sample, uint32_t count, uint32_t start, uint32_t* payload) {
@@ -972,9 +1818,10 @@ bool SkipModDraws(const DrawSample& sample, uint32_t count, uint32_t start, uint
     for (HideSpec& hide : slot->hides) {
       if (hide.count != count || hide.stride != sample.stride || hide.start != start) continue;
       if (hide.vbHash != 0 && hide.ibHash != 0) {
-        if (hide.verified) {
-          if (hide.verifiedVb != sample.vb0 || hide.verifiedIb != sample.ib) continue;
-        } else {
+        // The recorded pair identifies the duplicate after a reload too, so a stored pair that no
+        // longer matches is re-hashed instead of dropping the hide: hiding nothing leaves the
+        // original geometry drawn on top of the mod (visible as z-fighting flicker).
+        if (!hide.verified || hide.verifiedVb != sample.vb0 || hide.verifiedIb != sample.ib) {
           uint64_t vbHash = 0;
           uint64_t ibHash = 0;
           std::string error;
@@ -983,13 +1830,22 @@ bool SkipModDraws(const DrawSample& sample, uint32_t count, uint32_t start, uint
             continue;
           }
           if (vbHash != hide.vbHash || ibHash != hide.ibHash) continue;
+          const bool reverified = hide.verified;
           hide.verified = true;
           hide.verifiedVb = sample.vb0;
           hide.verifiedIb = sample.ib;
+          if (reverified) {
+            g_diagHideReverified.fetch_add(1, std::memory_order_relaxed);
+            _MESSAGE("%s: mod hide re-verified after a resource change: %s | count=%u stride=%u vb=0x%llX ib=0x%llX",
+                     kPluginName, slot->key.c_str(), count, sample.stride,
+                     static_cast<unsigned long long>(sample.vb0),
+                     static_cast<unsigned long long>(sample.ib));
+          }
         }
       }
       payload[3] = 0;
       payload[4] = 0;
+      g_diagHides.fetch_add(1, std::memory_order_relaxed);
       static std::atomic<uint64_t> hideLog{0};
       if (hideLog.fetch_add(1, std::memory_order_relaxed) < 8) {
         _MESSAGE("%s: mod hide draw: %s | count=%u stride=%u start=%u", kPluginName,
@@ -1001,7 +1857,8 @@ bool SkipModDraws(const DrawSample& sample, uint32_t count, uint32_t start, uint
   return false;
 }
 
-void ArmTextureOverrides(const DrawSample& sample, uint32_t count, uint32_t start) {  g_armedCount = 0;
+void ArmTextureOverrides(const DrawSample& sample, uint32_t count, uint32_t start) {
+  g_armedCount = 0;
   if (!g_config.applyTextures) return;
   const auto snapshot = GetSnapshot();
   if (snapshot->empty() || !sample.ok) return;
@@ -1041,161 +1898,64 @@ uint32_t ArmedTextureOverrides(TextureOverrideArm* arms, uint32_t capacity) {
   return count;
 }
 
-
-uint32_t ConcreteFormat(uint32_t format) {
-  switch (format) {
-    case 1: return 2;    // R32G32B32A32_TYPELESS -> FLOAT
-    case 10: return 11;  // R16G16B16A16_TYPELESS -> FLOAT
-    case 15: return 16;  // R32G32_TYPELESS -> FLOAT
-    case 23: return 24;  // R10G10B10A2_TYPELESS -> UNORM
-    case 27: return 28;  // R8G8B8A8_TYPELESS -> UNORM
-    case 34: return 35;  // R16G16_TYPELESS -> FLOAT
-    case 48: return 49;  // R8G8_TYPELESS -> UNORM
-    case 70: return 71;  // BC1_TYPELESS -> UNORM
-    case 73: return 74;  // BC2_TYPELESS -> UNORM
-    case 76: return 77;  // BC3_TYPELESS -> UNORM
-    case 79: return 80;  // BC4_TYPELESS -> UNORM
-    case 82: return 83;  // BC5_TYPELESS -> UNORM
-    case 90: return 91;  // B8G8R8A8_TYPELESS -> UNORM
-    case 94: return 95;  // BC6H_TYPELESS -> UF16
-    case 97: return 98;  // BC7_TYPELESS -> UNORM
-    default: return 0;
-  }
-}
-
-bool CopyReplacementIntoOriginal(ID3D12Resource* destination, ID3D12Resource* source,
-                                 const D3D12_RESOURCE_DESC& desc, std::string& error) {
-  auto* device = reinterpret_cast<ID3D12Device*>(D3D12Device());
-  if (device == nullptr || destination == nullptr || source == nullptr) {
-    error = "device or resource missing";
-    return false;
-  }
-  if (g_uploadQueue == nullptr) {
-    D3D12_COMMAND_QUEUE_DESC queueDesc{};
-    queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-    if (FAILED(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&g_uploadQueue)))) {
-      error = "CreateCommandQueue failed";
-      return false;
-    }
-  }
-  ComPtr<ID3D12CommandAllocator> allocator;
-  if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
-                                            IID_PPV_ARGS(&allocator.value)))) {
-    error = "CreateCommandAllocator failed";
-    return false;
-  }
-  ComPtr<ID3D12GraphicsCommandList> list;
-  if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.value,
-                                       nullptr, IID_PPV_ARGS(&list.value)))) {
-    error = "CreateCommandList failed";
-    return false;
-  }
-  Transition(list.value, source, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
-             D3D12_RESOURCE_STATE_COPY_SOURCE);
-  Transition(list.value, destination, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
-             D3D12_RESOURCE_STATE_COPY_DEST);
-  for (uint32_t layer = 0; layer < desc.DepthOrArraySize; ++layer) {
-    for (uint32_t mip = 0; mip < desc.MipLevels; ++mip) {
-      D3D12_TEXTURE_COPY_LOCATION dst{};
-      dst.pResource = destination;
-      dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-      dst.SubresourceIndex = mip + layer * desc.MipLevels;
-      D3D12_TEXTURE_COPY_LOCATION src{};
-      src.pResource = source;
-      src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-      src.SubresourceIndex = dst.SubresourceIndex;
-      list.value->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-    }
-  }
-  Transition(list.value, destination, D3D12_RESOURCE_STATE_COPY_DEST,
-             D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
-  Transition(list.value, source, D3D12_RESOURCE_STATE_COPY_SOURCE,
-             D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
-  if (FAILED(list.value->Close())) {
-    error = "command list Close failed";
-    return false;
-  }
-  ID3D12CommandList* lists[] = {list.value};
-  g_uploadQueue->ExecuteCommandLists(1, lists);
-  ComPtr<ID3D12Fence> fence;
-  if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence.value)))) {
-    error = "CreateFence failed";
-    return false;
-  }
-  HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-  if (event == nullptr) {
-    error = "CreateEvent failed";
-    return false;
-  }
-  if (FAILED(g_uploadQueue->Signal(fence.value, 1))) {
-    CloseHandle(event);
-    error = "queue Signal failed";
-    return false;
-  }
-  if (fence.value->GetCompletedValue() < 1) {
-    if (FAILED(fence.value->SetEventOnCompletion(1, event))) {
-      CloseHandle(event);
-      error = "SetEventOnCompletion failed";
-      return false;
-    }
-    if (WaitForSingleObject(event, 30000) != WAIT_OBJECT_0) {
-      CloseHandle(event);
-      error = "GPU copy wait timed out";
-      return false;
-    }
-  }
-  CloseHandle(event);
-  return true;
-}
-
-bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, std::string& error) {
+bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, uintptr_t original,
+                          std::string& error) {
   auto* device = reinterpret_cast<ID3D12Device*>(D3D12Device());
   if (device == nullptr || arm.resource == 0 || descriptor == 0) {
     error = "device or resource missing";
     return false;
   }
-  const uintptr_t currentSrv = FindShaderResourceViewResource(descriptor);
-  if (currentSrv == arm.resource) return true;  // already points at our replacement
+  if (original == arm.resource) return true;  // already points at our replacement
+  if (original == 0) g_diagTextureUnknown.fetch_add(1, std::memory_order_relaxed);
   if (arm.shaderRegister == 3) {
     static std::atomic<uint64_t> t3Log{0};
     if (t3Log.fetch_add(1, std::memory_order_relaxed) < 24) {
       _MESSAGE("%s: t3 descriptor=0x%llX current=0x%llX ours=0x%llX", kPluginName,
                static_cast<unsigned long long>(descriptor),
-               static_cast<unsigned long long>(currentSrv),
+               static_cast<unsigned long long>(original),
                static_cast<unsigned long long>(arm.resource));
     }
   }
   D3D12_RESOURCE_DESC originalDesc{};
   bool haveOriginal = false;
   if (arm.hasOriginal) {
-    const uintptr_t bound = FindShaderResourceViewResource(descriptor);
-    if (bound == 0) {
+    if (original == 0) {
       error = "original texture is not tracked";
       return false;
     }
-    originalDesc = reinterpret_cast<ID3D12Resource*>(bound)->GetDesc();
+    originalDesc = reinterpret_cast<ID3D12Resource*>(original)->GetDesc();
     haveOriginal = true;
-    if (arm.shaderRegister != 0) {
-    if (originalDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+    if (arm.shaderRegister != 0 &&
+        originalDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
       error = "original is not a 2D texture";
       return false;
     }
-    if (arm.originalWidth != 0 && originalDesc.Width != arm.originalWidth) {
-      error = "original width mismatch";
-      return false;
+    // The recorded properties guard the in-place copy, not the SRV override: a reload can hand the
+    // same material slot a different mip chain, and refusing to override then leaves the original.
+    const bool shapeMatches =
+        (arm.originalWidth == 0 || originalDesc.Width == arm.originalWidth) &&
+        (arm.originalHeight == 0 || originalDesc.Height == arm.originalHeight) &&
+        (arm.originalMips == 0 || originalDesc.MipLevels == arm.originalMips) &&
+        (arm.originalArraySize == 0 || originalDesc.DepthOrArraySize == arm.originalArraySize);
+    if (!shapeMatches) {
+      static std::atomic<uint64_t> shapeLog{0};
+      if (shapeLog.fetch_add(1, std::memory_order_relaxed) < 24) {
+        _MESSAGE("%s: texture override ps=t%u: original differs from export (fmt=%u %llux%llu mips=%u array=%u vs fmt=%u %ux%u mips=%u array=%u) - using SRV override",
+                 kPluginName, arm.shaderRegister, static_cast<uint32_t>(originalDesc.Format),
+                 static_cast<unsigned long long>(originalDesc.Width),
+                 static_cast<unsigned long long>(originalDesc.Height), originalDesc.MipLevels,
+                 originalDesc.DepthOrArraySize, arm.originalFormat, arm.originalWidth,
+                 arm.originalHeight, arm.originalMips, arm.originalArraySize);
+      }
     }
-    if (arm.originalHeight != 0 && originalDesc.Height != arm.originalHeight) {
-      error = "original height mismatch";
-      return false;
-    }
-    if (arm.originalMips != 0 && originalDesc.MipLevels != arm.originalMips) {
-      error = "original mip count mismatch";
-      return false;
-    }
-    if (arm.originalArraySize != 0 && originalDesc.DepthOrArraySize != arm.originalArraySize) {
-      error = "original array size mismatch";
-      return false;
-    }
+  }
+  if (haveOriginal && arm.resource != 0) {
+    // Remember original -> replacement so SRVs the engine builds from now on start out pointing at
+    // the replacement instead of being rewritten at every draw.
+    std::lock_guard lock(g_textureMutex);
+    const auto found = g_textureTargets.find(original);
+    if (found == g_textureTargets.end() || found->second.resource != arm.resource) {
+      g_textureTargets[original] = arm;
     }
   }
   if (haveOriginal && arm.shaderRegister == 3) {
@@ -1209,26 +1969,86 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, s
                arm.replaceHeight, arm.replaceMips, arm.replaceArraySize);
     }
   }
-  if (haveOriginal && originalDesc.Format == arm.replaceFormat &&
-      originalDesc.Width == arm.replaceWidth && originalDesc.Height == arm.replaceHeight &&
-      originalDesc.MipLevels == arm.replaceMips &&
-      originalDesc.DepthOrArraySize == arm.replaceArraySize) {    const uintptr_t boundResource = FindShaderResourceViewResource(descriptor);
-    bool alreadyCopied = false;
-    {
-      std::lock_guard lock(g_copiedMutex);
-      alreadyCopied = g_copiedTextures.count(boundResource) != 0;
+  const bool sameShape = haveOriginal && originalDesc.Format == arm.replaceFormat &&
+                         originalDesc.Width == arm.replaceWidth &&
+                         originalDesc.Height == arm.replaceHeight &&
+                         originalDesc.MipLevels == arm.replaceMips &&
+                         originalDesc.DepthOrArraySize == arm.replaceArraySize;
+  const bool swizzled = haveOriginal && IsSwizzledTextureLayout(originalDesc.Layout);
+  const bool copyWorks = original != 0 && !CopyKnownIneffective(original);
+  const bool bufferWrite = sameShape && copyWorks && haveOriginal &&
+                           (swizzled || g_config.textureTileWrite);
+  const bool copyable = sameShape && copyWorks && !bufferWrite;
+  if (bufferWrite) {
+    std::string writeError;
+    if (EnsureTiledWrite(original, arm, originalDesc, writeError)) {
+      static std::atomic<uint64_t> writeLog{0};
+      if (writeLog.fetch_add(1, std::memory_order_relaxed) < 16) {
+        _MESSAGE("%s: texture written into original resource ps=t%u resource=0x%llX", kPluginName,
+                 arm.shaderRegister, static_cast<unsigned long long>(original));
+      }
+      const int landed = VerifyTiledCopy(original, arm, "texture write");
+      if (landed != 0) return true;
+      MarkTiledWriteFailed(original);
+    } else {
+      static std::atomic<uint64_t> writeFailLog{0};
+      if (writeFailLog.fetch_add(1, std::memory_order_relaxed) < 8) {
+        _MESSAGE("%s: texture write unavailable ps=t%u: %s - using SRV override", kPluginName,
+                 arm.shaderRegister, writeError.c_str());
+      }
     }
-    if (alreadyCopied) return true;
+  }
+  if (copyable) {
+    const uintptr_t boundResource = original;
+    if (boundResource == 0) {
+      error = "original texture is not tracked";
+      return false;
+    }
+    const uint64_t now = GetTickCount64();
+    uint32_t uploads = 0;
+    bool upToDate = false;
+    bool throttled = false;
+    {
+      std::lock_guard lock(g_textureMutex);
+      const bool fresh = g_copiedTextures.find(boundResource) == g_copiedTextures.end();
+      CopiedTexture& state = g_copiedTextures[boundResource];
+      if (fresh) {
+        g_copiedTextureCount.store(static_cast<uint32_t>(g_copiedTextures.size()),
+                                   std::memory_order_release);
+      }
+      // A recycled address can carry a different texture now; the recorded shape tells us.
+      if (state.width != originalDesc.Width || state.height != originalDesc.Height ||
+          state.format != static_cast<uint32_t>(originalDesc.Format) ||
+          state.mips != originalDesc.MipLevels ||
+          state.arraySize != originalDesc.DepthOrArraySize) {
+        state = CopiedTexture{};
+        state.width = originalDesc.Width;
+        state.height = originalDesc.Height;
+        state.format = static_cast<uint32_t>(originalDesc.Format);
+        state.mips = originalDesc.MipLevels;
+        state.arraySize = originalDesc.DepthOrArraySize;
+      }
+      uploads = state.uploads;
+      upToDate = state.copied && state.copiedUploads == state.uploads;
+      throttled = !upToDate && now < state.nextCopy;
+    }
+    if (upToDate || throttled) return true;
     std::string copyError;
     if (CopyReplacementIntoOriginal(reinterpret_cast<ID3D12Resource*>(boundResource),
                                     reinterpret_cast<ID3D12Resource*>(arm.resource),
                                     originalDesc, copyError)) {
       {
-        std::lock_guard lock(g_copiedMutex);
-        g_copiedTextures.insert(boundResource);
+        std::lock_guard lock(g_textureMutex);
+        CopiedTexture& state = g_copiedTextures[boundResource];
+        state.copied = true;
+        state.copiedUploads = uploads;  // an upload during the copy leaves uploads ahead
+        state.nextCopy = now + 400;
       }
-      _MESSAGE("%s: texture copied into original resource ps=t%u resource=0x%llX", kPluginName,
-               arm.shaderRegister, static_cast<unsigned long long>(boundResource));
+      _MESSAGE("%s: texture copied into original resource ps=t%u resource=0x%llX (uploads=%u layout=%u)",
+               kPluginName, arm.shaderRegister, static_cast<unsigned long long>(boundResource),
+               uploads, static_cast<uint32_t>(originalDesc.Layout));
+      const int landed = VerifyTiledCopy(boundResource, arm, "copy");
+      if (landed == 0) MarkCopyIneffective(boundResource, arm.shaderRegister);
       return true;
     }
     error = "in-place copy failed: " + copyError;
@@ -1238,34 +2058,91 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, s
                copyError.c_str());
     }
   }
-  DXGI_FORMAT srvFormat = static_cast<DXGI_FORMAT>(arm.replaceFormat);
-  if (IsTypelessFormat(arm.replaceFormat)) {
-    // A DDS DX10 header may carry the typeless variant (t16 does); a typeless SRV is invalid
-    // and would remove the device, so use the concrete variant of the replacement's own family.
-    const uint32_t concrete = ConcreteFormat(arm.replaceFormat);
-    if (concrete == 0) {
-      error = "replacement format is typeless";
-      return false;
-    }
-    srvFormat = static_cast<DXGI_FORMAT>(concrete);
-  }
   D3D12_SHADER_RESOURCE_VIEW_DESC view{};
-  view.Format = srvFormat;
-  view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-  const uint32_t layers =
-      arm.replaceCube ? std::max(1u, arm.replaceArraySize / 6) : std::max(1u, arm.replaceArraySize);
-  if (arm.replaceCube) {
-    view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
-    view.TextureCube.MipLevels = std::max(1u, arm.replaceMips);
-  } else if (layers > 1) {
-    view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
-    view.Texture2DArray.MipLevels = std::max(1u, arm.replaceMips);
-    view.Texture2DArray.ArraySize = layers;
-  } else {
-    view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    view.Texture2D.MipLevels = std::max(1u, arm.replaceMips);
-  }
+  if (!BuildReplacementViewDesc(arm, view, error)) return false;
   device->CreateShaderResourceView(reinterpret_cast<ID3D12Resource*>(arm.resource), &view,
                                    D3D12_CPU_DESCRIPTOR_HANDLE{descriptor});
+  {
+    std::lock_guard lock(g_textureMutex);
+    if (g_overriddenDescriptors.size() < 512 &&
+        g_overriddenDescriptors.find(descriptor) == g_overriddenDescriptors.end()) {
+      g_overriddenDescriptors[descriptor] = arm;
+      g_overriddenCount.store(static_cast<uint32_t>(g_overriddenDescriptors.size()),
+                              std::memory_order_release);
+      const uintptr_t low = g_overriddenLow.load(std::memory_order_relaxed);
+      if (low == 0 || descriptor < low) g_overriddenLow.store(descriptor, std::memory_order_relaxed);
+      if (descriptor > g_overriddenHigh.load(std::memory_order_relaxed)) {
+        g_overriddenHigh.store(descriptor, std::memory_order_relaxed);
+      }
+    }
+  }
+  g_diagTextureRewrites.fetch_add(1, std::memory_order_relaxed);
   return true;
 }
+
+bool SubstituteModTexture(uintptr_t resource, D3D12_SHADER_RESOURCE_VIEW_DESC& desc,
+                          uintptr_t& replacement) {
+  if (resource == 0) return false;
+  TextureOverrideArm arm;
+  {
+    std::lock_guard lock(g_textureMutex);
+    const auto found = g_textureTargets.find(resource);
+    if (found == g_textureTargets.end()) return false;
+    arm = found->second;
+  }
+  if (arm.resource == 0) return false;
+  std::string error;
+  D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+  if (!BuildReplacementViewDesc(arm, view, error)) return false;
+  desc = view;
+  replacement = arm.resource;
+  return true;
+}
+
+// Only used when TextureDescriptorFix is enabled: re-point the descriptors the mod owns in a copy
+// right after the engine made it. Writing into the engine's descriptor heaps can crash the game, so
+// this stays opt-in.
+void ObserveDescriptorCopy(uintptr_t destination, uintptr_t source, uint32_t count,
+                           uint32_t increment) {
+  (void)source;
+  if (count == 0 || increment == 0 || destination == 0) return;
+  g_diagDescriptorCopies.fetch_add(1, std::memory_order_relaxed);
+  if (g_overriddenCount.load(std::memory_order_relaxed) == 0) return;
+  const uint64_t span = static_cast<uint64_t>(count - 1) * increment;
+  if (span > UINTPTR_MAX) return;
+  const uintptr_t last = destination + static_cast<uintptr_t>(span);
+  if (last < g_overriddenLow.load(std::memory_order_relaxed) ||
+      destination > g_overriddenHigh.load(std::memory_order_relaxed)) {
+    return;
+  }
+  auto* device = reinterpret_cast<ID3D12Device*>(D3D12Device());
+  if (device == nullptr) return;
+  constexpr uint32_t kMaxFixes = 16;
+  uintptr_t handles[kMaxFixes] = {};
+  TextureOverrideArm arms[kMaxFixes];
+  uint32_t found = 0;
+  {
+    std::lock_guard lock(g_textureMutex);
+    for (const auto& entry : g_overriddenDescriptors) {
+      if (found == kMaxFixes) break;
+      const uintptr_t handle = entry.first;
+      if (handle < destination || handle > last) continue;
+      if ((handle - destination) % increment != 0) continue;
+      handles[found] = handle;
+      arms[found] = entry.second;
+      ++found;
+    }
+  }
+  for (uint32_t i = 0; i < found; ++i) {
+    if (arms[i].resource == 0) continue;
+    D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+    std::string error;
+    if (!BuildReplacementViewDesc(arms[i], view, error)) continue;
+    auto* resource = reinterpret_cast<ID3D12Resource*>(arms[i].resource);
+    if (resource == nullptr) continue;
+    D3D12_CPU_DESCRIPTOR_HANDLE copied{handles[i]};
+    device->CreateShaderResourceView(resource, &view, copied);
+    g_diagDescriptorFixes.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+

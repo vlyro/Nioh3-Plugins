@@ -67,6 +67,14 @@ thread_local CommandListState g_states[8];
 thread_local bool g_captureArmed = false;
 thread_local DrawTextureCaptureRequest g_armedRequest;
 
+// Per slot outcome counters, dumped every ten seconds. "The texture is still the original" can
+// mean three very different things (the override never ran, it was skipped, or it ran and was
+// overwritten), and this line separates them without a per-draw log.
+std::atomic<uint32_t> g_overrideApplied[16];
+std::atomic<uint32_t> g_overrideSkipped[16];
+std::atomic<uint32_t> g_overrideDraws{0};
+std::atomic<uint64_t> g_overrideDumpTick{0};
+
 struct PendingCapture {
   DrawTextureCaptureRequest request;
   bool completed = false;
@@ -283,16 +291,41 @@ void CaptureDraw(void* list) {
   }
 }
 
+// A layer of indirection the plugin cannot use: D3D12 lets only one shader-visible heap of each
+// type be bound, so binding a second CBV/SRV/UAV heap would invalidate every table the engine
+// bound from its own heap. Overriding therefore has to happen inside the engine's heap (see
+// ApplyDrawTextureOverrides) and the fix belongs where the engine's views are created or copied.
+
 void ApplyDrawTextureOverrides(void* list) {
   TextureOverrideArm arms[16];
   const uint32_t armed = ArmedTextureOverrides(arms, 16);
   if (armed == 0) return;
+  g_overrideDraws.fetch_add(1, std::memory_order_relaxed);
+  const uint64_t dumpNow = GetTickCount64();
+  if (dumpNow - g_overrideDumpTick.load(std::memory_order_relaxed) >= 10000) {
+    g_overrideDumpTick.store(dumpNow, std::memory_order_relaxed);
+    char text[512] = {};
+    size_t used = 0;
+    for (uint32_t slot = 0; slot < 16; ++slot) {
+      const uint32_t applied = g_overrideApplied[slot].load(std::memory_order_relaxed);
+      const uint32_t skipped = g_overrideSkipped[slot].load(std::memory_order_relaxed);
+      if (applied == 0 && skipped == 0) continue;
+      const int written = std::snprintf(text + used, sizeof(text) - used, " t%u=%u/%u", slot,
+                                        applied, skipped);
+      if (written <= 0 || used + static_cast<size_t>(written) >= sizeof(text)) break;
+      used += static_cast<size_t>(written);
+    }
+    _MESSAGE("%s: texture override stats (applied/skipped):%s draws=%llu", kPluginName,
+             used > 0 ? text : " none",
+             static_cast<unsigned long long>(g_overrideDraws.load(std::memory_order_relaxed)));
+  }
   try {
     CommandListState& state = StateFor(list);
     const auto layout = state.pixelLayout;
     if (layout == nullptr || !layout->known) return;
     for (uint32_t i = 0; i < armed; ++i) {
       if (arms[i].psHash != 0 && layout->pixelShaderHash != arms[i].psHash) continue;
+      const uint32_t slotIndex = arms[i].shaderRegister < 16 ? arms[i].shaderRegister : 15;
       const PixelSrvBinding* binding = nullptr;
       for (const auto& candidate : layout->bindings) {
         if (candidate.shaderRegister == arms[i].shaderRegister &&
@@ -322,14 +355,17 @@ void ApplyDrawTextureOverrides(void* list) {
       }
       const uintptr_t descriptor =
           cpuBase + static_cast<uintptr_t>(binding->descriptorOffset) * boundHeap->increment;
+      const uintptr_t original = FindShaderResourceViewResource(descriptor);
       std::string error;
-      if (!ApplyTextureOverride(arms[i], descriptor, error)) {
+      if (!ApplyTextureOverride(arms[i], descriptor, original, error)) {
+        g_overrideSkipped[slotIndex].fetch_add(1, std::memory_order_relaxed);
         static uint64_t reported = 0;
         if (reported++ < 8) {
           _MESSAGE("%s: texture override skipped ps=t%u: %s", kPluginName,
                    arms[i].shaderRegister, error.c_str());
         }
       } else {
+        g_overrideApplied[slotIndex].fetch_add(1, std::memory_order_relaxed);
         static uint64_t applied = 0;
         if (applied++ < 8) {
           _MESSAGE("%s: texture override applied ps=t%u descriptor=0x%llX", kPluginName,

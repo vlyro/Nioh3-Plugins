@@ -42,6 +42,56 @@ ApplyTextures=1
 
 日志：`logs/Nioh3ModLoader.log`。
 
+## 资源重载 / 幻化
+
+游戏重新加载模型资源（例如幻化切走再切回）会换掉 draw 用的 view 对象。插件的处理：
+
+1. 每个 draw 先看 replay context 里这一帧实际绑的 VB/IB，用 `mod.ini` 的 `vbHash` / `ibHash`
+   回读校验这一对；
+2. 两个 hash 都匹配 → 成对记成新的来源（`SourceSet`），**只在这一条 draw 上**换成 mod 的
+   VB/IB，画完立刻把引擎原来的 view 绑回去；
+3. 这一对还没校验过（包括重载后只有 IB 换了、VB 还是已知来源的情况）→ 异步回读校验；
+   hash 不对就拒绝，避免把别的 mesh 的 bind 换成 mod 的几何；
+4. 同一个候选对不会连续重试，失败按 1s→15s 退避，不做每秒全量扫描。
+
+注意：插件的 3C/3D 钩子只观察、不改写引擎的 bind token，也不改 token 里的 draw 计数——引擎
+靠“payload 等于 context 就跳过 bind”的快路径工作，改写录制数据会让别的 draw 用错缓冲
+（武器各部件互相串、模型炸开）。
+
+日志：
+
+```text
+mod source re-adopted: <包> | vb=0x... ib=0x...
+```
+
+当前几何能在资源重载/幻化后自动恢复，不需要按 F9。
+
+贴图也能恢复，但**会闪**：重载后这些贴图变成 64KB swizzled 资源，原地拷贝对它们无效，
+只能每帧改写引擎描述符；而引擎每帧又会把原图写回同一个描述符，GPU 执行时读到哪个取决于
+时序，于是表现成闪烁。往引擎自己的描述符内存里写（`TextureDescriptorFix=1`，实验项）能
+让贴图常驻，但实测会让游戏启动后不久闪退（同一描述符地址会被引擎按 CBV/UAV/SRV 复用，
+写进去的 SRV 会被当成别的类型绑定），**默认关闭**。
+
+所以：要画面完全不闪，用
+
+```ini
+ApplyGeometry=1
+ApplyTextures=0
+```
+
+几何不受影响；要贴图（可接受闪烁）就 `ApplyTextures=1`。
+
+### 贴图：引擎自己的写入会让拷贝过期
+
+能原地拷贝的贴图（格式/尺寸/mips/array 完全一致）会被写进引擎自己的资源。游戏是按 64KB
+tile 流式上传的，重载时我们的拷贝往往早于流式上传完成，剩下的 tile 会把 mod 像素覆盖回原图。
+所以每个已拷贝资源都记录“引擎写了多少次”，写入次数一变就重拷：
+
+- 引擎的写入由 `CopyTextureRegion` / `CopyResource` 钩子报告，mod 自己的拷贝不计入；
+- 同一个资源 400ms 内最多重拷一次，避免流式上传期间每帧一次 GPU 拷贝；
+- 重载后原始贴图属性若和导出时不同，会退回到每帧 SRV 改写（日志
+  `original differs from export ... using SRV override`）。
+
 ## 导出包格式
 
 F12 生成的目录（`Nioh3ModLoader_exports/Export_*`）可以直接放进 `mods`：

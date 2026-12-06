@@ -35,7 +35,8 @@ struct MeshView {
   std::atomic<uint32_t> slot{0};
 };
 
-uintptr_t EnsureMeshView(MeshView& state, uintptr_t buffer, uintptr_t reference);
+uintptr_t EnsureMeshView(MeshView& state, uintptr_t buffer, uintptr_t reference,
+                         bool forceRebuild = false);
 uintptr_t EnsureMeshIbView(MeshView& state, uintptr_t buffer, uintptr_t reference);
 
 extern std::atomic<uint64_t> g_ownVbBytes;   // byte size of our vertex buffer

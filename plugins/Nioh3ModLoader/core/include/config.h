@@ -18,6 +18,13 @@ struct Config {
 
   bool applyGeometry = true;
   bool applyTextures = true;
+  // Re-point the engine's copied descriptors at the mod's textures right after the engine copies
+  // them. Kept off by default - every variant of writing into the engine's own descriptor heaps
+  // from that hook crashed the game shortly after launch.
+  bool textureDescriptorFix = false;
+  // Write a 64KB-swizzled texture with CopyTiles instead of CopyTextureRegion. Off means the
+  // in-place copy is used for those textures as well, which is the thing being measured.
+  bool textureTileWrite = false;
 };
 
 extern Config g_config;

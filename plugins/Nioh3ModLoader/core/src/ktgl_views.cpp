@@ -71,10 +71,12 @@ uintptr_t CurrentOwnView() {
   return g_ownView.view.load(std::memory_order_acquire);
 }
 
-uintptr_t EnsureMeshView(MeshView& state, uintptr_t buffer, uintptr_t reference) {
+uintptr_t EnsureMeshView(MeshView& state, uintptr_t buffer, uintptr_t reference,
+                         bool forceRebuild) {
   MeshView& g_ownView = state;
   const uintptr_t existing = g_ownView.view.load(std::memory_order_acquire);
-  if (existing != 0 && g_ownView.reference.load(std::memory_order_acquire) == reference &&
+  if (!forceRebuild && existing != 0 &&
+      g_ownView.reference.load(std::memory_order_acquire) == reference &&
       g_ownView.buffer.load(std::memory_order_acquire) == buffer) {
     return existing;
   }

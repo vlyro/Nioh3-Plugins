@@ -75,6 +75,7 @@ FnCopyBufferRegion g_origCopyBufferRegion = nullptr;
 FnCopyTiles g_origCopyTiles = nullptr;
 std::atomic<uint64_t> g_copyTilesCalls{0};
 std::atomic<uint32_t> g_copyTilesLog{0};
+TiledUploadObserver g_tiledUploadObserver = nullptr;
 std::atomic<uint32_t> g_copyResourceEdges{0};
 // Retries are allowed: the first attempts can run before the device is ready, and latching
 // on the first failure disabled the whole feature for the session.
@@ -462,9 +463,9 @@ void HookCopyTiles(void* self, void* tiledResource, const void* startCoordinate,
                    const void* regionSize, void* buffer, uint64_t bufferOffset, uint32_t flags) {
   const FnCopyTiles original = g_origCopyTiles;
   if (original == nullptr) return;
+  const uintptr_t resource = reinterpret_cast<uintptr_t>(tiledResource);
   try {
     g_copyTilesCalls.fetch_add(1, std::memory_order_relaxed);
-    const uintptr_t resource = reinterpret_cast<uintptr_t>(tiledResource);
     const uint32_t index = g_copyTilesLog.fetch_add(1, std::memory_order_relaxed);
     if (index < 24 || resource == DiagnosticTextureResource()) {
       uint32_t tiles = 0;
@@ -486,6 +487,7 @@ void HookCopyTiles(void* self, void* tiledResource, const void* startCoordinate,
   } catch (...) {
   }
   original(self, tiledResource, startCoordinate, regionSize, buffer, bufferOffset, flags);
+  if (g_tiledUploadObserver != nullptr) g_tiledUploadObserver(resource);
 }
 
 }  // namespace
@@ -910,6 +912,9 @@ using FnCopyDescriptorsSimple = void (*)(void* self, uint32_t count, uint64_t de
 using FnGetDescriptorHandleIncrementSize = uint32_t (*)(void* self, uint32_t heapType);
 FnCreateShaderResourceView g_origCreateShaderResourceView = nullptr;
 FnCopyDescriptorsSimple g_origCopyDescriptorsSimple = nullptr;
+SrvSubstitutionCallback g_srvSubstitution = nullptr;
+DescriptorCopyObserver g_descriptorCopyObserver = nullptr;
+thread_local bool g_copySuppressed = false;
 
 void StoreShaderResourceView(uintptr_t destination, uintptr_t resource,
                              const D3D12_SHADER_RESOURCE_VIEW_DESC* desc) {
@@ -945,9 +950,21 @@ void HookCreateShaderResourceView(void* self, void* resource,
                                   uint64_t destination) {
   const FnCreateShaderResourceView original = g_origCreateShaderResourceView;
   if (original == nullptr) return;
-  original(self, resource, desc, destination);
+  void* created = resource;
+  D3D12_SHADER_RESOURCE_VIEW_DESC substituted{};
+  const D3D12_SHADER_RESOURCE_VIEW_DESC* createdDesc = desc;
+  if (g_srvSubstitution != nullptr && resource != nullptr && desc != nullptr) {
+    substituted = *desc;
+    uintptr_t replacement = 0;
+    if (g_srvSubstitution(reinterpret_cast<uintptr_t>(resource), substituted, replacement) &&
+        replacement != 0) {
+      created = reinterpret_cast<void*>(replacement);
+      createdDesc = &substituted;
+    }
+  }
+  original(self, created, createdDesc, destination);
   StoreShaderResourceView(static_cast<uintptr_t>(destination),
-                          reinterpret_cast<uintptr_t>(resource), desc);
+                          reinterpret_cast<uintptr_t>(created), createdDesc);
 }
 
 bool FindCachedShaderResourceView(uintptr_t handle, D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
@@ -999,6 +1016,7 @@ void HookCopyDescriptorsSimple(void* self, uint32_t count, uint64_t destination,
   const FnCopyDescriptorsSimple original = g_origCopyDescriptorsSimple;
   if (original == nullptr) return;
   original(self, count, destination, source, heapType);
+  if (g_copySuppressed) return;
   if (heapType != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) return;
   const uint32_t increment = g_srvDescriptorSize.load(std::memory_order_acquire);
   if (increment == 0) return;
@@ -1015,6 +1033,10 @@ void HookCopyDescriptorsSimple(void* self, uint32_t count, uint64_t destination,
     } else {
       InvalidateCachedShaderResourceView(dst);
     }
+  }
+  if (g_descriptorCopyObserver != nullptr) {
+    g_descriptorCopyObserver(static_cast<uintptr_t>(destination), static_cast<uintptr_t>(source),
+                             count, increment);
   }
 }
 
@@ -1076,6 +1098,22 @@ long HookD3D12CreateDevice(void* adapter, uint32_t minFeatureLevel, const Guid* 
 }
 
 }  // namespace
+
+void SetSrvSubstitutionCallback(SrvSubstitutionCallback callback) {
+  g_srvSubstitution = callback;
+}
+
+void SetDescriptorCopyObserver(DescriptorCopyObserver observer) {
+  g_descriptorCopyObserver = observer;
+}
+
+void SetDescriptorCopySuppressed(bool suppressed) {
+  g_copySuppressed = suppressed;
+}
+
+void SetTiledUploadObserver(TiledUploadObserver observer) {
+  g_tiledUploadObserver = observer;
+}
 
 // Installs the device hook for one already-loaded d3d12 module. Called as soon as the
 // module exists (from the loader hook) and again from the worker as a fallback.

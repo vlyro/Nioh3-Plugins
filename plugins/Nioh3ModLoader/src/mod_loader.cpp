@@ -1479,39 +1479,56 @@ bool ReadMip0Into(ID3D12Resource* resource, std::vector<uint8_t>& pixels, uint32
   return true;
 }
 
-// Fills one mip level of the engine's texture the way the engine fills it: a placed-footprint copy
+// Fills every mip level of the engine's texture the way the engine fills it: placed-footprint copies
 // from a linear buffer. That is the only copy form that reaches a 64KB swizzled resource (the
 // runtime swizzles buffer->texture copies; a texture->texture copy into one is a no-op).
-bool WriteMipFromBuffer(ID3D12Resource* destination, const D3D12_RESOURCE_DESC& desc, uint32_t level,
-                        const MipData& mip, std::string& error) {
+//
+// All levels go into one command list and one fence wait: this runs on the replay thread, so a wait
+// per mip would stall the frame.
+bool WriteMipsFromBuffer(ID3D12Resource* destination, const D3D12_RESOURCE_DESC& desc,
+                         const TiledTarget& target, std::string& error) {
   auto* device = reinterpret_cast<ID3D12Device*>(D3D12Device());
   if (device == nullptr || destination == nullptr) {
     error = "device or resource missing";
     return false;
   }
-  if (mip.pixels.empty() || mip.rows == 0) {
-    error = "replacement pixels are not loaded";
+  if (target.mips.empty()) {
+    error = "replacement mips are not loaded";
+    return false;
+  }
+  const uint32_t levels = std::min<uint32_t>(static_cast<uint32_t>(target.mips.size()),
+                                             std::max<uint32_t>(1, desc.MipLevels));
+  std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints(levels);
+  std::vector<UINT> levelRows(levels, 0);
+  std::vector<UINT64> levelRowSizes(levels, 0);
+  std::vector<uint64_t> levelOffsets(levels, 0);
+  uint64_t totalBytes = 0;
+  for (uint32_t level = 0; level < levels; ++level) {
+    uint64_t levelBytes = 0;
+    device->GetCopyableFootprints(&desc, level, 1, 0, &footprints[level], &levelRows[level],
+                                  &levelRowSizes[level], &levelBytes);
+    const MipData& mip = target.mips[level];
+    if (levelBytes == 0 || levelRows[level] == 0 || levelRowSizes[level] == 0) {
+      error = "mip level has no copyable footprint";
+      return false;
+    }
+    if (levelRows[level] > mip.rows) {
+      error = "replacement has fewer rows than the original";
+      return false;
+    }
+    if (footprints[level].Footprint.RowPitch < levelRowSizes[level] ||
+        mip.rowPitch < levelRowSizes[level]) {
+      error = "mip row pitch is too small";
+      return false;
+    }
+    levelOffsets[level] = totalBytes;
+    totalBytes += levelBytes;
+  }
+  if (totalBytes == 0) {
+    error = "mip chain is empty";
     return false;
   }
   if (!EnsureUploadQueue(device, error)) return false;
-  D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
-  UINT64 totalBytes = 0;
-  UINT rows = 0;
-  UINT64 rowSize = 0;
-  device->GetCopyableFootprints(&desc, level, 1, 0, &footprint, &rows, &rowSize, &totalBytes);
-  if (totalBytes == 0 || rows == 0 || rowSize == 0) {
-    error = "mip level has no copyable footprint";
-    return false;
-  }
-  if (rows > mip.rows) {
-    error = "replacement has fewer rows than the original";
-    return false;
-  }
-  const uint32_t destinationPitch = footprint.Footprint.RowPitch;
-  if (destinationPitch < rowSize || mip.rowPitch < rowSize) {
-    error = "mip row pitch is too small";
-    return false;
-  }
   ComPtr<ID3D12Resource> upload;
   if (FAILED(CreateBuffer(device, D3D12_HEAP_TYPE_UPLOAD, totalBytes,
                           D3D12_RESOURCE_STATE_GENERIC_READ, upload)) ||
@@ -1525,11 +1542,15 @@ bool WriteMipFromBuffer(ID3D12Resource* destination, const D3D12_RESOURCE_DESC& 
     error = "upload Map failed";
     return false;
   }
-  auto* destinationBytes = static_cast<uint8_t*>(mapped) + footprint.Offset;
-  for (uint32_t row = 0; row < rows; ++row) {
-    std::memcpy(destinationBytes + static_cast<size_t>(row) * destinationPitch,
-                mip.pixels.data() + static_cast<size_t>(row) * mip.rowPitch,
-                static_cast<size_t>(rowSize));
+  for (uint32_t level = 0; level < levels; ++level) {
+    const MipData& mip = target.mips[level];
+    const uint32_t destinationPitch = footprints[level].Footprint.RowPitch;
+    auto* destinationBytes = static_cast<uint8_t*>(mapped) + levelOffsets[level];
+    for (uint32_t row = 0; row < levelRows[level]; ++row) {
+      std::memcpy(destinationBytes + static_cast<size_t>(row) * destinationPitch,
+                  mip.pixels.data() + static_cast<size_t>(row) * mip.rowPitch,
+                  static_cast<size_t>(levelRowSizes[level]));
+    }
   }
   upload.value->Unmap(0, nullptr);
   ComPtr<ID3D12CommandAllocator> allocator;
@@ -1546,33 +1567,22 @@ bool WriteMipFromBuffer(ID3D12Resource* destination, const D3D12_RESOURCE_DESC& 
   }
   Transition(list.value, destination, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
              D3D12_RESOURCE_STATE_COPY_DEST);
-  D3D12_TEXTURE_COPY_LOCATION targetLocation{};
-  targetLocation.pResource = destination;
-  targetLocation.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-  targetLocation.SubresourceIndex = level;
-  D3D12_TEXTURE_COPY_LOCATION sourceLocation{};
-  sourceLocation.pResource = upload.value;
-  sourceLocation.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-  sourceLocation.PlacedFootprint = footprint;
-  list.value->CopyTextureRegion(&targetLocation, 0, 0, 0, &sourceLocation, nullptr);
+  for (uint32_t level = 0; level < levels; ++level) {
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT placed = footprints[level];
+    placed.Offset = levelOffsets[level];
+    D3D12_TEXTURE_COPY_LOCATION targetLocation{};
+    targetLocation.pResource = destination;
+    targetLocation.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    targetLocation.SubresourceIndex = level;
+    D3D12_TEXTURE_COPY_LOCATION sourceLocation{};
+    sourceLocation.pResource = upload.value;
+    sourceLocation.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    sourceLocation.PlacedFootprint = placed;
+    list.value->CopyTextureRegion(&targetLocation, 0, 0, 0, &sourceLocation, nullptr);
+  }
   Transition(list.value, destination, D3D12_RESOURCE_STATE_COPY_DEST,
              D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
   return SubmitAndWait(device, list.value, "texture write", error);
-}
-
-// Writes every mip the replacement has. Mips the replacement does not provide keep the engine's own
-// reduced image, which is why the chain is filled: the level of detail at a distance comes from them.
-bool WriteMipsFromBuffer(ID3D12Resource* destination, const D3D12_RESOURCE_DESC& desc,
-                         const TiledTarget& target, std::string& error) {
-  if (target.mips.empty()) {
-    error = "replacement mips are not loaded";
-    return false;
-  }
-  for (uint32_t level = 0; level < target.mips.size(); ++level) {
-    if (level >= desc.MipLevels) break;
-    if (!WriteMipFromBuffer(destination, desc, level, target.mips[level], error)) return false;
-  }
-  return true;
 }
 
 // One-shot check per attempt: does the engine's texture now hold the mod's pixels? Returns
@@ -2278,4 +2288,3 @@ void ObserveDescriptorCopy(uintptr_t destination, uintptr_t source, uint32_t cou
     g_diagDescriptorFixes.fetch_add(1, std::memory_order_relaxed);
   }
 }
-

@@ -24,10 +24,7 @@ struct Config {
   bool textureDescriptorFix = false;
   // Write a 64KB-swizzled texture with CopyTiles instead of CopyTextureRegion. Off means the
   // in-place copy is used for those textures as well, which is the thing being measured.
-  bool textureTileWrite = false;
-  // Opt-in: read the written texture back and log the comparison. The readback of a 64KB
   // swizzled resource is not a defined operation, so its verdict is not used to pick a path.
-  bool textureVerifyLog = false;
 };
 
 extern Config g_config;

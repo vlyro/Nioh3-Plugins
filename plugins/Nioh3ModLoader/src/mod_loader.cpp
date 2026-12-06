@@ -2170,44 +2170,12 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
       originalDesc.Width == arm.replaceWidth && originalDesc.Height == arm.replaceHeight &&
       originalDesc.MipLevels == arm.replaceMips &&
       originalDesc.DepthOrArraySize == arm.replaceArraySize;
-  const bool swizzled = haveOriginal && IsSwizzledTextureLayout(originalDesc.Layout);
   const bool copyWorks = original != 0 && !CopyKnownIneffective(original);
-  // The buffer write fills mip 0 only, so it does not need matching mip/array counts: those come
-  // from the engine's own mip chain and our extra layers simply go unused. Requiring them sent
-  // half of the slots to the per-draw SRV override, which is the path that flickers.
-  const bool writableShape =
-      haveOriginal &&
-      familyOf(static_cast<uint32_t>(originalDesc.Format)) == familyOf(arm.replaceFormat) &&
-      originalDesc.Width == arm.replaceWidth && originalDesc.Height == arm.replaceHeight &&
-      originalDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-  // The buffer write is what replaces the useless texture-to-texture copy for swizzled resources, so
-  // it must not be gated on the copy path: a resource where the copy was measured to do nothing is
-  // exactly the one that needs the buffer write, not the SRV override.
-  const bool bufferWrite =
-      writableShape && haveOriginal && original != 0 && (swizzled || g_config.textureTileWrite);
-  const bool copyable = sameShape && copyWorks && !bufferWrite;
-  if (bufferWrite) {
-    std::string writeError;
-    if (EnsureTiledWrite(original, arm, originalDesc, writeError)) {
-      static std::atomic<uint64_t> writeLog{0};
-      if (writeLog.fetch_add(1, std::memory_order_relaxed) < 16) {
-        _MESSAGE("%s: texture written into original resource ps=t%u resource=0x%llX", kPluginName,
-                 arm.shaderRegister, static_cast<unsigned long long>(original));
-      }
-      // The write is trusted on purpose: reading a 64KB swizzled resource back is not a defined
-      // operation, so the comparison cannot say whether the write or the read failed, and a false
-      // "did not land" falls back to the per-draw SRV override, which is what flickers. Measured in
-      // game: the buffer write does put the mod's pixels on screen, while the readback disagrees.
-      g_diagTextureWrites.fetch_add(1, std::memory_order_relaxed);
-      if (g_config.textureVerifyLog) VerifyTiledCopy(original, arm, "texture write");
-      return true;
-    }
-    static std::atomic<uint64_t> writeFailLog{0};
-    if (writeFailLog.fetch_add(1, std::memory_order_relaxed) < 8) {
-      _MESSAGE("%s: texture write unavailable ps=t%u: %s - using SRV override", kPluginName,
-               arm.shaderRegister, writeError.c_str());
-    }
-  }
+  // Simple path: copy the replacement into the engine's resource when the shapes match, otherwise
+  // replace the view for this draw. Resource reloads are handled by the automatic rescan (see
+  // PollMods), which is exactly what the reload hotkey does, so no per-resource write bookkeeping
+  // is needed here.
+  const bool copyable = sameShape && copyWorks;
   if (copyable) {
     const uintptr_t boundResource = original;
     if (boundResource == 0) {
@@ -2258,10 +2226,6 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
                kPluginName, arm.shaderRegister, static_cast<unsigned long long>(boundResource),
                uploads, static_cast<uint32_t>(originalDesc.Layout));
       g_diagTextureCopies.fetch_add(1, std::memory_order_relaxed);
-      if (g_config.textureVerifyLog) {
-        const int landed = VerifyTiledCopy(boundResource, arm, "copy");
-        if (landed == 0) MarkCopyIneffective(boundResource, arm.shaderRegister);
-      }
       return true;
     }
     error = "in-place copy failed: " + copyError;
@@ -2292,11 +2256,7 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
   {
     // Why the resource write was not used: this is the only path that writes into a descriptor the
     // engine also writes, so every occurrence is worth naming.
-    const char* reason = "no original resource";    if (haveOriginal) {
-      if (!writableShape) reason = "shape or format cannot be written";
-      else if (!swizzled && !g_config.textureTileWrite) reason = "original is linear";
-      else reason = "no original";
-    }
+    const char* reason = haveOriginal ? "shape cannot be copied in place" : "no original resource";
     static std::atomic<uint64_t> srvLog{0};
     if (srvLog.fetch_add(1, std::memory_order_relaxed) < 32) {
       _MESSAGE("%s: SRV override ps=t%u (%s) resource=0x%llX fmt=%u %llux%llu mips=%u array=%u",

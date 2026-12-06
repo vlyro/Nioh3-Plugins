@@ -875,6 +875,14 @@ std::atomic<uint32_t> g_copiedTextureCount{0};
 // Textures the mod uploaded itself: they are the source of its own copies, so they must never be
 // counted as an engine write (every copy would immediately mark itself stale).
 std::unordered_set<uintptr_t> g_replacementTextures;
+// Uploaded replacements keyed by file path, so a rescan (reload detection) reuses the resource
+// instead of leaking one upload per reload.
+struct UploadedTexture {
+  uint64_t stamp = 0;
+  uintptr_t resource = 0;
+  LoadedTexture loaded{};
+};
+std::unordered_map<std::string, UploadedTexture> g_uploadedTextures;
 // Original texture resource -> the view the mod binds in its place, used by the SRV-creation hook.
 std::unordered_map<uintptr_t, TextureOverrideArm> g_textureTargets;
 // Descriptors the mod wrote an override into (only used by the opt-in descriptor-copy fix).
@@ -1078,6 +1086,28 @@ void BuildPending() {
       uintptr_t resource = 0;
       LoadedTexture loaded;
       std::string error;
+      // Reuse an already uploaded replacement for the same file + stamp. A resource reload rescans
+      // the mods (that is what the reload hotkey does), and re-uploading every texture on each rescan
+      // would leak a resource per texture per reload - the old slots are retired, never freed.
+      const std::string cacheKey = texture->path.string();
+      bool reused = false;
+      {
+        std::lock_guard lock(g_textureMutex);
+        const auto found = g_uploadedTextures.find(cacheKey);
+        if (found != g_uploadedTextures.end() && found->second.stamp == texture->stamp) {
+          resource = found->second.resource;
+          loaded = found->second.loaded;
+          reused = true;
+        }
+      }
+      if (reused) {
+        texture->loaded = loaded;
+        texture->resource.store(resource, std::memory_order_release);
+        texture->ready.store(true, std::memory_order_release);
+        std::lock_guard lock(g_textureMutex);
+        g_replacementTextures.insert(resource);
+        continue;
+      }
       if (!UploadDds(texture->path, &resource, &loaded, error)) {
         texture->failedStamp.store(texture->stamp, std::memory_order_release);
         _MESSAGE("%s: texture upload failed %s: %s", kPluginName,
@@ -1090,6 +1120,7 @@ void BuildPending() {
       {
         std::lock_guard lock(g_textureMutex);
         g_replacementTextures.insert(resource);
+        g_uploadedTextures[cacheKey] = UploadedTexture{texture->stamp, resource, loaded};
       }
       _MESSAGE("%s: texture ready %s | ps=t%u space=%u %ux%u fmt %u mips %u array %u", kPluginName,
                texture->path.filename().string().c_str(), texture->shaderRegister,

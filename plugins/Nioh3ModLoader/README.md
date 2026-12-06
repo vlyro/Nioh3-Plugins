@@ -66,6 +66,19 @@ mod source re-adopted: <包> | vb=0x... ib=0x...
 
 当前几何能在资源重载/幻化后自动恢复，不需要按 F9。
 
+**重载会被自动接管**：幻化/读档/切场景都会换掉 draw 用的 view 对象，插件在重新采纳来源时会检测到
+"这是一次重载"，然后在工作线程执行与 F9 完全相同的重扫（`ScanMods`：重新解析 mods、清掉过期的
+贴图/写入/校验缓存、复用已上传的替换贴图），节流 2 秒一次。日志：
+
+```text
+mod source re-adopted: <包> | vb=0x... ib=0x...
+resource reload detected - rescanning the mods (same as pressing the reload hotkey)
+mod scan found 3 package(s)
+mod verified: ...
+```
+
+所以幻化来回不需要按任何键；F9 仍然可用于手动强制重扫。
+
 贴图也能恢复，而且**不闪**：重载后这些贴图是 64KB swizzled 资源，原地（纹理→纹理）拷贝对
 它们无效（实测 `landed=0`），所以改成和引擎自己一样的写法——把替换贴图的 mip0 读回 CPU，
 按目标行距放进 upload 缓冲，再用 `CopyTextureRegion(PLACED_FOOTPRINT)` 写进引擎的原资源。

@@ -768,3 +768,57 @@ tileWrite/tileDirty 增长            流式上传后补写在跑
 - **不要**用读回结果判断 swizzled 资源的写入是否生效。
 - 只写 mip0 会造成"近处 mod、远处原版"（远处用引擎自己的降维层级），必须写整条链。
 - 贴图级别的 `ps_hash` 只应作为"优先匹配"，不能作为"否则丢弃"。
+
+---
+
+## 定稿（00:45 会话实测通过）
+
+### 主线：检测重载 → 自动执行 F9 的路径
+
+实测发现：幻化/读档后按 F9 就能让贴图和几何一起恢复。于是把这个过程自动化：
+
+1. 幻化后引擎换掉 draw 用的 view 对象 → 现有 `SourceSet` 校验把新的一对 VB/IB 采纳为"重新采纳"；
+2. `AdoptSourcePair` 发现是重新采纳（不是首次验证）→ 置 `g_rescanRequested`；
+3. 工作线程执行与 F9 完全相同的 `ScanMods()`（重解析 mods、清过期缓存、复用已上传贴图），
+   节流 2 秒，避免流式加载期间反复重扫；
+4. 重扫后新槽位在活行上重新验证、贴图在新资源上重新就位。
+
+一次幻化（去 + 回）会在日志里留下两条完整的重载链：
+
+```text
+mod hide re-verified / mod source re-adopted
+resource reload detected - rescanning the mods (same as pressing the reload hotkey)
+mod scan found 3 package(s)
+mod verified: 刀柄 / 刀身 / 刀鞘
+```
+
+### 贴图：写资源、不碰描述符
+
+- 64KB swizzled 资源：纹理→纹理拷贝无效（实测 `landed=0`），改用**整条 mip 链的
+  placed-footprint（缓冲→纹理）写入**，一次提交一次等待；
+- 引擎流式上传会覆盖像素：`CopyTiles`/上传钩子标脏，下一次该材质的 draw 补写（16ms 节流）；
+- 读回 swizzled 资源是未定义操作，**不用读回做判据**（早期据此误判 → 回退 SRV → 就是闪烁根因）；
+- 数组长度/格式族与导出不一致的槽位（如刀鞘 t17：导出 BC6H array9，运行时 BC7 array12）
+  **保留引擎贴图**，不越界采样也不抢描述符；
+- 贴图的 `ps_hash` 只作优先匹配，与包不一致时在这条已校验的 draw 上照常应用（刀鞘 t0 就是这种）。
+
+### 最终实测（00:45:25 启动，一次幻化，全程未按 F9）
+
+```text
+resource reload detected ×2        幻化的去/回各一次，全部自动接管
+mod scan found 3 package(s) ×3     启动 + 两次重扫
+adopt=11  hideVerify=2             几何与 hide 每次重载后恢复
+texPathWrite=31326 持续增长         贴图全部走资源写入
+texPathView=0  texRewrite=0        零描述符改写 → 无闪烁来源
+tileWrite=91  tileDirty=912        流式覆盖有补写
+无 texture upload failed / 无闪退    画面确认"挺正常"
+```
+
+### 经验条目（更新）
+
+- 描述符写入 = 闪退；资源写入 = 安全。
+- 不要用读回结果判断 swizzled 资源的写入是否生效。
+- 只写 mip0 会"近处 mod、远处原版"，必须写整条链。
+- 贴图级 `ps_hash` 只能作为"优先匹配"，不能作为"否则丢弃"。
+- 数组/格式与导出不一致时不要覆盖，保留引擎贴图最稳。
+- 资源重载后最省事的恢复方式就是**重跑一次 mods 扫描**（F9 的路径），比逐资源补救可靠。

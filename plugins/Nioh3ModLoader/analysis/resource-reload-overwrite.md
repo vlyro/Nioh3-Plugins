@@ -686,3 +686,45 @@ mod diag: ... texRewrite=656 texUnknown=0 descCopy=2335467 descFix=577
 texture copied into original resource ps=t0 resource=0x... (uploads=16 layout=2)
 texture copied into original resource ps=t1 resource=0x... (uploads=21 layout=2)
 ```
+
+### 22:54 版：改用“缓冲→纹理”写入（引擎自己的写法）
+
+两条实测结论拼在一起，答案就出来了：
+
+1. `texture copy verify ... landed=0`：**纹理→纹理** 拷贝写进 64KB swizzled 资源是空操作；
+2. 上传缓存里那些 `texture upload cache dst=... layout=2` 是引擎用 **placed footprint（缓冲→纹理）**
+   写的，而且能写进去（导出用的就是这些数据）。
+
+所以 64KB swizzled 贴图改成用**缓冲→纹理**的方式写入（`WriteMip0FromBuffer`）：把替换贴图的
+mip0 读回 CPU、按目标的行距放进 upload 缓冲、用 `CopyTextureRegion(PLACED_FOOTPRINT)` 写进
+原资源。线性资源仍然用纹理→纹理拷贝；两条路都有 `verify` 实测 + SRV 覆盖兜底。
+
+写资源不碰描述符，所以没有设备移除风险。
+
+> 事故记录：22:45 左右一次脚本操作失误把 `mod_loader.cpp` 覆盖成了 122 行。已按“编译产物里的
+> 符号表 + 字符串表 + git 里的上一版”重建，编译通过、单元测试通过，并把当前插件状态提交到了
+> git（`e7d9777`），以后不会再有未提交的改动被覆盖。
+
+### 22:54 版（重建后首测，22:55 会话）
+
+重建版的行为和之前一致：三个包都 `mod source re-adopted`、`mod hide re-verified`、
+`drawApplied` 正常增长 → 几何路径确认可用。
+
+贴图这边出现新数据：
+
+```text
+texture written into original resource ps=t0 resource=0x...
+texture write verify ps=t0 resource=0x... differing=1014759/1048576 first=0 landed=0
+texture write does not land for resource=0x... - leaving it to the SRV override
+tileDirty=86→92（引擎往这些资源上 CopyTiles 上传）
+```
+
+两点值得注意：
+
+1. **verify 的数字在不同贴上完全一样**（`1014759/1048576`），说明“读回目标 swizzled 资源”
+   这一步本身不可信（`CopyTextureRegion` 读 `64KB_UNDEFINED_SWIZZLE` 资源是未定义操作），
+   所以 `landed=0` 不能直接当成“写失败”；
+2. `tileDirty` 在涨：引擎会往这些贴图上用 `CopyTiles` 持续上传 —— 即使我们写进去了，
+   也会被流式上传覆盖，需要靠脏标记重写，这时"写"和"引擎上传"会来回拉锯（可能表现为闪烁）。
+
+结论：下一步不能再用读回数值做判据，要按“引擎是否持续上传”来决定策略。

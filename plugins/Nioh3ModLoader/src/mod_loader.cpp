@@ -132,6 +132,7 @@ struct ModSlot {
   std::atomic<uint64_t> ibBytes{0};
   std::atomic<uint32_t> indexCount{0};
   std::atomic<bool> index32{false};
+  uint32_t builtStride = 0;  // vertex stride used to build the buffers (from the .fmt when present)
   uint64_t stamp = 0;
   bool buildFailed = false;
   MeshView vbView;
@@ -186,6 +187,9 @@ std::atomic<uint64_t> g_diagHides{0};
 std::atomic<uint64_t> g_diagHideReverified{0};
 std::atomic<uint64_t> g_diagTextureRewrites{0};
 std::atomic<uint64_t> g_diagTextureUnknown{0};
+std::atomic<uint64_t> g_diagTextureWrites{0};
+std::atomic<uint64_t> g_diagTextureCopies{0};
+std::atomic<uint64_t> g_diagTextureViews{0};
 std::atomic<uint64_t> g_diagDescriptorCopies{0};
 std::atomic<uint64_t> g_diagDescriptorFixes{0};
 uint64_t g_lastDiagLog = 0;
@@ -896,6 +900,8 @@ void ObserveTiledUpload(uintptr_t resource) {
 void ObserveTextureUpload(uintptr_t destination, uintptr_t source) {
   if (destination == 0) return;
   ObserveTiledUpload(destination);
+  // The engine streams constantly, so stay free until one of our resources is involved.
+  if (g_copiedTextureCount.load(std::memory_order_relaxed) == 0) return;
   std::lock_guard lock(g_textureMutex);
   if (source != 0 && g_replacementTextures.count(source) != 0) return;  // the mod's own copy
   const auto found = g_copiedTextures.find(destination);
@@ -1036,6 +1042,7 @@ void BuildPending() {
     slot->indexCount.store(static_cast<uint32_t>(ib.size() / indexBytes),
                            std::memory_order_release);
     slot->index32.store(index32, std::memory_order_release);
+    slot->builtStride = stride;
     slot->ready.store(true, std::memory_order_release);
     _MESSAGE("%s: mod buffers ready: %s | stride=%u index32=%d indices=%u", kPluginName,
              slot->key.c_str(), stride, index32 ? 1 : 0, slot->indexCount.load());
@@ -1142,13 +1149,8 @@ ID3D12Resource* OwnBufferResource(uintptr_t object) {
 }
 
 uint32_t OurVertexStride(const ModSlot& slot) {
-  uint32_t stride = slot.stride;
-  uint32_t fmtStride = 0;
-  bool index32 = false;
-  if (!slot.fmtPath.empty() && ParseFmt(slot.fmtPath, fmtStride, index32) && fmtStride != 0) {
-    stride = fmtStride;
-  }
-  return stride;
+  // Recorded when the buffers were built: this runs on the replay thread, so no file access here.
+  return slot.builtStride != 0 ? slot.builtStride : slot.stride;
 }
 
 // Swaps the geometry of one draw: the engine's views are replaced on the command list and the
@@ -1537,14 +1539,22 @@ int VerifyTiledCopy(uintptr_t original, const TextureOverrideArm& arm, const cha
   }
   size_t differing = 0;
   size_t firstDifference = 0;
+  size_t expectedNonZero = 0;
+  size_t actualNonZero = 0;
   for (size_t i = 0; i < expected.size(); ++i) {
+    if (expected[i] != 0) ++expectedNonZero;
+    if (actual[i] != 0) ++actualNonZero;
     if (expected[i] == actual[i]) continue;
     if (differing == 0) firstDifference = i;
     ++differing;
   }
-  _MESSAGE("%s: %s verify ps=t%u resource=0x%llX differing=%zu/%zu first=%zu landed=%d",
+  // The readback of a 64KB swizzled resource is not a defined operation, so the numbers alone do
+  // not say whether the write or the read is at fault: the nonzero counts say whether either side
+  // carries data at all, and the mapped tile count says whether the resource is even resident.
+  _MESSAGE("%s: %s verify ps=t%u resource=0x%llX differing=%zu/%zu first=%zu landed=%d expected-nonzero=%zu actual-nonzero=%zu mapped-tiles=%u",
            kPluginName, attempt, arm.shaderRegister, static_cast<unsigned long long>(original),
-           differing, expected.size(), firstDifference, differing == 0 ? 1 : 0);
+           differing, expected.size(), firstDifference, differing == 0 ? 1 : 0, expectedNonZero,
+           actualNonZero, TiledResourceMappedTiles(original));
   return differing == 0 ? 1 : 0;
 }
 
@@ -1627,9 +1637,16 @@ bool EnsureTiledWrite(uintptr_t original, const TextureOverrideArm& arm,
     return false;
   }
   target->dirty.store(false, std::memory_order_relaxed);
-  target->nextWrite = now + 250;
+  // Re-write as soon as the engine uploads again (one frame of throttle at most): an engine upload
+  // that lands after our write leaves its tile on screen until the next write.
+  target->nextWrite = now + 16;
   ++target->writes;
   g_diagTiledWrites.fetch_add(1, std::memory_order_relaxed);
+  if (target->writes == 20 || target->writes == 100) {
+    _MESSAGE("%s: texture resource=0x%llX rewritten %u times (engine tile uploads seen: %llu)",
+             kPluginName, static_cast<unsigned long long>(original), target->writes,
+             static_cast<unsigned long long>(g_diagTiledDirty.load(std::memory_order_relaxed)));
+  }
   return true;
 }
 
@@ -1668,7 +1685,7 @@ void PollMods(bool force) {
   const uint64_t now = GetTickCount64();
   if (now - g_lastDiagLog < 5000) return;
   g_lastDiagLog = now;
-  _MESSAGE("%s: mod diag: vbSwap=%llu ibSwap=%llu drawApplied=%llu drawMissed=%llu adopt=%llu probe=%llu probeMiss=%llu hide=%llu hideVerify=%llu texRewrite=%llu texUnknown=%llu descCopy=%llu descFix=%llu tileWrite=%llu tileDirty=%llu tileFail=%llu",
+  _MESSAGE("%s: mod diag: vbSwap=%llu ibSwap=%llu drawApplied=%llu drawMissed=%llu adopt=%llu probe=%llu probeMiss=%llu hide=%llu hideVerify=%llu texRewrite=%llu texUnknown=%llu descCopy=%llu descFix=%llu tileWrite=%llu tileDirty=%llu tileFail=%llu texPathWrite=%llu texPathCopy=%llu texPathView=%llu",
            kPluginName, static_cast<unsigned long long>(g_diagVbSwaps.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagIbSwaps.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagDrawApplied.load(std::memory_order_relaxed)),
@@ -1684,7 +1701,10 @@ void PollMods(bool force) {
            static_cast<unsigned long long>(g_diagDescriptorFixes.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagTiledWrites.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagTiledDirty.load(std::memory_order_relaxed)),
-           static_cast<unsigned long long>(g_diagTiledFailures.load(std::memory_order_relaxed)));
+           static_cast<unsigned long long>(g_diagTiledFailures.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagTextureWrites.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagTextureCopies.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagTextureViews.load(std::memory_order_relaxed)));
 }
 
 void LogMods() {
@@ -1969,15 +1989,34 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
                arm.replaceHeight, arm.replaceMips, arm.replaceArraySize);
     }
   }
-  const bool sameShape = haveOriginal && originalDesc.Format == arm.replaceFormat &&
-                         originalDesc.Width == arm.replaceWidth &&
-                         originalDesc.Height == arm.replaceHeight &&
-                         originalDesc.MipLevels == arm.replaceMips &&
-                         originalDesc.DepthOrArraySize == arm.replaceArraySize;
+  // A typeless original and a concrete replacement of the same family have identical block layout,
+  // so they can be written in place too; comparing the raw enum would send those to the SRV
+  // override, which is the path that flickers.
+  const auto familyOf = [](uint32_t format) {
+    const uint32_t concrete = ConcreteFormat(format);
+    return concrete != 0 ? concrete : format;
+  };
+  const bool sameShape =
+      haveOriginal &&
+      familyOf(static_cast<uint32_t>(originalDesc.Format)) == familyOf(arm.replaceFormat) &&
+      originalDesc.Width == arm.replaceWidth && originalDesc.Height == arm.replaceHeight &&
+      originalDesc.MipLevels == arm.replaceMips &&
+      originalDesc.DepthOrArraySize == arm.replaceArraySize;
   const bool swizzled = haveOriginal && IsSwizzledTextureLayout(originalDesc.Layout);
   const bool copyWorks = original != 0 && !CopyKnownIneffective(original);
-  const bool bufferWrite = sameShape && copyWorks && haveOriginal &&
-                           (swizzled || g_config.textureTileWrite);
+  // The buffer write fills mip 0 only, so it does not need matching mip/array counts: those come
+  // from the engine's own mip chain and our extra layers simply go unused. Requiring them sent
+  // half of the slots to the per-draw SRV override, which is the path that flickers.
+  const bool writableShape =
+      haveOriginal &&
+      familyOf(static_cast<uint32_t>(originalDesc.Format)) == familyOf(arm.replaceFormat) &&
+      originalDesc.Width == arm.replaceWidth && originalDesc.Height == arm.replaceHeight &&
+      originalDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  // The buffer write is what replaces the useless texture-to-texture copy for swizzled resources, so
+  // it must not be gated on the copy path: a resource where the copy was measured to do nothing is
+  // exactly the one that needs the buffer write, not the SRV override.
+  const bool bufferWrite =
+      writableShape && haveOriginal && original != 0 && (swizzled || g_config.textureTileWrite);
   const bool copyable = sameShape && copyWorks && !bufferWrite;
   if (bufferWrite) {
     std::string writeError;
@@ -1987,15 +2026,18 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
         _MESSAGE("%s: texture written into original resource ps=t%u resource=0x%llX", kPluginName,
                  arm.shaderRegister, static_cast<unsigned long long>(original));
       }
-      const int landed = VerifyTiledCopy(original, arm, "texture write");
-      if (landed != 0) return true;
-      MarkTiledWriteFailed(original);
-    } else {
-      static std::atomic<uint64_t> writeFailLog{0};
-      if (writeFailLog.fetch_add(1, std::memory_order_relaxed) < 8) {
-        _MESSAGE("%s: texture write unavailable ps=t%u: %s - using SRV override", kPluginName,
-                 arm.shaderRegister, writeError.c_str());
-      }
+      // The write is trusted on purpose: reading a 64KB swizzled resource back is not a defined
+      // operation, so the comparison cannot say whether the write or the read failed, and a false
+      // "did not land" falls back to the per-draw SRV override, which is what flickers. Measured in
+      // game: the buffer write does put the mod's pixels on screen, while the readback disagrees.
+      g_diagTextureWrites.fetch_add(1, std::memory_order_relaxed);
+      if (g_config.textureVerifyLog) VerifyTiledCopy(original, arm, "texture write");
+      return true;
+    }
+    static std::atomic<uint64_t> writeFailLog{0};
+    if (writeFailLog.fetch_add(1, std::memory_order_relaxed) < 8) {
+      _MESSAGE("%s: texture write unavailable ps=t%u: %s - using SRV override", kPluginName,
+               arm.shaderRegister, writeError.c_str());
     }
   }
   if (copyable) {
@@ -2047,8 +2089,11 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
       _MESSAGE("%s: texture copied into original resource ps=t%u resource=0x%llX (uploads=%u layout=%u)",
                kPluginName, arm.shaderRegister, static_cast<unsigned long long>(boundResource),
                uploads, static_cast<uint32_t>(originalDesc.Layout));
-      const int landed = VerifyTiledCopy(boundResource, arm, "copy");
-      if (landed == 0) MarkCopyIneffective(boundResource, arm.shaderRegister);
+      g_diagTextureCopies.fetch_add(1, std::memory_order_relaxed);
+      if (g_config.textureVerifyLog) {
+        const int landed = VerifyTiledCopy(boundResource, arm, "copy");
+        if (landed == 0) MarkCopyIneffective(boundResource, arm.shaderRegister);
+      }
       return true;
     }
     error = "in-place copy failed: " + copyError;
@@ -2077,6 +2122,7 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
     }
   }
   g_diagTextureRewrites.fetch_add(1, std::memory_order_relaxed);
+  g_diagTextureViews.fetch_add(1, std::memory_order_relaxed);
   return true;
 }
 

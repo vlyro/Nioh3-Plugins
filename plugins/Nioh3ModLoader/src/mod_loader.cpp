@@ -837,14 +837,22 @@ struct CopiedTexture {
   uint32_t arraySize = 0;
 };
 
-// One entry per engine texture the mod filled through the tile path (see EnsureTiledWrite).
-struct TiledTarget {
-  std::vector<uint8_t> pixels;  // the replacement's mip 0, rows padded to rowPitch
+// One mip level of the replacement, rows padded to rowPitch (its readback layout).
+struct MipData {
+  std::vector<uint8_t> pixels;
   uint32_t rowPitch = 0;
   uint32_t rows = 0;
+};
+
+// One entry per engine texture the mod filled through the buffer path (see EnsureTiledWrite).
+// Every mip the replacement has is kept: filling only mip 0 leaves the engine's own reduced mips in
+// place, and the engine samples those at a distance (measured: "far away it looks original, close up
+// it is the mod").
+struct TiledTarget {
+  std::vector<MipData> mips;
   uint32_t blockBytes = 0;
   uint32_t writes = 0;
-  bool ready = false;   // pixels were read back from the replacement
+  bool ready = false;   // mips were read back from the replacement
   bool failed = false;  // the writes are measured to do nothing; leave it to the SRV override
   std::atomic<bool> dirty{true};
   uint64_t nextWrite = 0;
@@ -1328,24 +1336,35 @@ bool CopyReplacementIntoOriginal(ID3D12Resource* destination, ID3D12Resource* so
   return SubmitAndWait(device, list.value, "in-place copy", error);
 }
 
-// Reads mip 0 of any texture into rows of `rowPitch` bytes. This is the read the texture export
-// uses, and it returns correct pixels for the engine's 64KB swizzled textures, so it measures
-// whether a write into one landed.
-bool ReadMip0Into(ID3D12Resource* resource, std::vector<uint8_t>& pixels, uint32_t& rowPitch,
-                  uint32_t& rows, std::string& error) {
+// Reads the first `mipCount` mip levels of layer 0 into CPU memory, one MipData per level, each
+// padded to its own row pitch. Multi-mip on purpose: the engine samples the reduced levels at a
+// distance, so filling only mip 0 shows the mod up close and the original far away.
+bool ReadMipsInto(ID3D12Resource* resource, uint32_t mipCount, std::vector<MipData>& out,
+                  std::string& error) {
   auto* device = reinterpret_cast<ID3D12Device*>(D3D12Device());
   if (device == nullptr || resource == nullptr) {
     error = "device or resource missing";
     return false;
   }
   const D3D12_RESOURCE_DESC desc = resource->GetDesc();
-  D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
-  UINT64 totalBytes = 0;
-  UINT numRows = 0;
-  UINT64 rowSize = 0;
-  device->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, &numRows, &rowSize, &totalBytes);
-  if (totalBytes == 0 || totalBytes > (256ull << 20) || numRows == 0 || rowSize == 0) {
-    error = "mip 0 has no copyable footprint";
+  const uint32_t levels = std::min<uint32_t>(mipCount == 0 ? 1 : mipCount,
+                                             std::max<uint32_t>(1, desc.MipLevels));
+  std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints(levels);
+  std::vector<UINT> rowCounts(levels, 0);
+  std::vector<UINT64> rowSizes(levels, 0);
+  uint64_t totalBytes = 0;
+  for (uint32_t level = 0; level < levels; ++level) {
+    uint64_t offsetBytes = 0;
+    device->GetCopyableFootprints(&desc, level, 1, 0, &footprints[level], &rowCounts[level],
+                                  &rowSizes[level], &offsetBytes);
+    if (offsetBytes == 0 || rowCounts[level] == 0 || rowSizes[level] == 0) {
+      error = "mip level has no copyable footprint";
+      return false;
+    }
+    totalBytes += offsetBytes;
+  }
+  if (totalBytes == 0 || totalBytes > (512ull << 20)) {
+    error = "mip chain is too large to read back";
     return false;
   }
   if (!EnsureUploadQueue(device, error)) return false;
@@ -1370,15 +1389,23 @@ bool ReadMip0Into(ID3D12Resource* resource, std::vector<uint8_t>& pixels, uint32
   }
   Transition(list.value, resource, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
              D3D12_RESOURCE_STATE_COPY_SOURCE);
-  D3D12_TEXTURE_COPY_LOCATION destination{};
-  destination.pResource = readback.value;
-  destination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-  destination.PlacedFootprint = footprint;
-  D3D12_TEXTURE_COPY_LOCATION origin{};
-  origin.pResource = resource;
-  origin.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-  origin.SubresourceIndex = 0;
-  list.value->CopyTextureRegion(&destination, 0, 0, 0, &origin, nullptr);
+  uint64_t cursor = 0;
+  for (uint32_t level = 0; level < levels; ++level) {
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT placed = footprints[level];
+    placed.Offset = cursor;
+    D3D12_TEXTURE_COPY_LOCATION destination{};
+    destination.pResource = readback.value;
+    destination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    destination.PlacedFootprint = placed;
+    D3D12_TEXTURE_COPY_LOCATION origin{};
+    origin.pResource = resource;
+    origin.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    origin.SubresourceIndex = level;
+    list.value->CopyTextureRegion(&destination, 0, 0, 0, &origin, nullptr);
+    uint64_t levelBytes = 0;
+    device->GetCopyableFootprints(&desc, level, 1, 0, nullptr, nullptr, nullptr, &levelBytes);
+    cursor += levelBytes;
+  }
   Transition(list.value, resource, D3D12_RESOURCE_STATE_COPY_SOURCE,
              D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
   if (FAILED(list.value->Close())) {
@@ -1402,7 +1429,7 @@ bool ReadMip0Into(ID3D12Resource* resource, std::vector<uint8_t>& pixels, uint32
     if (fence.value->GetCompletedValue() >= 1) {
       completed = true;
     } else if (SUCCEEDED(fence.value->SetEventOnCompletion(1, event))) {
-      completed = WaitForSingleObject(event, 5000) == WAIT_OBJECT_0;
+      completed = WaitForSingleObject(event, 10000) == WAIT_OBJECT_0;
     }
   }
   CloseHandle(event);
@@ -1417,29 +1444,52 @@ bool ReadMip0Into(ID3D12Resource* resource, std::vector<uint8_t>& pixels, uint32
     error = "readback Map failed";
     return false;
   }
-  rowPitch = static_cast<uint32_t>(footprint.Footprint.RowPitch);
-  rows = static_cast<uint32_t>(numRows);
-  pixels.resize(static_cast<size_t>(rowPitch) * rows);
-  for (uint32_t row = 0; row < rows; ++row) {
-    std::memcpy(pixels.data() + static_cast<size_t>(row) * rowPitch,
-                mapped + static_cast<size_t>(row) * footprint.Footprint.RowPitch,
-                static_cast<size_t>(rowPitch));
+  out.clear();
+  out.resize(levels);
+  cursor = 0;
+  for (uint32_t level = 0; level < levels; ++level) {
+    MipData& mip = out[level];
+    mip.rowPitch = footprints[level].Footprint.RowPitch;
+    mip.rows = rowCounts[level];
+    mip.pixels.resize(static_cast<size_t>(mip.rowPitch) * mip.rows);
+    for (uint32_t row = 0; row < mip.rows; ++row) {
+      std::memcpy(mip.pixels.data() + static_cast<size_t>(row) * mip.rowPitch,
+                  mapped + cursor + static_cast<size_t>(row) * mip.rowPitch,
+                  static_cast<size_t>(mip.rowPitch));
+    }
+    uint64_t levelBytes = 0;
+    device->GetCopyableFootprints(&desc, level, 1, 0, nullptr, nullptr, nullptr, &levelBytes);
+    cursor += levelBytes;
   }
   readback.value->Unmap(0, nullptr);
   return true;
 }
 
-// Fills the engine's texture the way the engine fills it: a placed-footprint copy from a linear
-// buffer. That is the only copy form that reaches a 64KB swizzled resource (the runtime swizzles
-// buffer->texture copies; a texture->texture copy into one is a no-op).
-bool WriteMip0FromBuffer(ID3D12Resource* destination, const D3D12_RESOURCE_DESC& desc,
-                         const TiledTarget& target, std::string& error) {
+bool ReadMip0Into(ID3D12Resource* resource, std::vector<uint8_t>& pixels, uint32_t& rowPitch,
+                  uint32_t& rows, std::string& error) {
+  std::vector<MipData> mips;
+  if (!ReadMipsInto(resource, 1, mips, error)) return false;
+  if (mips.empty()) {
+    error = "no mip levels were read";
+    return false;
+  }
+  pixels = std::move(mips[0].pixels);
+  rowPitch = mips[0].rowPitch;
+  rows = mips[0].rows;
+  return true;
+}
+
+// Fills one mip level of the engine's texture the way the engine fills it: a placed-footprint copy
+// from a linear buffer. That is the only copy form that reaches a 64KB swizzled resource (the
+// runtime swizzles buffer->texture copies; a texture->texture copy into one is a no-op).
+bool WriteMipFromBuffer(ID3D12Resource* destination, const D3D12_RESOURCE_DESC& desc, uint32_t level,
+                        const MipData& mip, std::string& error) {
   auto* device = reinterpret_cast<ID3D12Device*>(D3D12Device());
   if (device == nullptr || destination == nullptr) {
     error = "device or resource missing";
     return false;
   }
-  if (target.pixels.empty() || target.rows == 0) {
+  if (mip.pixels.empty() || mip.rows == 0) {
     error = "replacement pixels are not loaded";
     return false;
   }
@@ -1448,18 +1498,18 @@ bool WriteMip0FromBuffer(ID3D12Resource* destination, const D3D12_RESOURCE_DESC&
   UINT64 totalBytes = 0;
   UINT rows = 0;
   UINT64 rowSize = 0;
-  device->GetCopyableFootprints(&desc, 0, 1, 0, &footprint, &rows, &rowSize, &totalBytes);
+  device->GetCopyableFootprints(&desc, level, 1, 0, &footprint, &rows, &rowSize, &totalBytes);
   if (totalBytes == 0 || rows == 0 || rowSize == 0) {
-    error = "original mip 0 has no copyable footprint";
+    error = "mip level has no copyable footprint";
     return false;
   }
-  if (rows != target.rows) {
-    error = "replacement and original disagree on mip 0 rows";
+  if (rows > mip.rows) {
+    error = "replacement has fewer rows than the original";
     return false;
   }
   const uint32_t destinationPitch = footprint.Footprint.RowPitch;
-  if (destinationPitch < rowSize || target.rowPitch < rowSize) {
-    error = "mip 0 row pitch is too small";
+  if (destinationPitch < rowSize || mip.rowPitch < rowSize) {
+    error = "mip row pitch is too small";
     return false;
   }
   ComPtr<ID3D12Resource> upload;
@@ -1478,7 +1528,7 @@ bool WriteMip0FromBuffer(ID3D12Resource* destination, const D3D12_RESOURCE_DESC&
   auto* destinationBytes = static_cast<uint8_t*>(mapped) + footprint.Offset;
   for (uint32_t row = 0; row < rows; ++row) {
     std::memcpy(destinationBytes + static_cast<size_t>(row) * destinationPitch,
-                target.pixels.data() + static_cast<size_t>(row) * target.rowPitch,
+                mip.pixels.data() + static_cast<size_t>(row) * mip.rowPitch,
                 static_cast<size_t>(rowSize));
   }
   upload.value->Unmap(0, nullptr);
@@ -1499,7 +1549,7 @@ bool WriteMip0FromBuffer(ID3D12Resource* destination, const D3D12_RESOURCE_DESC&
   D3D12_TEXTURE_COPY_LOCATION targetLocation{};
   targetLocation.pResource = destination;
   targetLocation.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-  targetLocation.SubresourceIndex = 0;
+  targetLocation.SubresourceIndex = level;
   D3D12_TEXTURE_COPY_LOCATION sourceLocation{};
   sourceLocation.pResource = upload.value;
   sourceLocation.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
@@ -1508,6 +1558,21 @@ bool WriteMip0FromBuffer(ID3D12Resource* destination, const D3D12_RESOURCE_DESC&
   Transition(list.value, destination, D3D12_RESOURCE_STATE_COPY_DEST,
              D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
   return SubmitAndWait(device, list.value, "texture write", error);
+}
+
+// Writes every mip the replacement has. Mips the replacement does not provide keep the engine's own
+// reduced image, which is why the chain is filled: the level of detail at a distance comes from them.
+bool WriteMipsFromBuffer(ID3D12Resource* destination, const D3D12_RESOURCE_DESC& desc,
+                         const TiledTarget& target, std::string& error) {
+  if (target.mips.empty()) {
+    error = "replacement mips are not loaded";
+    return false;
+  }
+  for (uint32_t level = 0; level < target.mips.size(); ++level) {
+    if (level >= desc.MipLevels) break;
+    if (!WriteMipFromBuffer(destination, desc, level, target.mips[level], error)) return false;
+  }
+  return true;
 }
 
 // One-shot check per attempt: does the engine's texture now hold the mod's pixels? Returns
@@ -1592,8 +1657,9 @@ void MarkTiledWriteFailed(uintptr_t original) {
 // currently holds the mod's pixels.
 bool EnsureTiledWrite(uintptr_t original, const TextureOverrideArm& arm,
                       const D3D12_RESOURCE_DESC& desc, std::string& error) {
-  if (CompressedBlockBytes(static_cast<uint32_t>(desc.Format)) == 0) {
-    error = "original format is not block compressed";
+  if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Width == 0 ||
+      desc.Height == 0) {
+    error = "original is not a 2D texture";
     return false;
   }
   // Only the replay thread inserts entries, so a pointer taken here stays valid; the GPU work below
@@ -1614,8 +1680,9 @@ bool EnsureTiledWrite(uintptr_t original, const TextureOverrideArm& arm,
     return false;
   }
   if (!target->ready) {
-    if (!ReadMip0Into(reinterpret_cast<ID3D12Resource*>(arm.resource), target->pixels,
-                      target->rowPitch, target->rows, error)) {
+    // The whole chain, not just mip 0: the engine shows the reduced levels at a distance.
+    if (!ReadMipsInto(reinterpret_cast<ID3D12Resource*>(arm.resource), desc.MipLevels,
+                      target->mips, error)) {
       target->failed = true;
       g_diagTiledFailures.fetch_add(1, std::memory_order_relaxed);
       return false;
@@ -1628,7 +1695,7 @@ bool EnsureTiledWrite(uintptr_t original, const TextureOverrideArm& arm,
     return true;  // our pixels are the most recent write
   }
   std::string writeError;
-  if (!WriteMip0FromBuffer(reinterpret_cast<ID3D12Resource*>(original), desc, *target,
+  if (!WriteMipsFromBuffer(reinterpret_cast<ID3D12Resource*>(original), desc, *target,
                            writeError)) {
     error = writeError;
     target->dirty.store(true, std::memory_order_relaxed);
@@ -2105,6 +2172,26 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
   }
   D3D12_SHADER_RESOURCE_VIEW_DESC view{};
   if (!BuildReplacementViewDesc(arm, view, error)) return false;
+  {
+    // Why the resource write was not used: this is the only path that writes into a descriptor the
+    // engine also writes, so every occurrence is worth naming.
+    const char* reason = "no original resource";
+    if (haveOriginal) {
+      if (!writableShape) reason = "shape or format cannot be written";
+      else if (!swizzled && !g_config.textureTileWrite) reason = "original is linear";
+      else reason = "no original";
+    }
+    static std::atomic<uint64_t> srvLog{0};
+    if (srvLog.fetch_add(1, std::memory_order_relaxed) < 32) {
+      _MESSAGE("%s: SRV override ps=t%u (%s) resource=0x%llX fmt=%u %llux%llu mips=%u array=%u",
+               kPluginName, arm.shaderRegister, reason,
+               static_cast<unsigned long long>(original),
+               static_cast<uint32_t>(originalDesc.Format),
+               static_cast<unsigned long long>(originalDesc.Width),
+               static_cast<unsigned long long>(originalDesc.Height), originalDesc.MipLevels,
+               originalDesc.DepthOrArraySize);
+    }
+  }
   device->CreateShaderResourceView(reinterpret_cast<ID3D12Resource*>(arm.resource), &view,
                                    D3D12_CPU_DESCRIPTOR_HANDLE{descriptor});
   {

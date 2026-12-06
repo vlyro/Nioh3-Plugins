@@ -193,6 +193,9 @@ std::atomic<uint64_t> g_diagTextureViews{0};
 std::atomic<uint64_t> g_diagDescriptorCopies{0};
 std::atomic<uint64_t> g_diagDescriptorFixes{0};
 uint64_t g_lastDiagLog = 0;
+// Set when a resource reload is detected; the worker then runs the same rescan the F9 hotkey does.
+std::atomic<bool> g_rescanRequested{false};
+uint64_t g_lastRescan = 0;
 
 ID3D12CommandQueue* g_uploadQueue = nullptr;
 
@@ -719,6 +722,11 @@ void AdoptSourcePair(ModSlot& slot, uintptr_t vb, uintptr_t ib) {
   } else {
     _MESSAGE("%s: mod source re-adopted: %s | vb=0x%llX ib=0x%llX", kPluginName, slot.key.c_str(),
              static_cast<unsigned long long>(vb), static_cast<unsigned long long>(ib));
+    // A re-adoption means the game reloaded this mesh's resources. Measured in game: pressing F9 after
+    // a reload restores geometry *and* textures, because the rescan drops the stale per-resource state
+    // (copied/written texture bookkeeping, verified view pairs) and re-uploads the replacements. Do the
+    // same automatically instead of asking the player to press F9.
+    g_rescanRequested.store(true, std::memory_order_release);
   }
 }
 
@@ -1779,6 +1787,18 @@ void PollMods(bool force) {
   if (force || !g_initialized) {
     g_initialized = true;
     ScanMods();
+  }
+  // A detected resource reload runs the F9 path (measured in game: F9 after a reload restores both
+  // geometry and textures). Throttled so a burst of re-adoptions does not re-upload every texture.
+  if (g_rescanRequested.load(std::memory_order_acquire)) {
+    const uint64_t now = GetTickCount64();
+    if (now - g_lastRescan >= 2000) {
+      g_rescanRequested.store(false, std::memory_order_release);
+      g_lastRescan = now;
+      _MESSAGE("%s: resource reload detected - rescanning the mods (same as pressing the reload hotkey)",
+               kPluginName);
+      ScanMods();
+    }
   }
   ProcessSourceProbes();
   VerifyPending();

@@ -1719,6 +1719,11 @@ bool EnsureTiledWrite(uintptr_t original, const TextureOverrideArm& arm,
   target->nextWrite = now + 16;
   ++target->writes;
   g_diagTiledWrites.fetch_add(1, std::memory_order_relaxed);
+  if (target->writes == 1) {
+    _MESSAGE("%s: texture chain written resource=0x%llX levels=%zu (original mips=%u)",
+             kPluginName, static_cast<unsigned long long>(original), target->mips.size(),
+             desc.MipLevels);
+  }
   if (target->writes == 20 || target->writes == 100) {
     _MESSAGE("%s: texture resource=0x%llX rewritten %u times (engine tile uploads seen: %llu)",
              kPluginName, static_cast<unsigned long long>(original), target->writes,
@@ -1968,7 +1973,23 @@ void ArmTextureOverrides(const DrawSample& sample, uint32_t count, uint32_t star
       if (resource == 0) continue;
       TextureOverrideArm& arm = g_armed[g_armedCount++];
       arm = TextureOverrideArm{};
-      arm.psHash = texture->psHash != 0 ? texture->psHash : slot->psHash;
+      // A texture exported from a different pass of the same mesh carries that pass's PSO hash, so
+      // demanding it at draw time drops the slot (measured on the sheath: its albedo never applied).
+      // The draw itself already matched this package, so a hash that cannot match is relaxed to
+      // "any PSO" instead of losing the texture.
+      const uint64_t textureHash = texture->psHash != 0 ? texture->psHash : slot->psHash;
+      if (slot->psHash != 0 && textureHash != slot->psHash) {
+        static std::atomic<uint64_t> relaxedLog{0};
+        if (relaxedLog.fetch_add(1, std::memory_order_relaxed) < 8) {
+          _MESSAGE("%s: texture ps_hash differs from the package (ps=t%u 0x%llX vs 0x%llX) - applying it on this draw anyway",
+                   kPluginName, texture->shaderRegister,
+                   static_cast<unsigned long long>(textureHash),
+                   static_cast<unsigned long long>(slot->psHash));
+        }
+        arm.psHash = 0;
+      } else {
+        arm.psHash = textureHash;
+      }
       arm.shaderRegister = texture->shaderRegister;
       arm.registerSpace = texture->registerSpace;
       arm.resource = resource;

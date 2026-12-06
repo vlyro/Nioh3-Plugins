@@ -850,6 +850,9 @@ struct MipData {
 // it is the mod").
 struct TiledTarget {
   std::vector<MipData> mips;
+  // Two packages can name the same engine texture (a shared mask, the 1x1 dummies). The cache has to
+  // follow the replacement, or the first package to write owns that resource for every part.
+  uintptr_t replacement = 0;
   uint32_t blockBytes = 0;
   uint32_t writes = 0;
   bool ready = false;   // mips were read back from the replacement
@@ -1689,6 +1692,22 @@ bool EnsureTiledWrite(uintptr_t original, const TextureOverrideArm& arm,
     error = "previous attempt failed";
     return false;
   }
+  if (target->replacement != arm.resource) {
+    // A different package owns this texture now: reload its mips instead of keeping the previous
+    // package's pixels on screen.
+    if (target->replacement != 0) {
+      static std::atomic<uint64_t> sharedLog{0};
+      if (sharedLog.fetch_add(1, std::memory_order_relaxed) < 8) {
+        _MESSAGE("%s: texture resource=0x%llX is shared between two packages - following the draw",
+                 kPluginName, static_cast<unsigned long long>(original));
+      }
+    }
+    target->replacement = arm.resource;
+    target->mips.clear();
+    target->ready = false;
+    target->writes = 0;
+    target->dirty.store(true, std::memory_order_relaxed);
+  }
   if (!target->ready) {
     // The whole chain, not just mip 0: the engine shows the reduced levels at a distance.
     if (!ReadMipsInto(reinterpret_cast<ID3D12Resource*>(arm.resource), desc.MipLevels,
@@ -2201,13 +2220,28 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
                copyError.c_str());
     }
   }
+  // The override replaces the view the engine built for its own resource, so it has to describe the
+  // same shape and format family. Binding a 9-layer view where the shader indexes 12 reads past the
+  // end of the array, which shows up as a garbage texture, and because the engine rewrites that
+  // descriptor every frame it also flickers. Measured on the sheath's t17 (export BC6H array 9,
+  // runtime BC7 array 12).
+  if (haveOriginal &&
+      (originalDesc.DepthOrArraySize != std::max(1u, arm.replaceArraySize) ||
+       familyOf(static_cast<uint32_t>(originalDesc.Format)) != familyOf(arm.replaceFormat))) {
+    static std::atomic<uint64_t> mismatchLog{0};
+    if (mismatchLog.fetch_add(1, std::memory_order_relaxed) < 16) {
+      _MESSAGE("%s: leaving the engine's texture for ps=t%u: array/format differs from the export (runtime fmt=%u array=%u, export fmt=%u array=%u)",
+               kPluginName, arm.shaderRegister, static_cast<uint32_t>(originalDesc.Format),
+               originalDesc.DepthOrArraySize, arm.replaceFormat, arm.replaceArraySize);
+    }
+    return false;
+  }
   D3D12_SHADER_RESOURCE_VIEW_DESC view{};
   if (!BuildReplacementViewDesc(arm, view, error)) return false;
   {
     // Why the resource write was not used: this is the only path that writes into a descriptor the
     // engine also writes, so every occurrence is worth naming.
-    const char* reason = "no original resource";
-    if (haveOriginal) {
+    const char* reason = "no original resource";    if (haveOriginal) {
       if (!writableShape) reason = "shape or format cannot be written";
       else if (!swizzled && !g_config.textureTileWrite) reason = "original is linear";
       else reason = "no original";

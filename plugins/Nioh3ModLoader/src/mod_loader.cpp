@@ -2039,9 +2039,11 @@ bool EnsureTiledWrite(uintptr_t original, const TextureOverrideArm& arm,
   }
   target->dirty.store(false, std::memory_order_relaxed);
   target->dirtyMips = 0;
-  // Re-write as soon as the engine uploads again (one frame of throttle at most): an engine upload
-  // that lands after our write leaves its tile on screen until the next write.
-  target->nextWrite = now + 16;
+  // Re-write on the very next draw that finds the target dirty. The dirty flag is the throttle: in a
+  // steady state 99.8% of draws find a clean target and skip, and during a stream burst the write has
+  // to land in the same frame the engine uploaded, otherwise the original tile is on screen for a
+  // frame - which is exactly the flicker this path exists to remove.
+  target->nextWrite = now;
   ++target->writes;
   g_diagTiledWrites.fetch_add(1, std::memory_order_relaxed);
   if (target->writes == 1) {

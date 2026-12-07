@@ -972,3 +972,34 @@ texture targets written: 0x..:w4:m0 0x..:w10:m0 0x..:w5:m1FC ...   （多数 m0 
 
 稳态实测（11:31–11:41 那局）：`wrote=104 / dirtyMarks=840 / skipClean=48309/48413`、
 所有目标 `w1:m0`、`mismatch=0`、`tileFail=0`，几何路径无回归。
+
+
+## 验收通过：幻化切走再切回，贴图保持 mod（16:02 实机）
+
+用户确认："幻化切走再切回，保持红金"。日志侧对应证据（15:50:15–16:02:12 那一局）：
+
+```text
+draws=78580  drawMissed=121（0.15%）  adopt=21  重载事件=4
+tileWrite=256   tileDirty=1791   chain writes=55   copies=23   failures=0
+texRewrite=0  descFix=0            <- 完全没有写描述符
+t0=52203/256  t1=13194/10182  t2=23376/0  t3=23315/61  t4=23376/0
+```
+
+### 最后一块拼图：保留资源（reserved/tiled）的重映射
+
+这是"不按 F9 就退回原版"的真正原因：
+
+- 游戏的贴图是 reserved 资源，像素放在可重映射的 tile 里；
+- 引擎重映射区域（UpdateTileMappings）后，该区域立刻显示新映射 tile 里的原图，没有任何拷贝；
+- 所以上传钩子看不到、dirty 不会被置位、补写不触发，画面停在原版 —— 只有 F9（整链重写）能救。
+
+修法（d2daa0b）：在已存在的 UpdateTileMappings 钩子里通知贴图写入器，把该资源标记为脏，
+现有的写入路径在下一次绘制时把 mod 像素写回新映射的 tile。
+
+于是最终形态是两条互补的触发：
+
+1. 引擎上传（CopyTextureRegion）-> 标记脏 -> 立即补写；
+2. 引擎重映射 tile（UpdateTileMappings）-> 标记脏 -> 立即补写。
+
+再加上写入本身是"整条 mip 链 + 每个 array slice"，以及描述符完全不碰（TextureSrvSubstitute），
+贴图在重载/幻化后能自行恢复，不需要手动 F9、不需要定时重刷。

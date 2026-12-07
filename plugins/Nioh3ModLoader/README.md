@@ -117,7 +117,7 @@ ApplyTextures=1
    `texture slots left to the engine (format/shape mismatch)` 报告——这个数大于 0 就说明该槽位
    的导出格式和运行时要求不同，属于导出内容问题，不是插件没做事。
 
-引擎会流式重传贴图，所以每个已写入资源都记录“引擎写了多少次”，次数一变就重写整链（16ms 节流）。
+引擎有两条把原图放回去的路：流式上传（CopyTextureRegion）和**保留资源（reserved/tiled）的 UpdateTileMappings 重映射**——后者不产生任何拷贝，只是把区域映射回原图所在的 tile。两条路都被钩住并标记为脏，写回在下一次绘制发生，因此不需要手动 F9，也不需要定时重刷。
 实测稳态：约 99.8% 的绘制发现“我们的像素还在”直接跳过，引擎每批 tile 上传后补写一次即收敛。
 
 描述符本身留给引擎：`TextureSrvSubstitute=1`（默认开）时插件只在引擎创建 SRV 的那一刻把资源换成

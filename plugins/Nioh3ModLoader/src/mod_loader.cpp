@@ -23,6 +23,7 @@
 #include "source_set.h"
 #include "texture_content.h"
 #include "texture_upload_cache.h"
+#include "tile_layout.h"
 
 namespace {
 
@@ -844,7 +845,29 @@ struct CopiedTexture {
   uint32_t arraySize = 0;
 };
 
+// One mip level of the replacement, rows padded to rowPitch (its readback layout).
+struct MipData {
+  std::vector<uint8_t> pixels;
+  uint32_t rowPitch = 0;
+  uint32_t rows = 0;
+};
 
+// One entry per engine texture the mod filled through the buffer path (see EnsureTiledWrite).
+// Every mip the replacement has is kept: filling only mip 0 leaves the engine's own reduced mips in
+// place, and the engine samples those at a distance (measured: "far away it looks original, close up
+// it is the mod").
+struct TiledTarget {
+  std::vector<MipData> mips;
+  // Two packages can name the same engine texture (a shared mask, the 1x1 dummies). The cache has to
+  // follow the replacement, or the first package to write owns that resource for every part.
+  uintptr_t replacement = 0;
+  uint32_t blockBytes = 0;
+  uint32_t writes = 0;
+  bool ready = false;   // mips were read back from the replacement
+  bool failed = false;  // the writes are measured to do nothing; leave it to the SRV override
+  std::atomic<bool> dirty{true};
+  uint64_t nextWrite = 0;
+};
 
 std::mutex g_textureMutex;
 std::unordered_map<uintptr_t, CopiedTexture> g_copiedTextures;
@@ -868,11 +891,42 @@ std::atomic<uint32_t> g_overriddenCount{0};
 std::atomic<uintptr_t> g_overriddenLow{0};
 std::atomic<uintptr_t> g_overriddenHigh{0};
 
+std::mutex g_tiledMutex;
+std::unordered_map<uintptr_t, TiledTarget> g_tiledTargets;  // key: the engine's original resource
+std::atomic<uint32_t> g_tiledTargetCount{0};
+std::atomic<uint64_t> g_diagTiledWrites{0};
+std::atomic<uint64_t> g_diagTiledDirty{0};
+std::atomic<uint64_t> g_diagTiledFailures{0};
+
+std::mutex g_verifyMutex;
+std::unordered_set<uintptr_t> g_verifiedTiledCopies;
+std::mutex g_copyIneffectiveMutex;
+std::unordered_set<uintptr_t> g_copyIneffective;
+std::atomic<uint32_t> g_copyIneffectiveCount{0};
+
+// Called from the engine's CopyTiles hook for every tile upload; the engine streams constantly, so
+// this has to be free until a resource of ours is involved.
+void ObserveTiledUpload(uintptr_t resource) {
+  if (resource == 0) return;
+  if (g_tiledTargetCount.load(std::memory_order_relaxed) == 0) return;
+  bool tracked = false;
+  {
+    std::lock_guard lock(g_tiledMutex);
+    const auto found = g_tiledTargets.find(resource);
+    if (found != g_tiledTargets.end()) {
+      found->second.dirty.store(true, std::memory_order_relaxed);
+      tracked = true;
+    }
+  }
+  if (tracked) g_diagTiledDirty.fetch_add(1, std::memory_order_relaxed);
+}
 
 // The engine writes textures in two forms: a texture-to-texture copy and a placed-footprint copy
-// from a buffer. Both are engine writes, so both stale an in-place copy the mod made.
+// from a buffer. Both are engine writes, so both stale a copy the mod made and both invalidate the
+// tiles it wrote.
 void ObserveTextureUpload(uintptr_t destination, uintptr_t source) {
   if (destination == 0) return;
+  ObserveTiledUpload(destination);
   // The engine streams constantly, so stay free until one of our resources is involved.
   if (g_copiedTextureCount.load(std::memory_order_relaxed) == 0) return;
   std::lock_guard lock(g_textureMutex);
@@ -899,6 +953,20 @@ void ScanMods() {
     g_overriddenCount.store(0, std::memory_order_release);
     g_overriddenLow.store(0, std::memory_order_relaxed);
     g_overriddenHigh.store(0, std::memory_order_relaxed);
+  }
+  {
+    std::lock_guard lock(g_tiledMutex);
+    g_tiledTargets.clear();
+    g_tiledTargetCount.store(0, std::memory_order_release);
+  }
+  {
+    std::lock_guard lock(g_verifyMutex);
+    g_verifiedTiledCopies.clear();
+  }
+  {
+    std::lock_guard lock(g_copyIneffectiveMutex);
+    g_copyIneffective.clear();
+    g_copyIneffectiveCount.store(0, std::memory_order_release);
   }
   const std::filesystem::path root = PluginDirectory().parent_path() / kModsDirectory;
   std::vector<std::unique_ptr<ModSlot>> parsed;
@@ -1185,6 +1253,36 @@ bool BindOwnGeometry(ModSlot& slot, void* ctx, uint32_t indexOffset, std::string
 
 // --- texture writes --------------------------------------------------------
 
+uint32_t CompressedBlockBytes(uint32_t format) {
+  switch (static_cast<DXGI_FORMAT>(format)) {
+    case DXGI_FORMAT_BC1_TYPELESS:
+    case DXGI_FORMAT_BC1_UNORM:
+    case DXGI_FORMAT_BC1_UNORM_SRGB:
+    case DXGI_FORMAT_BC4_TYPELESS:
+    case DXGI_FORMAT_BC4_UNORM:
+    case DXGI_FORMAT_BC4_SNORM:
+      return 8;
+    case DXGI_FORMAT_BC2_TYPELESS:
+    case DXGI_FORMAT_BC2_UNORM:
+    case DXGI_FORMAT_BC2_UNORM_SRGB:
+    case DXGI_FORMAT_BC3_TYPELESS:
+    case DXGI_FORMAT_BC3_UNORM:
+    case DXGI_FORMAT_BC3_UNORM_SRGB:
+    case DXGI_FORMAT_BC5_TYPELESS:
+    case DXGI_FORMAT_BC5_UNORM:
+    case DXGI_FORMAT_BC5_SNORM:
+    case DXGI_FORMAT_BC6H_TYPELESS:
+    case DXGI_FORMAT_BC6H_UF16:
+    case DXGI_FORMAT_BC6H_SF16:
+    case DXGI_FORMAT_BC7_TYPELESS:
+    case DXGI_FORMAT_BC7_UNORM:
+    case DXGI_FORMAT_BC7_UNORM_SRGB:
+      return 16;
+    default:
+      return 0;
+  }
+}
+
 uint32_t ConcreteFormat(uint32_t format) {
   switch (format) {
     case 1: return 2;    // R32G32B32A32_TYPELESS -> FLOAT
@@ -1284,7 +1382,417 @@ bool CopyReplacementIntoOriginal(ID3D12Resource* destination, ID3D12Resource* so
   return SubmitAndWait(device, list.value, "in-place copy", error);
 }
 
+// Reads the first `mipCount` mip levels of layer 0 into CPU memory, one MipData per level, each
+// padded to its own row pitch. Multi-mip on purpose: the engine samples the reduced levels at a
+// distance, so filling only mip 0 shows the mod up close and the original far away.
+bool ReadMipsInto(ID3D12Resource* resource, uint32_t mipCount, std::vector<MipData>& out,
+                  std::string& error) {
+  auto* device = reinterpret_cast<ID3D12Device*>(D3D12Device());
+  if (device == nullptr || resource == nullptr) {
+    error = "device or resource missing";
+    return false;
+  }
+  const D3D12_RESOURCE_DESC desc = resource->GetDesc();
+  const uint32_t levels = std::min<uint32_t>(mipCount == 0 ? 1 : mipCount,
+                                             std::max<uint32_t>(1, desc.MipLevels));
+  std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints(levels);
+  std::vector<UINT> rowCounts(levels, 0);
+  std::vector<UINT64> rowSizes(levels, 0);
+  uint64_t totalBytes = 0;
+  for (uint32_t level = 0; level < levels; ++level) {
+    uint64_t offsetBytes = 0;
+    device->GetCopyableFootprints(&desc, level, 1, 0, &footprints[level], &rowCounts[level],
+                                  &rowSizes[level], &offsetBytes);
+    if (offsetBytes == 0 || rowCounts[level] == 0 || rowSizes[level] == 0) {
+      error = "mip level has no copyable footprint";
+      return false;
+    }
+    totalBytes += offsetBytes;
+  }
+  if (totalBytes == 0 || totalBytes > (512ull << 20)) {
+    error = "mip chain is too large to read back";
+    return false;
+  }
+  if (!EnsureUploadQueue(device, error)) return false;
+  ComPtr<ID3D12Resource> readback;
+  if (FAILED(CreateBuffer(device, D3D12_HEAP_TYPE_READBACK, totalBytes,
+                          D3D12_RESOURCE_STATE_COPY_DEST, readback)) ||
+      readback.value == nullptr) {
+    error = "CreateCommittedResource(readback) failed";
+    return false;
+  }
+  ComPtr<ID3D12CommandAllocator> allocator;
+  if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                            IID_PPV_ARGS(&allocator.value)))) {
+    error = "CreateCommandAllocator failed";
+    return false;
+  }
+  ComPtr<ID3D12GraphicsCommandList> list;
+  if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.value, nullptr,
+                                       IID_PPV_ARGS(&list.value)))) {
+    error = "CreateCommandList failed";
+    return false;
+  }
+  Transition(list.value, resource, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+             D3D12_RESOURCE_STATE_COPY_SOURCE);
+  uint64_t cursor = 0;
+  for (uint32_t level = 0; level < levels; ++level) {
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT placed = footprints[level];
+    placed.Offset = cursor;
+    D3D12_TEXTURE_COPY_LOCATION destination{};
+    destination.pResource = readback.value;
+    destination.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    destination.PlacedFootprint = placed;
+    D3D12_TEXTURE_COPY_LOCATION origin{};
+    origin.pResource = resource;
+    origin.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    origin.SubresourceIndex = level;
+    list.value->CopyTextureRegion(&destination, 0, 0, 0, &origin, nullptr);
+    uint64_t levelBytes = 0;
+    device->GetCopyableFootprints(&desc, level, 1, 0, nullptr, nullptr, nullptr, &levelBytes);
+    cursor += levelBytes;
+  }
+  Transition(list.value, resource, D3D12_RESOURCE_STATE_COPY_SOURCE,
+             D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+  if (FAILED(list.value->Close())) {
+    error = "command list Close failed";
+    return false;
+  }
+  ID3D12CommandList* lists[] = {list.value};
+  g_uploadQueue->ExecuteCommandLists(1, lists);
+  ComPtr<ID3D12Fence> fence;
+  if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence.value)))) {
+    error = "CreateFence failed";
+    return false;
+  }
+  HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  if (event == nullptr) {
+    error = "CreateEvent failed";
+    return false;
+  }
+  bool completed = false;
+  if (SUCCEEDED(g_uploadQueue->Signal(fence.value, 1))) {
+    if (fence.value->GetCompletedValue() >= 1) {
+      completed = true;
+    } else if (SUCCEEDED(fence.value->SetEventOnCompletion(1, event))) {
+      completed = WaitForSingleObject(event, 10000) == WAIT_OBJECT_0;
+    }
+  }
+  CloseHandle(event);
+  if (!completed) {
+    error = "GPU readback wait timed out";
+    return false;
+  }
+  uint8_t* mapped = nullptr;
+  D3D12_RANGE range{0, static_cast<SIZE_T>(totalBytes)};
+  if (FAILED(readback.value->Map(0, &range, reinterpret_cast<void**>(&mapped))) ||
+      mapped == nullptr) {
+    error = "readback Map failed";
+    return false;
+  }
+  out.clear();
+  out.resize(levels);
+  cursor = 0;
+  for (uint32_t level = 0; level < levels; ++level) {
+    MipData& mip = out[level];
+    mip.rowPitch = footprints[level].Footprint.RowPitch;
+    mip.rows = rowCounts[level];
+    mip.pixels.resize(static_cast<size_t>(mip.rowPitch) * mip.rows);
+    for (uint32_t row = 0; row < mip.rows; ++row) {
+      std::memcpy(mip.pixels.data() + static_cast<size_t>(row) * mip.rowPitch,
+                  mapped + cursor + static_cast<size_t>(row) * mip.rowPitch,
+                  static_cast<size_t>(mip.rowPitch));
+    }
+    uint64_t levelBytes = 0;
+    device->GetCopyableFootprints(&desc, level, 1, 0, nullptr, nullptr, nullptr, &levelBytes);
+    cursor += levelBytes;
+  }
+  readback.value->Unmap(0, nullptr);
+  return true;
+}
 
+bool ReadMip0Into(ID3D12Resource* resource, std::vector<uint8_t>& pixels, uint32_t& rowPitch,
+                  uint32_t& rows, std::string& error) {
+  std::vector<MipData> mips;
+  if (!ReadMipsInto(resource, 1, mips, error)) return false;
+  if (mips.empty()) {
+    error = "no mip levels were read";
+    return false;
+  }
+  pixels = std::move(mips[0].pixels);
+  rowPitch = mips[0].rowPitch;
+  rows = mips[0].rows;
+  return true;
+}
+
+// Fills every mip level of the engine's texture the way the engine fills it: placed-footprint copies
+// from a linear buffer. That is the only copy form that reaches a 64KB swizzled resource (the
+// runtime swizzles buffer->texture copies; a texture->texture copy into one is a no-op).
+//
+// All levels go into one command list and one fence wait: this runs on the replay thread, so a wait
+// per mip would stall the frame.
+bool WriteMipsFromBuffer(ID3D12Resource* destination, const D3D12_RESOURCE_DESC& desc,
+                         const TiledTarget& target, std::string& error) {
+  auto* device = reinterpret_cast<ID3D12Device*>(D3D12Device());
+  if (device == nullptr || destination == nullptr) {
+    error = "device or resource missing";
+    return false;
+  }
+  if (target.mips.empty()) {
+    error = "replacement mips are not loaded";
+    return false;
+  }
+  const uint32_t levels = std::min<uint32_t>(static_cast<uint32_t>(target.mips.size()),
+                                             std::max<uint32_t>(1, desc.MipLevels));
+  std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints(levels);
+  std::vector<UINT> levelRows(levels, 0);
+  std::vector<UINT64> levelRowSizes(levels, 0);
+  std::vector<uint64_t> levelOffsets(levels, 0);
+  uint64_t totalBytes = 0;
+  for (uint32_t level = 0; level < levels; ++level) {
+    uint64_t levelBytes = 0;
+    device->GetCopyableFootprints(&desc, level, 1, 0, &footprints[level], &levelRows[level],
+                                  &levelRowSizes[level], &levelBytes);
+    const MipData& mip = target.mips[level];
+    if (levelBytes == 0 || levelRows[level] == 0 || levelRowSizes[level] == 0) {
+      error = "mip level has no copyable footprint";
+      return false;
+    }
+    if (levelRows[level] > mip.rows) {
+      error = "replacement has fewer rows than the original";
+      return false;
+    }
+    if (footprints[level].Footprint.RowPitch < levelRowSizes[level] ||
+        mip.rowPitch < levelRowSizes[level]) {
+      error = "mip row pitch is too small";
+      return false;
+    }
+    levelOffsets[level] = totalBytes;
+    totalBytes += levelBytes;
+  }
+  if (totalBytes == 0) {
+    error = "mip chain is empty";
+    return false;
+  }
+  if (!EnsureUploadQueue(device, error)) return false;
+  ComPtr<ID3D12Resource> upload;
+  if (FAILED(CreateBuffer(device, D3D12_HEAP_TYPE_UPLOAD, totalBytes,
+                          D3D12_RESOURCE_STATE_GENERIC_READ, upload)) ||
+      upload.value == nullptr) {
+    error = "CreateCommittedResource(upload) failed";
+    return false;
+  }
+  void* mapped = nullptr;
+  D3D12_RANGE noRead{0, 0};
+  if (FAILED(upload.value->Map(0, &noRead, &mapped)) || mapped == nullptr) {
+    error = "upload Map failed";
+    return false;
+  }
+  for (uint32_t level = 0; level < levels; ++level) {
+    const MipData& mip = target.mips[level];
+    const uint32_t destinationPitch = footprints[level].Footprint.RowPitch;
+    auto* destinationBytes = static_cast<uint8_t*>(mapped) + levelOffsets[level];
+    for (uint32_t row = 0; row < levelRows[level]; ++row) {
+      std::memcpy(destinationBytes + static_cast<size_t>(row) * destinationPitch,
+                  mip.pixels.data() + static_cast<size_t>(row) * mip.rowPitch,
+                  static_cast<size_t>(levelRowSizes[level]));
+    }
+  }
+  upload.value->Unmap(0, nullptr);
+  ComPtr<ID3D12CommandAllocator> allocator;
+  if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                            IID_PPV_ARGS(&allocator.value)))) {
+    error = "CreateCommandAllocator failed";
+    return false;
+  }
+  ComPtr<ID3D12GraphicsCommandList> list;
+  if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.value, nullptr,
+                                       IID_PPV_ARGS(&list.value)))) {
+    error = "CreateCommandList failed";
+    return false;
+  }
+  Transition(list.value, destination, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+             D3D12_RESOURCE_STATE_COPY_DEST);
+  for (uint32_t level = 0; level < levels; ++level) {
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT placed = footprints[level];
+    placed.Offset = levelOffsets[level];
+    D3D12_TEXTURE_COPY_LOCATION targetLocation{};
+    targetLocation.pResource = destination;
+    targetLocation.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    targetLocation.SubresourceIndex = level;
+    D3D12_TEXTURE_COPY_LOCATION sourceLocation{};
+    sourceLocation.pResource = upload.value;
+    sourceLocation.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    sourceLocation.PlacedFootprint = placed;
+    list.value->CopyTextureRegion(&targetLocation, 0, 0, 0, &sourceLocation, nullptr);
+  }
+  Transition(list.value, destination, D3D12_RESOURCE_STATE_COPY_DEST,
+             D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+  return SubmitAndWait(device, list.value, "texture write", error);
+}
+
+// One-shot check per attempt: does the engine's texture now hold the mod's pixels? Returns
+// 1 (landed), 0 (did not land), -1 (unknown / already measured).
+int VerifyTiledCopy(uintptr_t original, const TextureOverrideArm& arm, const char* attempt) {
+  {
+    std::lock_guard lock(g_verifyMutex);
+    if (!g_verifiedTiledCopies.insert(original).second) return -1;
+  }
+  std::vector<uint8_t> expected;
+  std::vector<uint8_t> actual;
+  uint32_t expectedPitch = 0;
+  uint32_t expectedRows = 0;
+  uint32_t actualPitch = 0;
+  uint32_t actualRows = 0;
+  std::string error;
+  if (!ReadMip0Into(reinterpret_cast<ID3D12Resource*>(arm.resource), expected, expectedPitch,
+                    expectedRows, error) ||
+      !ReadMip0Into(reinterpret_cast<ID3D12Resource*>(original), actual, actualPitch, actualRows,
+                    error)) {
+    _MESSAGE("%s: %s verify ps=t%u unavailable: %s", kPluginName, attempt, arm.shaderRegister,
+             error.c_str());
+    return -1;
+  }
+  if (expectedPitch != actualPitch || expectedRows != actualRows) {
+    _MESSAGE("%s: %s verify ps=t%u shape differs (rows=%u pitch=%u vs rows=%u pitch=%u)", kPluginName,
+             attempt, arm.shaderRegister, expectedRows, expectedPitch, actualRows, actualPitch);
+    return -1;
+  }
+  size_t differing = 0;
+  size_t firstDifference = 0;
+  size_t expectedNonZero = 0;
+  size_t actualNonZero = 0;
+  for (size_t i = 0; i < expected.size(); ++i) {
+    if (expected[i] != 0) ++expectedNonZero;
+    if (actual[i] != 0) ++actualNonZero;
+    if (expected[i] == actual[i]) continue;
+    if (differing == 0) firstDifference = i;
+    ++differing;
+  }
+  // The readback of a 64KB swizzled resource is not a defined operation, so the numbers alone do
+  // not say whether the write or the read is at fault: the nonzero counts say whether either side
+  // carries data at all, and the mapped tile count says whether the resource is even resident.
+  _MESSAGE("%s: %s verify ps=t%u resource=0x%llX differing=%zu/%zu first=%zu landed=%d expected-nonzero=%zu actual-nonzero=%zu mapped-tiles=%u",
+           kPluginName, attempt, arm.shaderRegister, static_cast<unsigned long long>(original),
+           differing, expected.size(), firstDifference, differing == 0 ? 1 : 0, expectedNonZero,
+           actualNonZero, TiledResourceMappedTiles(original));
+  return differing == 0 ? 1 : 0;
+}
+
+bool CopyKnownIneffective(uintptr_t resource) {
+  if (g_copyIneffectiveCount.load(std::memory_order_relaxed) == 0) return false;
+  std::lock_guard lock(g_copyIneffectiveMutex);
+  return g_copyIneffective.contains(resource);
+}
+
+void MarkCopyIneffective(uintptr_t resource, uint32_t shaderRegister) {
+  {
+    // The copy was already measured; let the next attempt be measured on its own.
+    std::lock_guard lock(g_verifyMutex);
+    g_verifiedTiledCopies.erase(resource);
+  }
+  std::lock_guard lock(g_copyIneffectiveMutex);
+  if (!g_copyIneffective.insert(resource).second) return;
+  g_copyIneffectiveCount.store(static_cast<uint32_t>(g_copyIneffective.size()),
+                               std::memory_order_release);
+  _MESSAGE("%s: in-place copy does not reach ps=t%u resource=0x%llX - switching that texture to buffer writes",
+           kPluginName, shaderRegister, static_cast<unsigned long long>(resource));
+}
+
+void MarkTiledWriteFailed(uintptr_t original) {
+  std::lock_guard lock(g_tiledMutex);
+  const auto found = g_tiledTargets.find(original);
+  if (found == g_tiledTargets.end() || found->second.failed) return;
+  found->second.failed = true;
+  _MESSAGE("%s: texture write does not land for resource=0x%llX - leaving it to the SRV override",
+           kPluginName, static_cast<unsigned long long>(original));
+}
+
+// Writes the mod's pixels into the engine's texture through the buffer path, reading the mod's own
+// texture back once so the rows are in the layout the copy wants. Returns true when the resource
+// currently holds the mod's pixels.
+bool EnsureTiledWrite(uintptr_t original, const TextureOverrideArm& arm,
+                      const D3D12_RESOURCE_DESC& desc, std::string& error) {
+  if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Width == 0 ||
+      desc.Height == 0) {
+    error = "original is not a 2D texture";
+    return false;
+  }
+  // Only the replay thread inserts entries, so a pointer taken here stays valid; the GPU work below
+  // must not run under the lock or the upload hook would stall behind a fence wait.
+  TiledTarget* target = nullptr;
+  {
+    std::lock_guard lock(g_tiledMutex);
+    const bool fresh = g_tiledTargets.find(original) == g_tiledTargets.end();
+    target = &g_tiledTargets[original];
+    target->blockBytes = CompressedBlockBytes(static_cast<uint32_t>(desc.Format));
+    if (fresh) {
+      g_tiledTargetCount.store(static_cast<uint32_t>(g_tiledTargets.size()),
+                               std::memory_order_release);
+    }
+  }
+  if (target->failed) {
+    error = "previous attempt failed";
+    return false;
+  }
+  if (target->replacement != arm.resource) {
+    // A different package owns this texture now: reload its mips instead of keeping the previous
+    // package's pixels on screen.
+    if (target->replacement != 0) {
+      static std::atomic<uint64_t> sharedLog{0};
+      if (sharedLog.fetch_add(1, std::memory_order_relaxed) < 8) {
+        _MESSAGE("%s: texture resource=0x%llX is shared between two packages - following the draw",
+                 kPluginName, static_cast<unsigned long long>(original));
+      }
+    }
+    target->replacement = arm.resource;
+    target->mips.clear();
+    target->ready = false;
+    target->writes = 0;
+    target->dirty.store(true, std::memory_order_relaxed);
+  }
+  if (!target->ready) {
+    // The whole chain, not just mip 0: the engine shows the reduced levels at a distance.
+    if (!ReadMipsInto(reinterpret_cast<ID3D12Resource*>(arm.resource), desc.MipLevels,
+                      target->mips, error)) {
+      target->failed = true;
+      g_diagTiledFailures.fetch_add(1, std::memory_order_relaxed);
+      return false;
+    }
+    target->ready = true;
+  }
+  const uint64_t now = GetTickCount64();
+  if (target->writes > 0 &&
+      (!target->dirty.load(std::memory_order_relaxed) || now < target->nextWrite)) {
+    return true;  // our pixels are the most recent write
+  }
+  std::string writeError;
+  if (!WriteMipsFromBuffer(reinterpret_cast<ID3D12Resource*>(original), desc, *target,
+                           writeError)) {
+    error = writeError;
+    target->dirty.store(true, std::memory_order_relaxed);
+    target->nextWrite = now + 1000;
+    g_diagTiledFailures.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+  target->dirty.store(false, std::memory_order_relaxed);
+  // Re-write as soon as the engine uploads again (one frame of throttle at most): an engine upload
+  // that lands after our write leaves its tile on screen until the next write.
+  target->nextWrite = now + 16;
+  ++target->writes;
+  g_diagTiledWrites.fetch_add(1, std::memory_order_relaxed);
+  if (target->writes == 1) {
+    _MESSAGE("%s: texture chain written resource=0x%llX levels=%zu (original mips=%u)",
+             kPluginName, static_cast<unsigned long long>(original), target->mips.size(),
+             desc.MipLevels);
+  }
+  if (target->writes == 20 || target->writes == 100) {
+    _MESSAGE("%s: texture resource=0x%llX rewritten %u times (engine tile uploads seen: %llu)",
+             kPluginName, static_cast<unsigned long long>(original), target->writes,
+             static_cast<unsigned long long>(g_diagTiledDirty.load(std::memory_order_relaxed)));
+  }
+  return true;
+}
 
 }  // namespace
 
@@ -1305,6 +1813,8 @@ void InitializeModLoader() {
   // Re-pointing the engine's copied descriptors is opt-in: writing into its descriptor heaps from
   // that hook crashed the game.
   if (g_config.textureDescriptorFix) SetDescriptorCopyObserver(&ObserveDescriptorCopy);
+  // Tile uploads invalidate whatever the mod wrote into a streamed texture.
+  SetTiledUploadObserver(&ObserveTiledUpload);
   ScanMods();
 }
 
@@ -1331,7 +1841,7 @@ void PollMods(bool force) {
   const uint64_t now = GetTickCount64();
   if (now - g_lastDiagLog < 5000) return;
   g_lastDiagLog = now;
-  _MESSAGE("%s: mod diag: vbSwap=%llu ibSwap=%llu drawApplied=%llu drawMissed=%llu adopt=%llu probe=%llu probeMiss=%llu hide=%llu hideVerify=%llu texRewrite=%llu texUnknown=%llu descCopy=%llu descFix=%llu texPathWrite=%llu texPathCopy=%llu texPathView=%llu",
+  _MESSAGE("%s: mod diag: vbSwap=%llu ibSwap=%llu drawApplied=%llu drawMissed=%llu adopt=%llu probe=%llu probeMiss=%llu hide=%llu hideVerify=%llu texRewrite=%llu texUnknown=%llu descCopy=%llu descFix=%llu tileWrite=%llu tileDirty=%llu tileFail=%llu texPathWrite=%llu texPathCopy=%llu texPathView=%llu",
            kPluginName, static_cast<unsigned long long>(g_diagVbSwaps.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagIbSwaps.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagDrawApplied.load(std::memory_order_relaxed)),
@@ -1345,6 +1855,9 @@ void PollMods(bool force) {
            static_cast<unsigned long long>(g_diagTextureUnknown.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagDescriptorCopies.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagDescriptorFixes.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagTiledWrites.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagTiledDirty.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagTiledFailures.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagTextureWrites.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagTextureCopies.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagTextureViews.load(std::memory_order_relaxed)));
@@ -1661,12 +2174,44 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
       originalDesc.Width == arm.replaceWidth && originalDesc.Height == arm.replaceHeight &&
       originalDesc.MipLevels == arm.replaceMips &&
       originalDesc.DepthOrArraySize == arm.replaceArraySize;
-  const bool copyWorks = original != 0;
-  // Simple path: copy the replacement into the engine's resource when the shapes match, otherwise
-  // replace the view for this draw. Resource reloads are handled by the automatic rescan (see
-  // PollMods), which is exactly what the reload hotkey does, so no per-resource write bookkeeping
-  // is needed here.
-  const bool copyable = sameShape && copyWorks;
+  const bool swizzled = haveOriginal && IsSwizzledTextureLayout(originalDesc.Layout);
+  const bool copyWorks = original != 0 && !CopyKnownIneffective(original);
+  // The buffer write fills mip 0 only, so it does not need matching mip/array counts: those come
+  // from the engine's own mip chain and our extra layers simply go unused. Requiring them sent
+  // half of the slots to the per-draw SRV override, which is the path that flickers.
+  const bool writableShape =
+      haveOriginal &&
+      familyOf(static_cast<uint32_t>(originalDesc.Format)) == familyOf(arm.replaceFormat) &&
+      originalDesc.Width == arm.replaceWidth && originalDesc.Height == arm.replaceHeight &&
+      originalDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  // The buffer write is what replaces the useless texture-to-texture copy for swizzled resources, so
+  // it must not be gated on the copy path: a resource where the copy was measured to do nothing is
+  // exactly the one that needs the buffer write, not the SRV override.
+  const bool bufferWrite =
+      writableShape && haveOriginal && original != 0 && (swizzled || g_config.textureTileWrite);
+  const bool copyable = sameShape && copyWorks && !bufferWrite;
+  if (bufferWrite) {
+    std::string writeError;
+    if (EnsureTiledWrite(original, arm, originalDesc, writeError)) {
+      static std::atomic<uint64_t> writeLog{0};
+      if (writeLog.fetch_add(1, std::memory_order_relaxed) < 16) {
+        _MESSAGE("%s: texture written into original resource ps=t%u resource=0x%llX", kPluginName,
+                 arm.shaderRegister, static_cast<unsigned long long>(original));
+      }
+      // The write is trusted on purpose: reading a 64KB swizzled resource back is not a defined
+      // operation, so the comparison cannot say whether the write or the read failed, and a false
+      // "did not land" falls back to the per-draw SRV override, which is what flickers. Measured in
+      // game: the buffer write does put the mod's pixels on screen, while the readback disagrees.
+      g_diagTextureWrites.fetch_add(1, std::memory_order_relaxed);
+      if (g_config.textureVerifyLog) VerifyTiledCopy(original, arm, "texture write");
+      return true;
+    }
+    static std::atomic<uint64_t> writeFailLog{0};
+    if (writeFailLog.fetch_add(1, std::memory_order_relaxed) < 8) {
+      _MESSAGE("%s: texture write unavailable ps=t%u: %s - using SRV override", kPluginName,
+               arm.shaderRegister, writeError.c_str());
+    }
+  }
   if (copyable) {
     const uintptr_t boundResource = original;
     if (boundResource == 0) {
@@ -1711,15 +2256,16 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
         CopiedTexture& state = g_copiedTextures[boundResource];
         state.copied = true;
         state.copiedUploads = uploads;  // an upload during the copy leaves uploads ahead
-        state.nextCopy = now + 16;  // one frame: an engine upload hides the copy for at most that long
+        state.nextCopy = now + 400;
       }
-      static std::atomic<uint64_t> copyLog{0};
-      if (copyLog.fetch_add(1, std::memory_order_relaxed) < 24) {
-        _MESSAGE("%s: texture copied into original resource ps=t%u resource=0x%llX (uploads=%u layout=%u)",
+      _MESSAGE("%s: texture copied into original resource ps=t%u resource=0x%llX (uploads=%u layout=%u)",
                kPluginName, arm.shaderRegister, static_cast<unsigned long long>(boundResource),
-                 uploads, static_cast<uint32_t>(originalDesc.Layout));
-      }
+               uploads, static_cast<uint32_t>(originalDesc.Layout));
       g_diagTextureCopies.fetch_add(1, std::memory_order_relaxed);
+      if (g_config.textureVerifyLog) {
+        const int landed = VerifyTiledCopy(boundResource, arm, "copy");
+        if (landed == 0) MarkCopyIneffective(boundResource, arm.shaderRegister);
+      }
       return true;
     }
     error = "in-place copy failed: " + copyError;
@@ -1750,7 +2296,11 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
   {
     // Why the resource write was not used: this is the only path that writes into a descriptor the
     // engine also writes, so every occurrence is worth naming.
-    const char* reason = haveOriginal ? "shape cannot be copied in place" : "no original resource";
+    const char* reason = "no original resource";    if (haveOriginal) {
+      if (!writableShape) reason = "shape or format cannot be written";
+      else if (!swizzled && !g_config.textureTileWrite) reason = "original is linear";
+      else reason = "no original";
+    }
     static std::atomic<uint64_t> srvLog{0};
     if (srvLog.fetch_add(1, std::memory_order_relaxed) < 32) {
       _MESSAGE("%s: SRV override ps=t%u (%s) resource=0x%llX fmt=%u %llux%llu mips=%u array=%u",

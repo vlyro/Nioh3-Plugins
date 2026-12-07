@@ -965,17 +965,37 @@ void HookCreateShaderResourceView(void* self, void* resource,
   }
   if (g_config.srvStackLog) {
     static std::atomic<uint64_t> stackLog{0};
+    static const uintptr_t gameBase = []() -> uintptr_t {
+      return reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    }();
+    static std::atomic<bool> baseLogged{false};
+    if (!baseLogged.exchange(true, std::memory_order_acq_rel)) {
+      _MESSAGE("%s: srv stack log on, game base=0x%llX", kPluginName,
+               static_cast<unsigned long long>(gameBase));
+    }
     if (stackLog.fetch_add(1, std::memory_order_relaxed) < 600) {
-      void* frames[8] = {};
-      const USHORT depth = CaptureStackBackTrace(2, 8, frames, nullptr);
-      _MESSAGE("%s: srv create res=0x%llX fmt=%u dim=%u dst=0x%llX caller=%p,%p,%p,%p,%p",
-               kPluginName, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(resource)),
+      void* frames[10] = {};
+      const USHORT depth = CaptureStackBackTrace(2, 10, frames, nullptr);
+      char text[512] = {};
+      size_t used = 0;
+      for (USHORT i = 0; i < depth && i < 10; ++i) {
+        const uintptr_t address = reinterpret_cast<uintptr_t>(frames[i]);
+        int written = 0;
+        if (gameBase != 0 && address > gameBase && address - gameBase < (256ull << 20)) {
+          written = std::snprintf(text + used, sizeof(text) - used, " +%llX",
+                                  static_cast<unsigned long long>(address - gameBase));
+        } else {
+          written = std::snprintf(text + used, sizeof(text) - used, " %llX",
+                                  static_cast<unsigned long long>(address));
+        }
+        if (written <= 0 || used + static_cast<size_t>(written) >= sizeof(text)) break;
+        used += static_cast<size_t>(written);
+      }
+      _MESSAGE("%s: srv create res=0x%llX fmt=%u dim=%u dst=0x%llX frames:%s", kPluginName,
+               static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(resource)),
                createdDesc != nullptr ? static_cast<uint32_t>(createdDesc->Format) : 0u,
                createdDesc != nullptr ? static_cast<uint32_t>(createdDesc->ViewDimension) : 0u,
-               static_cast<unsigned long long>(destination),
-               depth > 0 ? frames[0] : nullptr, depth > 1 ? frames[1] : nullptr,
-               depth > 2 ? frames[2] : nullptr, depth > 3 ? frames[3] : nullptr,
-               depth > 4 ? frames[4] : nullptr);
+               static_cast<unsigned long long>(destination), text);
     }
   }
   original(self, created, createdDesc, destination);

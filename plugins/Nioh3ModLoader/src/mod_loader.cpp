@@ -1802,18 +1802,26 @@ bool WriteMipsFromBuffer(ID3D12Resource* destination, const D3D12_RESOURCE_DESC&
   }
   Transition(list.value, destination, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
              D3D12_RESOURCE_STATE_COPY_DEST);
-  for (uint32_t level = 0; level < levels; ++level) {
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT placed = footprints[level];
-    placed.Offset = levelOffsets[level];
-    D3D12_TEXTURE_COPY_LOCATION targetLocation{};
-    targetLocation.pResource = destination;
-    targetLocation.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    targetLocation.SubresourceIndex = level;
-    D3D12_TEXTURE_COPY_LOCATION sourceLocation{};
-    sourceLocation.pResource = upload.value;
-    sourceLocation.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-    sourceLocation.PlacedFootprint = placed;
-    list.value->CopyTextureRegion(&targetLocation, 0, 0, 0, &sourceLocation, nullptr);
+  // Array textures hold one image per slice, and only slice 0 was ever written: the weapon's t17 and
+  // t18 are 9 and 12 slice arrays, so every slice but the first kept the engine's pixels, which is
+  // what "part of the weapon is still the original texture" looks like. Write the mod's chain into
+  // every slice (capped) so no slice can show the original.
+  const uint32_t declaredLevels = std::max<uint32_t>(1, desc.MipLevels);
+  const uint32_t slices = std::min<uint32_t>(std::max<uint32_t>(1, desc.DepthOrArraySize), 16);
+  for (uint32_t slice = 0; slice < slices; ++slice) {
+    for (uint32_t level = 0; level < levels; ++level) {
+      D3D12_PLACED_SUBRESOURCE_FOOTPRINT placed = footprints[level];
+      placed.Offset = levelOffsets[level];
+      D3D12_TEXTURE_COPY_LOCATION targetLocation{};
+      targetLocation.pResource = destination;
+      targetLocation.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+      targetLocation.SubresourceIndex = level + slice * declaredLevels;
+      D3D12_TEXTURE_COPY_LOCATION sourceLocation{};
+      sourceLocation.pResource = upload.value;
+      sourceLocation.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+      sourceLocation.PlacedFootprint = placed;
+      list.value->CopyTextureRegion(&targetLocation, 0, 0, 0, &sourceLocation, nullptr);
+    }
   }
   Transition(list.value, destination, D3D12_RESOURCE_STATE_COPY_DEST,
              D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);

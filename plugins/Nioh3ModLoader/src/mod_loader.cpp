@@ -1758,6 +1758,15 @@ bool WriteMipsFromBuffer(ID3D12Resource* destination, const D3D12_RESOURCE_DESC&
   }
   const uint32_t declaredLevels = std::max<uint32_t>(1, desc.MipLevels);
   const uint32_t levels = std::min<uint32_t>(sourceLevels, declaredLevels);
+  if (declaredLevels > levels) {
+    // The engine's texture has more mips than the export: the tail levels keep the engine's pixels,
+    // and those are exactly the ones a distant view samples.
+    static std::atomic<uint64_t> shortChainLog{0};
+    if (shortChainLog.fetch_add(1, std::memory_order_relaxed) < 8) {
+      _MESSAGE("%s: texture write covers %u of %u mip levels (export is shorter than the engine's chain)",
+               kPluginName, levels, declaredLevels);
+    }
+  }
   const uint32_t slices =
       std::min<uint32_t>(std::max<uint32_t>(1, desc.DepthOrArraySize), kMaxTextureSlices);
   // One upload region per (layer, level) of the replacement; the destination slices reuse the

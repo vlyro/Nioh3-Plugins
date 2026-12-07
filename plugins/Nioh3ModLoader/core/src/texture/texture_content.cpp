@@ -513,7 +513,19 @@ void EnsureTextureContentSet() {
     }
   }
   g_setBuiltCount.store(known, std::memory_order_release);
-  _MESSAGE("%s: texture content - set rebuilt with %u of %u textures", kPluginName, inserted, known);
+  // Rebuilt on every inventory change, which during streaming is several times a second: log the
+  // first few, then only when the set grows by another 256 textures.
+  {
+    static std::atomic<uint32_t> rebuilds{0};
+    static std::atomic<uint32_t> lastStep{0};
+    const uint32_t attempt = rebuilds.fetch_add(1, std::memory_order_relaxed);
+    const uint32_t step = known / 256;
+    if (attempt < 5 || step != lastStep.load(std::memory_order_relaxed)) {
+      lastStep.store(step, std::memory_order_relaxed);
+      _MESSAGE("%s: texture content - set rebuilt with %u of %u textures", kPluginName, inserted,
+               known);
+    }
+  }
 }
 
 namespace {

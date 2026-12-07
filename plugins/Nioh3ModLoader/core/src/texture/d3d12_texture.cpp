@@ -241,11 +241,16 @@ void RecordTextureResource(void* resource, const void* resourceDesc, uint32_t he
   record.tick = GetTickCount64();
   g_textureCount.store(index + 1, std::memory_order_release);
   if (heapType == 4) {
-    _MESSAGE("%s: reserved texture 0x%llX slot=0x%llX | %llux%u fmt=%u mips=%u array=%u",
-             kPluginName, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(resource)),
-             static_cast<unsigned long long>(resourceSlot),
-             static_cast<unsigned long long>(record.width), record.height, record.format,
-             record.mips, record.arraySize);
+    // The game creates hundreds of these while it streams; the first ones are enough to see that the
+    // inventory works, and the rest only push the useful lines out of the log.
+    static std::atomic<uint32_t> reservedLogged{0};
+    if (reservedLogged.fetch_add(1, std::memory_order_relaxed) < 24) {
+      _MESSAGE("%s: reserved texture 0x%llX slot=0x%llX | %llux%u fmt=%u mips=%u array=%u",
+               kPluginName, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(resource)),
+               static_cast<unsigned long long>(resourceSlot),
+               static_cast<unsigned long long>(record.width), record.height, record.format,
+               record.mips, record.arraySize);
+    }
   }
 }
 

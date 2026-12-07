@@ -3,6 +3,7 @@ void RunDdsExportCoverageTests();
 void RunSourceSetTests();
 void RunTileLayoutTests();
 void RunTextureSubresourceTests();
+void RunBcConvertTests();
 
 int main() {
   RunDrawSelectionTests();
@@ -10,5 +11,6 @@ int main() {
   RunSourceSetTests();
   RunTileLayoutTests();
   RunTextureSubresourceTests();
+  RunBcConvertTests();
   return 0;
 }

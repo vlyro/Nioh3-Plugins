@@ -37,6 +37,9 @@ struct Config {
   bool textureSrvSubstitute = true;
   // Opt-in: replace the texture pointers inside the engine's material structures.
   bool materialPatch = false;
+  // Re-encode the mod's blocks when the slot's runtime format differs but has the same footprint
+  // (BC1 <-> BC4), instead of leaving that slot on the engine's texture.
+  bool textureFormatAdapt = true;
   // Opt-in: drop the engine's streaming uploads into textures the mod already wrote, so nothing can
   // put the original tiles back.
   bool textureBlockEngineUploads = false;

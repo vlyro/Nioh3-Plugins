@@ -50,9 +50,11 @@ add_executable(${PROJECT_NAME}ConfigTests
     tests/source_set_tests.cpp
     tests/tile_layout_tests.cpp
     tests/texture_subresource_tests.cpp
+    tests/bc_convert_tests.cpp
     src/draw_selection.cpp
     src/dds_export.cpp
     core/src/config.cpp
+    core/src/bc_convert.cpp
 )
 target_include_directories(${PROJECT_NAME}ConfigTests PRIVATE
     ${CMAKE_SOURCE_DIR}/common/include

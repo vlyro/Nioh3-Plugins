@@ -86,6 +86,8 @@ void LoadConfig(const char* pluginsDirectory) {
   g_config.materialPatch = GetPrivateProfileIntA(kSection, "MaterialPatch", 0, g_iniPath) != 0;
   g_config.textureSrvSubstitute =
       GetPrivateProfileIntA(kSection, "TextureSrvSubstitute", 1, g_iniPath) != 0;
+  g_config.textureFormatAdapt =
+      GetPrivateProfileIntA(kSection, "TextureFormatAdapt", 1, g_iniPath) != 0;
   g_config.textureBlockEngineUploads =
       GetPrivateProfileIntA(kSection, "TextureBlockEngineUploads", 0, g_iniPath) != 0;
   g_config.materialViewPatch =
@@ -99,9 +101,10 @@ void LoadConfig(const char* pluginsDirectory) {
            g_config.textureTileWrite ? 1 : 0, g_config.textureDescriptorFix ? 1 : 0,
            g_config.srvStackLog ? 1 : 0, g_config.materialViewPatch ? 1 : 0,
            g_config.materialProbe ? 1 : 0, g_config.materialPatch ? 1 : 0);
-  _MESSAGE("%s: config flags srvSubstitute=%d blockEngineUploads=%d viewPatch=%d", kPluginName,
-           g_config.textureSrvSubstitute ? 1 : 0, g_config.textureBlockEngineUploads ? 1 : 0,
-           g_config.materialViewPatch ? 1 : 0);
+  _MESSAGE("%s: config flags srvSubstitute=%d blockEngineUploads=%d viewPatch=%d formatAdapt=%d",
+           kPluginName, g_config.textureSrvSubstitute ? 1 : 0,
+           g_config.textureBlockEngineUploads ? 1 : 0, g_config.materialViewPatch ? 1 : 0,
+           g_config.textureFormatAdapt ? 1 : 0);
   _MESSAGE("%s: config %s | F9=%d F12=%d F7=%d F8=%d F5=%d F6=%d F10=%d", kPluginName, g_iniPath,
            g_config.hotkey, g_config.exportHotkey, g_config.selectPreviousHotkey,
            g_config.selectNextHotkey, g_config.cycleBatchHotkey, g_config.toggleSelectedHotkey,

@@ -14,6 +14,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "bc_convert.h"
 #include "config.h"
 #include "texture_subresource.h"
 #include "d3d12_texture.h"
@@ -1966,6 +1967,40 @@ void MarkTiledWriteFailed(uintptr_t original) {
 // Writes the mod's pixels into the engine's texture through the buffer path, reading the mod's own
 // texture back once so the rows are in the layout the copy wants. Returns true when the resource
 // currently holds the mod's pixels.
+// The same slot can be BC1 in one appearance and BC4 in another (measured on ps-t3: export BC1,
+// runtime BC4 after a glamour). Both are 4 bits per pixel with identical block layout, so the mod's
+// blocks can be re-encoded in place instead of the slot being given up.
+constexpr uint32_t kFormatBc1 = 71;
+constexpr uint32_t kFormatBc1Srgb = 72;
+constexpr uint32_t kFormatBc4 = 80;
+
+bool IsBc1Family(uint32_t format) {
+  return format == kFormatBc1 || format == kFormatBc1Srgb;
+}
+
+bool CanAdaptFormat(uint32_t runtimeFormat, uint32_t exportFormat) {
+  if (!g_config.textureFormatAdapt) return false;
+  if (IsBc1Family(runtimeFormat) && exportFormat == kFormatBc4) return true;
+  if (runtimeFormat == kFormatBc4 && IsBc1Family(exportFormat)) return true;
+  return false;
+}
+
+// Rewrites the mod's encoded blocks into the runtime format, in place.
+void AdaptMipFormat(std::vector<MipData>& mips, uint32_t runtimeFormat, uint32_t exportFormat) {
+  const bool toBc4 = runtimeFormat == kFormatBc4;
+  for (MipData& mip : mips) {
+    const size_t blocks = mip.pixels.size() / kBlockBytes;
+    if (blocks == 0) continue;
+    std::vector<uint8_t> converted(mip.pixels.size(), 0);
+    if (toBc4) {
+      ConvertBc1ToBc4(mip.pixels.data(), blocks, converted.data());
+    } else {
+      ConvertBc4ToBc1(mip.pixels.data(), blocks, converted.data());
+    }
+    mip.pixels.swap(converted);
+  }
+}
+
 bool EnsureTiledWrite(uintptr_t original, const TextureOverrideArm& arm,
                       const D3D12_RESOURCE_DESC& desc, std::string& error) {
   if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Width == 0 ||
@@ -2014,6 +2049,15 @@ bool EnsureTiledWrite(uintptr_t original, const TextureOverrideArm& arm,
       target->failed = true;
       g_diagTiledFailures.fetch_add(1, std::memory_order_relaxed);
       return false;
+    }
+    if (CanAdaptFormat(static_cast<uint32_t>(desc.Format), arm.replaceFormat)) {
+      AdaptMipFormat(target->mips, static_cast<uint32_t>(desc.Format), arm.replaceFormat);
+      static std::atomic<uint64_t> adaptLog{0};
+      if (adaptLog.fetch_add(1, std::memory_order_relaxed) < 8) {
+        _MESSAGE("%s: texture format adapted %u -> %u for resource=0x%llX",
+                 kPluginName, arm.replaceFormat, static_cast<uint32_t>(desc.Format),
+                 static_cast<unsigned long long>(original));
+      }
     }
     // The chain is layer-major; the writer needs both counts to address it.
     target->sourceLayers = std::max<uint32_t>(1, readLayers2);
@@ -2489,9 +2533,15 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
   // The buffer write fills mip 0 only, so it does not need matching mip/array counts: those come
   // from the engine's own mip chain and our extra layers simply go unused. Requiring them sent
   // half of the slots to the per-draw SRV override, which is the path that flickers.
+  const bool convertible =
+      haveOriginal &&
+      CanAdaptFormat(static_cast<uint32_t>(originalDesc.Format), arm.replaceFormat) &&
+      originalDesc.Width == arm.replaceWidth && originalDesc.Height == arm.replaceHeight &&
+      originalDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D;
   const bool writableShape =
       haveOriginal &&
-      familyOf(static_cast<uint32_t>(originalDesc.Format)) == familyOf(arm.replaceFormat) &&
+      (familyOf(static_cast<uint32_t>(originalDesc.Format)) == familyOf(arm.replaceFormat) ||
+       convertible) &&
       originalDesc.Width == arm.replaceWidth && originalDesc.Height == arm.replaceHeight &&
       originalDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D;
   // The buffer write is what replaces the useless texture-to-texture copy for swizzled resources, so
@@ -2592,7 +2642,8 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
   // runtime BC7 array 12).
   if (haveOriginal &&
       (originalDesc.DepthOrArraySize != std::max(1u, arm.replaceArraySize) ||
-       familyOf(static_cast<uint32_t>(originalDesc.Format)) != familyOf(arm.replaceFormat))) {
+       (familyOf(static_cast<uint32_t>(originalDesc.Format)) != familyOf(arm.replaceFormat) &&
+        !convertible))) {
     g_diagTextureMismatch.fetch_add(1, std::memory_order_relaxed);
     static std::atomic<uint64_t> mismatchLog{0};
     if (mismatchLog.fetch_add(1, std::memory_order_relaxed) < 16) {

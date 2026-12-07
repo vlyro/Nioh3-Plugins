@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "config.h"
 #include "descriptor_probe.h"
 #include "d3d12_texture.h"
 #include "texture_upload_cache.h"
@@ -960,6 +961,21 @@ void HookCreateShaderResourceView(void* self, void* resource,
         replacement != 0) {
       created = reinterpret_cast<void*>(replacement);
       createdDesc = &substituted;
+    }
+  }
+  if (g_config.srvStackLog) {
+    static std::atomic<uint64_t> stackLog{0};
+    if (stackLog.fetch_add(1, std::memory_order_relaxed) < 600) {
+      void* frames[8] = {};
+      const USHORT depth = CaptureStackBackTrace(2, 8, frames, nullptr);
+      _MESSAGE("%s: srv create res=0x%llX fmt=%u dim=%u dst=0x%llX caller=%p,%p,%p,%p,%p",
+               kPluginName, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(resource)),
+               createdDesc != nullptr ? static_cast<uint32_t>(createdDesc->Format) : 0u,
+               createdDesc != nullptr ? static_cast<uint32_t>(createdDesc->ViewDimension) : 0u,
+               static_cast<unsigned long long>(destination),
+               depth > 0 ? frames[0] : nullptr, depth > 1 ? frames[1] : nullptr,
+               depth > 2 ? frames[2] : nullptr, depth > 3 ? frames[3] : nullptr,
+               depth > 4 ? frames[4] : nullptr);
     }
   }
   original(self, created, createdDesc, destination);

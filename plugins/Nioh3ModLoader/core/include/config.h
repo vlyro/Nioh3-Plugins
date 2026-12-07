@@ -28,6 +28,8 @@ struct Config {
   // Opt-in: read the written texture back and log the comparison. The readback of a 64KB
   // swizzled resource is not a defined operation, so its verdict is not used to pick a path.
   bool textureVerifyLog = false;
+  // Diagnostic: log the caller stack of every SRV creation (material-level investigation).
+  bool srvStackLog = false;
 };
 
 extern Config g_config;

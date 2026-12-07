@@ -1711,11 +1711,14 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
         CopiedTexture& state = g_copiedTextures[boundResource];
         state.copied = true;
         state.copiedUploads = uploads;  // an upload during the copy leaves uploads ahead
-        state.nextCopy = now + 400;
+        state.nextCopy = now + 16;  // one frame: an engine upload hides the copy for at most that long
       }
-      _MESSAGE("%s: texture copied into original resource ps=t%u resource=0x%llX (uploads=%u layout=%u)",
+      static std::atomic<uint64_t> copyLog{0};
+      if (copyLog.fetch_add(1, std::memory_order_relaxed) < 24) {
+        _MESSAGE("%s: texture copied into original resource ps=t%u resource=0x%llX (uploads=%u layout=%u)",
                kPluginName, arm.shaderRegister, static_cast<unsigned long long>(boundResource),
-               uploads, static_cast<uint32_t>(originalDesc.Layout));
+                 uploads, static_cast<uint32_t>(originalDesc.Layout));
+      }
       g_diagTextureCopies.fetch_add(1, std::memory_order_relaxed);
       return true;
     }

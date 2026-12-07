@@ -936,6 +936,107 @@ void ObserveTextureUpload(uintptr_t destination, uintptr_t source) {
   ++found->second.uploads;
 }
 
+// --- material record probe ---------------------------------------------------
+//
+// Diagnostic for the material-level rewrite: given an engine texture resource, find the places in
+// writable memory that hold its pointer and dump the surrounding bytes, so the owning structure (the
+// material's texture table) can be identified offline. Runs on the worker thread only.
+
+struct MaterialProbeRequest {
+  uint32_t slot = 0;
+  uintptr_t resource = 0;
+};
+
+std::mutex g_probeMutex;
+std::vector<MaterialProbeRequest> g_probeQueue;
+std::unordered_set<uintptr_t> g_probeDone;
+
+void QueueMaterialProbe(uint32_t slot, uintptr_t resource) {
+  if (!g_config.materialProbe || resource == 0) return;
+  std::lock_guard lock(g_probeMutex);
+  if (g_probeDone.size() >= 8 || !g_probeDone.insert(resource).second) return;
+  g_probeQueue.push_back(MaterialProbeRequest{slot, resource});
+}
+
+const char* protectName(DWORD protect) {
+  switch (protect & 0xFF) {
+    case PAGE_READONLY: return "r";
+    case PAGE_READWRITE: return "rw";
+    case PAGE_WRITECOPY: return "rwc";
+    case PAGE_EXECUTE_READ: return "rx";
+    case PAGE_EXECUTE_READWRITE: return "rwx";
+    case PAGE_EXECUTE_WRITECOPY: return "rwxc";
+    default: return "?";
+  }
+}
+
+// Walks the committed, readable, writable regions and reports every 8-byte slot equal to `needle`.
+void RunMaterialProbe(const MaterialProbeRequest& request) {
+  SYSTEM_INFO info{};
+  GetSystemInfo(&info);
+  auto* cursor = static_cast<uint8_t*>(info.lpMinimumApplicationAddress);
+  auto* end = static_cast<uint8_t*>(info.lpMaximumApplicationAddress);
+  uint32_t hits = 0;
+  uint64_t scanned = 0;
+  MEMORY_BASIC_INFORMATION region{};
+  while (cursor < end && hits < 6 && VirtualQuery(cursor, &region, sizeof(region)) == sizeof(region)) {
+    auto* base = static_cast<uint8_t*>(region.BaseAddress);
+    const size_t size = region.RegionSize;
+    const bool usable = region.State == MEM_COMMIT && (region.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0 &&
+                        (region.Protect & PAGE_GUARD) == 0 && (region.Type == MEM_PRIVATE || region.Type == MEM_MAPPED);
+    if (usable && size >= 8) {
+      const uint8_t* data = base;
+      const size_t limit = size - 8;
+      for (size_t i = 0; i <= limit; i += 8) {
+        if (*reinterpret_cast<const uintptr_t*>(data + i) != request.resource) continue;
+        ++hits;
+        const uintptr_t address = reinterpret_cast<uintptr_t>(data + i);
+        // 48 bytes before / 48 after, so the record layout is readable from the log alone.
+        char before[400] = {};
+        char after[400] = {};
+        size_t used = 0;
+        for (int k = 6; k >= 1; --k) {
+          const uintptr_t at = address - static_cast<uintptr_t>(k) * 8;
+          uintptr_t value = 0;
+          std::memcpy(&value, reinterpret_cast<const void*>(at), sizeof(value));
+          used += static_cast<size_t>(std::snprintf(before + used, sizeof(before) - used, " %llX",
+                                                    static_cast<unsigned long long>(value)));
+        }
+        used = 0;
+        for (int k = 1; k <= 6; ++k) {
+          const uintptr_t at = address + static_cast<uintptr_t>(k) * 8;
+          uintptr_t value = 0;
+          std::memcpy(&value, reinterpret_cast<const void*>(at), sizeof(value));
+          used += static_cast<size_t>(std::snprintf(after + used, sizeof(after) - used, " %llX",
+                                                    static_cast<unsigned long long>(value)));
+        }
+        _MESSAGE("%s: material probe ps=t%u resource=0x%llX hit=0x%llX [%s | %llX |%s]",
+                 kPluginName, request.slot, static_cast<unsigned long long>(request.resource),
+                 static_cast<unsigned long long>(address), before,
+                 static_cast<unsigned long long>(request.resource), after);
+        if (hits >= 6) break;
+        if (i > limit - 8) break;
+      }
+      scanned += size;
+    }
+    cursor = base + size;
+  }
+  _MESSAGE("%s: material probe ps=t%u resource=0x%llX done, hits=%u scanned=%lluMB", kPluginName,
+           request.slot, static_cast<unsigned long long>(request.resource), hits,
+           static_cast<unsigned long long>(scanned >> 20));
+}
+
+void DrainMaterialProbes() {
+  MaterialProbeRequest request;
+  {
+    std::lock_guard lock(g_probeMutex);
+    if (g_probeQueue.empty()) return;
+    request = g_probeQueue.front();
+    g_probeQueue.erase(g_probeQueue.begin());
+  }
+  RunMaterialProbe(request);
+}
+
 // --- scanning / building ----------------------------------------------------
 
 void ScanMods() {
@@ -1835,6 +1936,7 @@ void PollMods(bool force) {
       ScanMods();
     }
   }
+  DrainMaterialProbes();
   ProcessSourceProbes();
   VerifyPending();
   BuildPending();
@@ -2142,6 +2244,7 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
     }
   }
   if (haveOriginal && arm.resource != 0) {
+    QueueMaterialProbe(arm.shaderRegister, original);
     // Remember original -> replacement so SRVs the engine builds from now on start out pointing at
     // the replacement instead of being rewritten at every draw.
     std::lock_guard lock(g_textureMutex);

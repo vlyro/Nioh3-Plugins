@@ -30,6 +30,8 @@ struct Config {
   bool textureVerifyLog = false;
   // Diagnostic: log the caller stack of every SRV creation (material-level investigation).
   bool srvStackLog = false;
+  // Diagnostic: find the memory locations that hold an engine texture pointer (material table).
+  bool materialProbe = false;
 };
 
 extern Config g_config;

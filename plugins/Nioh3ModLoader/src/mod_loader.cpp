@@ -2042,6 +2042,25 @@ void PollMods(bool force) {
            static_cast<unsigned long long>(g_diagTextureWrites.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagTextureCopies.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagTextureViews.load(std::memory_order_relaxed)));
+  // Which written texture is still being streamed by the engine: the dirty count only ever grows
+  // while it uploads, so a target whose writes stop but whose dirty count is far above the number of
+  // writes is the one that "sometimes looks original".
+  {
+    std::lock_guard lock(g_tiledMutex);
+    char text[512] = {};
+    size_t used = 0;
+    for (const auto& entry : g_tiledTargets) {
+      if (entry.second.writes == 0) continue;
+      const int written = std::snprintf(text + used, sizeof(text) - used, " 0x%llX:w%u",
+                                        static_cast<unsigned long long>(entry.first),
+                                        entry.second.writes);
+      if (written <= 0 || used + static_cast<size_t>(written) >= sizeof(text)) break;
+      used += static_cast<size_t>(written);
+    }
+    if (used > 0) {
+      _MESSAGE("%s: texture targets written:%s", kPluginName, text);
+    }
+  }
 }
 
 void LogMods() {

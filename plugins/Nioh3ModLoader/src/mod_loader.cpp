@@ -1995,6 +1995,15 @@ bool EnsureTiledWrite(uintptr_t original, const TextureOverrideArm& arm,
       g_diagTiledFailures.fetch_add(1, std::memory_order_relaxed);
       return false;
     }
+    // The chain is layer-major; the writer needs both counts to address it.
+    target->sourceLayers = std::max<uint32_t>(1, readLayers2);
+    target->sourceLevels = static_cast<uint32_t>(target->mips.size()) / target->sourceLayers;
+    if (target->sourceLevels == 0) {
+      target->failed = true;
+      error = "replacement read returned no mip levels";
+      g_diagTiledFailures.fetch_add(1, std::memory_order_relaxed);
+      return false;
+    }
     target->ready = true;
   }
   const uint64_t now = GetTickCount64();

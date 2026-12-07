@@ -50,7 +50,7 @@ void SetDescriptorCopySuppressed(bool suppressed);
 
 // The engine fills 64KB swizzled textures with CopyTiles and streams over whatever a mod wrote
 // there. Called for every tile upload with the destination resource.
-using TiledUploadObserver = void (*)(uintptr_t tiledResource);
+using TiledUploadObserver = void (*)(uintptr_t tiledResource, uint32_t subresource);
 void SetTiledUploadObserver(TiledUploadObserver observer);
 
 // Legacy content inventory helpers used by the diagnostic log.

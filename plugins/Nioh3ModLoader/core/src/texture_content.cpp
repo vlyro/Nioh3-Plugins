@@ -487,8 +487,13 @@ void HookCopyTiles(void* self, void* tiledResource, const void* startCoordinate,
     }
   } catch (...) {
   }
+  uint32_t uploadedSubresource = UINT32_MAX;
+  if (startCoordinate != nullptr) {
+    uploadedSubresource =
+        static_cast<const D3D12_TILED_RESOURCE_COORDINATE*>(startCoordinate)->Subresource;
+  }
   original(self, tiledResource, startCoordinate, regionSize, buffer, bufferOffset, flags);
-  if (g_tiledUploadObserver != nullptr) g_tiledUploadObserver(resource);
+  if (g_tiledUploadObserver != nullptr) g_tiledUploadObserver(resource, uploadedSubresource);
 }
 
 }  // namespace

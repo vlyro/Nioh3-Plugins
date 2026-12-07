@@ -866,6 +866,9 @@ struct TiledTarget {
   bool ready = false;   // mips were read back from the replacement
   bool failed = false;  // the writes are measured to do nothing; leave it to the SRV override
   std::atomic<bool> dirty{true};
+  // Subresources the engine uploaded into since the last write: tells "the whole chain is streamed"
+  // apart from "only the generated mips are rewritten".
+  uint32_t dirtyMips = 0;
   uint64_t nextWrite = 0;
 };
 
@@ -906,7 +909,7 @@ std::atomic<uint32_t> g_copyIneffectiveCount{0};
 
 // Called from the engine's CopyTiles hook for every tile upload; the engine streams constantly, so
 // this has to be free until a resource of ours is involved.
-void ObserveTiledUpload(uintptr_t resource) {
+void ObserveTiledUpload(uintptr_t resource, uint32_t subresource) {
   if (resource == 0) return;
   if (g_tiledTargetCount.load(std::memory_order_relaxed) == 0) return;
   bool tracked = false;
@@ -915,6 +918,7 @@ void ObserveTiledUpload(uintptr_t resource) {
     const auto found = g_tiledTargets.find(resource);
     if (found != g_tiledTargets.end()) {
       found->second.dirty.store(true, std::memory_order_relaxed);
+      if (subresource < 32) found->second.dirtyMips |= (1u << subresource);
       tracked = true;
     }
   }
@@ -926,7 +930,7 @@ void ObserveTiledUpload(uintptr_t resource) {
 // tiles it wrote.
 void ObserveTextureUpload(uintptr_t destination, uintptr_t source) {
   if (destination == 0) return;
-  ObserveTiledUpload(destination);
+  ObserveTiledUpload(destination, UINT32_MAX);  // a full-resource copy: every mip is stale
   // The engine streams constantly, so stay free until one of our resources is involved.
   if (g_copiedTextureCount.load(std::memory_order_relaxed) == 0) return;
   std::lock_guard lock(g_textureMutex);
@@ -1956,6 +1960,7 @@ bool EnsureTiledWrite(uintptr_t original, const TextureOverrideArm& arm,
     return false;
   }
   target->dirty.store(false, std::memory_order_relaxed);
+  target->dirtyMips = 0;
   // Re-write as soon as the engine uploads again (one frame of throttle at most): an engine upload
   // that lands after our write leaves its tile on screen until the next write.
   target->nextWrite = now + 16;
@@ -2051,9 +2056,9 @@ void PollMods(bool force) {
     size_t used = 0;
     for (const auto& entry : g_tiledTargets) {
       if (entry.second.writes == 0) continue;
-      const int written = std::snprintf(text + used, sizeof(text) - used, " 0x%llX:w%u",
+      const int written = std::snprintf(text + used, sizeof(text) - used, " 0x%llX:w%u:m%X",
                                         static_cast<unsigned long long>(entry.first),
-                                        entry.second.writes);
+                                        entry.second.writes, entry.second.dirtyMips);
       if (written <= 0 || used + static_cast<size_t>(written) >= sizeof(text)) break;
       used += static_cast<size_t>(written);
     }

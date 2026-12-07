@@ -918,7 +918,12 @@ void ObserveTiledUpload(uintptr_t resource, uint32_t subresource) {
     const auto found = g_tiledTargets.find(resource);
     if (found != g_tiledTargets.end()) {
       found->second.dirty.store(true, std::memory_order_relaxed);
-      if (subresource < 32) found->second.dirtyMips |= (1u << subresource);
+      // Bit 31 means "a whole-resource copy": every mip is fresh, not just the named one.
+      if (subresource >= 32) {
+        found->second.dirtyMips |= 0x80000000u;
+      } else {
+        found->second.dirtyMips |= (1u << subresource);
+      }
       tracked = true;
     }
   }
@@ -928,9 +933,9 @@ void ObserveTiledUpload(uintptr_t resource, uint32_t subresource) {
 // The engine writes textures in two forms: a texture-to-texture copy and a placed-footprint copy
 // from a buffer. Both are engine writes, so both stale a copy the mod made and both invalidate the
 // tiles it wrote.
-void ObserveTextureUpload(uintptr_t destination, uintptr_t source) {
+void ObserveTextureUpload(uintptr_t destination, uintptr_t source, uint32_t subresource) {
   if (destination == 0) return;
-  ObserveTiledUpload(destination, UINT32_MAX);  // a full-resource copy: every mip is stale
+  ObserveTiledUpload(destination, subresource);
   // The engine streams constantly, so stay free until one of our resources is involved.
   if (g_copiedTextureCount.load(std::memory_order_relaxed) == 0) return;
   std::lock_guard lock(g_textureMutex);

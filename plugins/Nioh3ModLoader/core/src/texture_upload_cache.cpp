@@ -225,7 +225,8 @@ void CaptureTextureResourceCopy(uintptr_t destination, ID3D12Resource* source,
                                 const TextureInfo& info) {
   if (source == nullptr || info.mips == 0 || info.arraySize == 0) return;
   if (g_uploadObserver != nullptr) {
-    g_uploadObserver(destination, reinterpret_cast<uintptr_t>(source));
+    // A whole-resource copy: every subresource is fresh.
+    g_uploadObserver(destination, reinterpret_cast<uintptr_t>(source), UINT32_MAX);
   }
   for (uint32_t subresource = 0; subresource < info.mips * info.arraySize; ++subresource) {
     RecordSource(destination, subresource, source, info);
@@ -236,9 +237,9 @@ void CaptureTextureUpload(uintptr_t destination, uint32_t subresource, uint32_t 
                           const D3D12_TEXTURE_COPY_LOCATION& source, const TextureInfo& info) {
   const bool diagnostic = IsDiagnostic(destination);
   if (g_uploadObserver != nullptr) {
-    g_uploadObserver(destination, source.pResource != nullptr
-                                      ? reinterpret_cast<uintptr_t>(source.pResource)
-                                      : 0);
+    g_uploadObserver(destination,
+                     source.pResource != nullptr ? reinterpret_cast<uintptr_t>(source.pResource) : 0,
+                     subresource);
   }
   g_statUploadCalls.fetch_add(1, std::memory_order_relaxed);
   const uint32_t probe = g_probeLogCount.fetch_add(1, std::memory_order_relaxed);

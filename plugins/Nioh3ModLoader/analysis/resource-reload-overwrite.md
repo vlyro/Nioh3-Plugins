@@ -870,3 +870,28 @@ tileWrite=91  tileDirty=912        流式覆盖有补写
 1. 反汇编该函数，看它从哪个结构读出贴图资源指针；
 2. 确认那个结构就是材质（持久、每次重建）；
 3. 在插件里对"材质里的贴图指针"做替换 → 引擎自己建 SRV，彻底绕开描述符竞争与格式不匹配。
+
+## 材质级替换：引擎自己的 view 对象（第 2 轮进展）
+
+关键发现：插件早就 inline hook 了引擎的 `GfxCreateShaderResourceView`（rva `0x2F03FA8`，日志
+`engine SRV view hook installed`），**这个钩子是真的生效的**；而设备 vtable 上的
+`CreateShaderResourceView` 引擎并不走，所以之前基于 vtable 的 SRV 诊断一条都没有输出。
+
+引擎 view 对象布局（已验证）：
+
+```text
+view + 0x08  → ID3D12Resource*（材质贴图槽位的资源指针）
+view + 0x50  → D3D12_SHADER_RESOURCE_VIEW_DESC
+```
+
+于是实现"材质级替换"：钩子里记录所有 `(view, resource)` 对；绘制时学到"引擎资源 → mod 替换资源"
+后，把这些 view 的 `+0x08` 改写成替换资源（带可写页校验、逐条日志、最多 32 个/次）。之后引擎从
+这些 view 建 SRV 用的就是 mod 的贴图，不写任何描述符。
+
+待验证/待解决：
+
+1. `MaterialViewPatch` 是否真的让引擎下一次重建 SRV 时用上 mod 资源（需要实机看日志与画面）；
+2. **稳定标识缺失**：重载后同一张贴图的资源指针会变，现在只能靠"绘制时学到"，跨外观仍会漏。
+   `assetHint`（`d3d12_texture.cpp`）本应是"贴图所属资源包的稳定哈希"，但当前实现只写了 0，
+   没有真实来源；要让材质级替换覆盖"换成另一个外观"的情况，需要先找到引擎侧的稳定 id
+   （候选位置：view 对象里除 +0x08/+0x50 之外的字段）。

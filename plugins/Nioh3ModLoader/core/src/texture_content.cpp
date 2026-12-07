@@ -1734,12 +1734,22 @@ int64_t HookEngineCreateShaderResourceView(uintptr_t destination, uintptr_t view
       static std::atomic<uint64_t> viewLog{0};
       if (viewLog.fetch_add(1, std::memory_order_relaxed) < 40) {
         const auto* desc = reinterpret_cast<const D3D12_SHADER_RESOURCE_VIEW_DESC*>(view + 0x50);
-        _MESSAGE("%s: engine view view=0x%llX res=0x%llX fmt=%u dim=%u dst=0x%llX",
+        // Dump the view object: identifying a stable asset id inside it is what lets the mod
+        // recognise "the same texture" after a material rebuild, when the resource pointer changed.
+        char words[400] = {};
+        size_t used = 0;
+        for (int k = 0; k < 16 && used + 20 < sizeof(words); ++k) {
+          uint64_t value = 0;
+          std::memcpy(&value, reinterpret_cast<const void*>(view + k * 8), sizeof(value));
+          used += static_cast<size_t>(std::snprintf(words + used, sizeof(words) - used, " %llX",
+                                                    static_cast<unsigned long long>(value)));
+        }
+        _MESSAGE("%s: engine view view=0x%llX res=0x%llX fmt=%u dim=%u dst=0x%llX words:%s",
                  kPluginName, static_cast<unsigned long long>(view),
                  static_cast<unsigned long long>(resource),
                  desc != nullptr ? static_cast<uint32_t>(desc->Format) : 0u,
                  desc != nullptr ? static_cast<uint32_t>(desc->ViewDimension) : 0u,
-                 static_cast<unsigned long long>(destination));
+                 static_cast<unsigned long long>(destination), words);
       }
     }
   }

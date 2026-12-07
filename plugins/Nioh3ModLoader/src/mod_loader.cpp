@@ -904,6 +904,7 @@ std::atomic<uintptr_t> g_overriddenHigh{0};
 std::mutex g_tiledMutex;
 std::unordered_map<uintptr_t, TiledTarget> g_tiledTargets;  // key: the engine's original resource
 std::atomic<uint32_t> g_tiledTargetCount{0};
+std::atomic<uint64_t> g_diagTextureMismatch{0};
 std::atomic<uint64_t> g_diagTiledWrites{0};
 std::atomic<uint64_t> g_diagTiledCalls{0};
 std::atomic<uint64_t> g_diagTiledSkipClean{0};
@@ -2106,6 +2107,8 @@ void PollMods(bool force) {
            static_cast<unsigned long long>(g_diagTextureWrites.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagTextureCopies.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagTextureViews.load(std::memory_order_relaxed)));
+  _MESSAGE("%s: texture slots left to the engine (format/shape mismatch): %llu", kPluginName,
+           static_cast<unsigned long long>(g_diagTextureMismatch.load(std::memory_order_relaxed)));
   _MESSAGE("%s: tile write calls=%llu wrote=%llu skipClean=%llu skipThrottle=%llu dirtyMarks=%llu",
            kPluginName,
            static_cast<unsigned long long>(g_diagTiledCalls.load(std::memory_order_relaxed)),
@@ -2558,6 +2561,7 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
   if (haveOriginal &&
       (originalDesc.DepthOrArraySize != std::max(1u, arm.replaceArraySize) ||
        familyOf(static_cast<uint32_t>(originalDesc.Format)) != familyOf(arm.replaceFormat))) {
+    g_diagTextureMismatch.fetch_add(1, std::memory_order_relaxed);
     static std::atomic<uint64_t> mismatchLog{0};
     if (mismatchLog.fetch_add(1, std::memory_order_relaxed) < 16) {
       _MESSAGE("%s: leaving the engine's texture for ps=t%u: array/format differs from the export (runtime fmt=%u array=%u, export fmt=%u array=%u)",

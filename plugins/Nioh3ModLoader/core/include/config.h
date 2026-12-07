@@ -32,6 +32,9 @@ struct Config {
   bool srvStackLog = false;
   // Diagnostic: find the memory locations that hold an engine texture pointer (material table).
   bool materialProbe = false;
+  // Rebuild the engine's descriptor from the mod's texture when it creates the SRV, instead of
+  // writing the descriptor on every draw (that write is what races with the engine).
+  bool textureSrvSubstitute = true;
   // Opt-in: replace the texture pointers inside the engine's material structures.
   bool materialPatch = false;
   // Material-level: re-point the engine's own texture view objects at the mod's textures.

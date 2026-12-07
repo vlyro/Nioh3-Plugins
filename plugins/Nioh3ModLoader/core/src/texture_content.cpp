@@ -961,6 +961,15 @@ void HookCreateShaderResourceView(void* self, void* resource,
         replacement != 0) {
       created = reinterpret_cast<void*>(replacement);
       createdDesc = &substituted;
+      if (g_config.srvStackLog) {
+        static std::atomic<uint64_t> substituteLog{0};
+        if (substituteLog.fetch_add(1, std::memory_order_relaxed) < 24) {
+          _MESSAGE("%s: srv substituted 0x%llX -> 0x%llX dst=0x%llX", kPluginName,
+                   static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(resource)),
+                   static_cast<unsigned long long>(replacement),
+                   static_cast<unsigned long long>(destination));
+        }
+      }
     }
   }
   if (g_config.srvStackLog) {

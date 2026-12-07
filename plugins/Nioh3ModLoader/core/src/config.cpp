@@ -84,6 +84,8 @@ void LoadConfig(const char* pluginsDirectory) {
       GetPrivateProfileIntA(kSection, "TextureVerifyLog", 0, g_iniPath) != 0;
   g_config.srvStackLog = GetPrivateProfileIntA(kSection, "SrvStackLog", 0, g_iniPath) != 0;
   g_config.materialPatch = GetPrivateProfileIntA(kSection, "MaterialPatch", 0, g_iniPath) != 0;
+  g_config.textureSrvSubstitute =
+      GetPrivateProfileIntA(kSection, "TextureSrvSubstitute", 1, g_iniPath) != 0;
   g_config.materialViewPatch =
       GetPrivateProfileIntA(kSection, "MaterialViewPatch", 0, g_iniPath) != 0;
   g_config.materialProbe = GetPrivateProfileIntA(kSection, "MaterialProbe", 0, g_iniPath) != 0;

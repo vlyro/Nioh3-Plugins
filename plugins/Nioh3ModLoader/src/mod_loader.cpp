@@ -2476,6 +2476,17 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
     }
     return false;
   }
+  // The engine creates the SRV for this resource itself (measured: hundreds of creations within
+  // seconds), and the substitution callback hands it the mod's texture when it does. Writing the
+  // descriptor here as well is what raced with the engine, so leave the descriptor to the engine.
+  if (g_config.textureSrvSubstitute && haveOriginal) {
+    static std::atomic<uint64_t> substituteOnlyLog{0};
+    if (substituteOnlyLog.fetch_add(1, std::memory_order_relaxed) < 8) {
+      _MESSAGE("%s: texture ps=t%u left to the engine's own SRV creation (resource=0x%llX)",
+               kPluginName, arm.shaderRegister, static_cast<unsigned long long>(original));
+    }
+    return true;
+  }
   D3D12_SHADER_RESOURCE_VIEW_DESC view{};
   if (!BuildReplacementViewDesc(arm, view, error)) return false;
   {

@@ -798,6 +798,13 @@ void HookUpdateTileMappings(void* self, void* resource, uint32_t regions, const 
         const uint32_t y = coords != nullptr ? coords[index].Y : 0;
         RecordTiledResourceMapping(reinterpret_cast<uintptr_t>(resource), subresource, x, y, width,
                                    height, heap != nullptr);
+        // A reserved resource gets its pixels from whatever tiles are mapped right now. When the
+        // engine re-maps a region it can therefore put the original image back without copying
+        // anything at all, which is why the mod reverted with no upload to observe. Tell the mod
+        // that this texture has to be written again.
+        if (g_tiledUploadObserver != nullptr) {
+          g_tiledUploadObserver(reinterpret_cast<uintptr_t>(resource), subresource);
+        }
       }
     }
   } catch (...) {

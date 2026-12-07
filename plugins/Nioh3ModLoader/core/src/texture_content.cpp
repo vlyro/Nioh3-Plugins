@@ -991,11 +991,51 @@ void HookCreateShaderResourceView(void* self, void* resource,
         if (written <= 0 || used + static_cast<size_t>(written) >= sizeof(text)) break;
         used += static_cast<size_t>(written);
       }
-      _MESSAGE("%s: srv create res=0x%llX fmt=%u dim=%u dst=0x%llX frames:%s", kPluginName,
+      // Callee-saved registers still hold the caller's values here, and the engine's material
+      // builder keeps its material object in one of them; dumping them (plus a little memory at the
+      // most pointer-like ones) identifies the structure without a debugger.
+      CONTEXT context{};
+      RtlCaptureContext(&context);
+      const uint64_t candidates[6] = {context.Rbx, context.Rsi, context.Rdi, context.R12,
+                                      context.R13, context.R14};
+      char regs[256] = {};
+      size_t regUsed = 0;
+      for (int i = 0; i < 6; ++i) {
+        regUsed += static_cast<size_t>(std::snprintf(regs + regUsed, sizeof(regs) - regUsed,
+                                                     " r%d=0x%llX", i,
+                                                     static_cast<unsigned long long>(candidates[i])));
+      }
+      char dump[640] = {};
+      size_t dumpUsed = 0;
+      for (int i = 0; i < 6 && dumpUsed + 48 < sizeof(dump); ++i) {
+        const auto address = static_cast<uintptr_t>(candidates[i]);
+        if (address < 0x10000 || (address & 7) != 0) continue;
+        MEMORY_BASIC_INFORMATION info{};
+        if (VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof(info)) != sizeof(info) ||
+            info.State != MEM_COMMIT || (info.Protect & PAGE_GUARD) != 0 ||
+            (info.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                             PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)) == 0) {
+          continue;
+        }
+        const auto* bytes = reinterpret_cast<const uint8_t*>(address);
+        dumpUsed += static_cast<size_t>(std::snprintf(dump + dumpUsed, sizeof(dump) - dumpUsed,
+                                                      " r%d[", i));
+        for (int k = 0; k < 4 && dumpUsed + 24 < sizeof(dump); ++k) {
+          uint64_t value = 0;
+          std::memcpy(&value, bytes + k * 8, sizeof(value));
+          dumpUsed += static_cast<size_t>(std::snprintf(dump + dumpUsed, sizeof(dump) - dumpUsed,
+                                                        " %llX",
+                                                        static_cast<unsigned long long>(value)));
+        }
+        dumpUsed += static_cast<size_t>(std::snprintf(dump + dumpUsed, sizeof(dump) - dumpUsed,
+                                                      " ]"));
+      }
+      _MESSAGE("%s: srv create res=0x%llX fmt=%u dim=%u dst=0x%llX regs:%s mem:%s frames:%s",
+               kPluginName,
                static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(resource)),
                createdDesc != nullptr ? static_cast<uint32_t>(createdDesc->Format) : 0u,
                createdDesc != nullptr ? static_cast<uint32_t>(createdDesc->ViewDimension) : 0u,
-               static_cast<unsigned long long>(destination), text);
+               static_cast<unsigned long long>(destination), regs, dump, text);
     }
   }
   original(self, created, createdDesc, destination);

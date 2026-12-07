@@ -1781,8 +1781,12 @@ int64_t HookEngineCreateShaderResourceView(uintptr_t destination, uintptr_t view
     RememberOriginalShaderResourceView(
         destination, resource,
         reinterpret_cast<const D3D12_SHADER_RESOURCE_VIEW_DESC*>(view + 0x50));
-    RecordEngineView(view, resource);
-    RecordDescriptorView(destination, view);
+    // Only while the view patch is enabled: these tables exist for it, and the SRV creation hook is
+    // otherwise a hot path (hundreds of calls per second) that must stay cheap.
+    if (g_config.materialViewPatch) {
+      RecordEngineView(view, resource);
+      RecordDescriptorView(destination, view);
+    }
     if (g_config.srvStackLog) {
       static std::atomic<uint64_t> viewLog{0};
       if (viewLog.fetch_add(1, std::memory_order_relaxed) < 40) {

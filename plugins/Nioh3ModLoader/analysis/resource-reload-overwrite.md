@@ -895,3 +895,32 @@ view + 0x50  → D3D12_SHADER_RESOURCE_VIEW_DESC
    `assetHint`（`d3d12_texture.cpp`）本应是"贴图所属资源包的稳定哈希"，但当前实现只写了 0，
    没有真实来源；要让材质级替换覆盖"换成另一个外观"的情况，需要先找到引擎侧的稳定 id
    （候选位置：view 对象里除 +0x08/+0x50 之外的字段）。
+
+## 贴图稳定性定位（11:20 实机数据）
+
+修好 ini 的 BOM 后诊断生效，得到三条硬事实：
+
+1. **引擎根本不用 `CopyTiles`**（整份日志 0 条），64KB swizzled 贴图全部由
+   `CopyTextureRegion`（buffer→texture placed footprint）填充。`HookCopyTiles` 是死钩子。
+2. **引擎持续重传 mip 2..8**（远景 LOD 用的低分辨率层），示例：
+   ```text
+   texture targets written: 0x1E4838B10B0:w10:m1FC   ← mip 2..8 在最近一次写入后又被引擎覆盖
+                            0x1E4437443B0:w4 :m3FF   ← 整链 0..9
+   ```
+   这正是"近处 mod、远处原版"的机制。
+3. **我们的写入次数严重不足**：每个资源 2 分钟内只写 4~10 次（`tileWrite=55`），
+   而引擎同类上传约 10 倍于此（`tileDirty=639`）。已加计数器
+   `tile write calls/skipClean/skipThrottle` 定位是"脏标记没打上"还是"节流"。
+
+同时修掉一个确定性的 bug：`ReadMipsInto` / `WriteMipsFromBuffer` 只处理**第 0 个 array slice**
+（`SubresourceIndex = level`，缺 `+ slice * mipLevels`）。武器 t17 是 9 slice、t18 是 12 slice，
+其余 slice 一直是引擎原图——"武器上有一部分还是原版"的直接原因。现在把 mod 的整条链写进每个 slice
+（上限 16）。
+
+材质级结论（本轮验证后的判断）：
+
+- 设备 vtable 的 `CreateShaderResourceView` 钩子**有效**（`srv create` 数百条），
+  `SubstituteModTexture` 机制是活的 → `TextureSrvSubstitute=1` 让引擎自己按 mod 资源建描述符；
+- 引擎 view 对象是**临时 scratch**（同一地址复用于不同资源）→ "记录 view 再改写"无效，已关闭；
+- 因此真正的材质级替换 = **SRV 创建时替换资源** + **资源内写满全部 mip/slice**，
+  不再依赖每帧写描述符。

@@ -193,7 +193,6 @@ std::atomic<uint64_t> g_diagTextureWrites{0};
 std::atomic<uint64_t> g_diagTextureCopies{0};
 std::atomic<uint64_t> g_diagTextureViews{0};
 std::atomic<uint64_t> g_diagDescriptorCopies{0};
-std::atomic<uint64_t> g_diagDescriptorFixes{0};
 uint64_t g_lastDiagLog = 0;
 // Set when a resource reload is detected; the worker then runs the same rescan the F9 hotkey does.
 std::atomic<bool> g_rescanRequested{false};
@@ -906,19 +905,10 @@ std::atomic<uintptr_t> g_overriddenHigh{0};
 std::mutex g_tiledMutex;
 std::unordered_map<uintptr_t, TiledTarget> g_tiledTargets;  // key: the engine's original resource
 std::atomic<uint32_t> g_tiledTargetCount{0};
-std::atomic<uint64_t> g_diagTextureMismatch{0};
 std::atomic<uint64_t> g_diagTiledWrites{0};
-std::atomic<uint64_t> g_diagTiledCalls{0};
-std::atomic<uint64_t> g_diagTiledSkipClean{0};
-std::atomic<uint64_t> g_diagTiledSkipThrottle{0};
 std::atomic<uint64_t> g_diagTiledDirty{0};
 std::atomic<uint64_t> g_diagTiledFailures{0};
 
-std::mutex g_verifyMutex;
-std::unordered_set<uintptr_t> g_verifiedTiledCopies;
-std::mutex g_copyIneffectiveMutex;
-std::unordered_set<uintptr_t> g_copyIneffective;
-std::atomic<uint32_t> g_copyIneffectiveCount{0};
 
 // Called from the engine's CopyTiles hook for every tile upload; the engine streams constantly, so
 // this has to be free until a resource of ours is involved.
@@ -946,14 +936,6 @@ void ObserveTiledUpload(uintptr_t resource, uint32_t subresource) {
 // The engine writes textures in two forms: a texture-to-texture copy and a placed-footprint copy
 // from a buffer. Both are engine writes, so both stale a copy the mod made and both invalidate the
 // tiles it wrote.
-bool BlockEngineUploadIntoModTexture(uintptr_t destination) {
-  if (!g_config.textureBlockEngineUploads || destination == 0) return false;
-  if (g_tiledTargetCount.load(std::memory_order_relaxed) == 0) return false;
-  std::lock_guard lock(g_tiledMutex);
-  const auto found = g_tiledTargets.find(destination);
-  // Only after our pixels are in: before that the engine's upload is the only source of data.
-  return found != g_tiledTargets.end() && found->second.writes > 0;
-}
 
 void ObserveTextureUpload(uintptr_t destination, uintptr_t source, uint32_t subresource) {
   if (destination == 0) return;
@@ -965,186 +947,6 @@ void ObserveTextureUpload(uintptr_t destination, uintptr_t source, uint32_t subr
   const auto found = g_copiedTextures.find(destination);
   if (found == g_copiedTextures.end()) return;  // nothing of ours in that resource
   ++found->second.uploads;
-}
-
-// --- material record probe ---------------------------------------------------
-//
-// Diagnostic for the material-level rewrite: given an engine texture resource, find the places in
-// writable memory that hold its pointer and dump the surrounding bytes, so the owning structure (the
-// material's texture table) can be identified offline. Runs on the worker thread only.
-
-struct MaterialProbeRequest {
-  uint32_t slot = 0;
-  uintptr_t resource = 0;
-};
-
-std::mutex g_probeMutex;
-std::vector<MaterialProbeRequest> g_probeQueue;
-std::unordered_set<uintptr_t> g_probeDone;
-
-void QueueMaterialProbe(uint32_t slot, uintptr_t resource) {
-  if ((!g_config.materialProbe && !g_config.materialPatch) || resource == 0) return;
-  std::lock_guard lock(g_probeMutex);
-  if (g_probeDone.size() >= 8 || !g_probeDone.insert(resource).second) return;
-  g_probeQueue.push_back(MaterialProbeRequest{slot, resource});
-}
-
-const char* protectName(DWORD protect) {
-  switch (protect & 0xFF) {
-    case PAGE_READONLY: return "r";
-    case PAGE_READWRITE: return "rw";
-    case PAGE_WRITECOPY: return "rwc";
-    case PAGE_EXECUTE_READ: return "rx";
-    case PAGE_EXECUTE_READWRITE: return "rwx";
-    case PAGE_EXECUTE_WRITECOPY: return "rwxc";
-    default: return "?";
-  }
-}
-
-// Walks the committed, readable, writable regions and reports every 8-byte slot equal to `needle`.
-void RunMaterialProbe(const MaterialProbeRequest& request) {
-  SYSTEM_INFO info{};
-  GetSystemInfo(&info);
-  auto* cursor = static_cast<uint8_t*>(info.lpMinimumApplicationAddress);
-  auto* end = static_cast<uint8_t*>(info.lpMaximumApplicationAddress);
-  uint32_t hits = 0;
-  uint64_t scanned = 0;
-  MEMORY_BASIC_INFORMATION region{};
-  while (cursor < end && hits < 6 && VirtualQuery(cursor, &region, sizeof(region)) == sizeof(region)) {
-    auto* base = static_cast<uint8_t*>(region.BaseAddress);
-    const size_t size = region.RegionSize;
-    const bool usable = region.State == MEM_COMMIT && (region.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0 &&
-                        (region.Protect & PAGE_GUARD) == 0 && (region.Type == MEM_PRIVATE || region.Type == MEM_MAPPED);
-    if (usable && size >= 8) {
-      const uint8_t* data = base;
-      const size_t limit = size - 8;
-      for (size_t i = 0; i <= limit; i += 8) {
-        if (*reinterpret_cast<const uintptr_t*>(data + i) != request.resource) continue;
-        ++hits;
-        const uintptr_t address = reinterpret_cast<uintptr_t>(data + i);
-        // 48 bytes before / 48 after, so the record layout is readable from the log alone.
-        char before[400] = {};
-        char after[400] = {};
-        size_t used = 0;
-        for (int k = 6; k >= 1; --k) {
-          const uintptr_t at = address - static_cast<uintptr_t>(k) * 8;
-          uintptr_t value = 0;
-          std::memcpy(&value, reinterpret_cast<const void*>(at), sizeof(value));
-          used += static_cast<size_t>(std::snprintf(before + used, sizeof(before) - used, " %llX",
-                                                    static_cast<unsigned long long>(value)));
-        }
-        used = 0;
-        for (int k = 1; k <= 6; ++k) {
-          const uintptr_t at = address + static_cast<uintptr_t>(k) * 8;
-          uintptr_t value = 0;
-          std::memcpy(&value, reinterpret_cast<const void*>(at), sizeof(value));
-          used += static_cast<size_t>(std::snprintf(after + used, sizeof(after) - used, " %llX",
-                                                    static_cast<unsigned long long>(value)));
-        }
-        _MESSAGE("%s: material probe ps=t%u resource=0x%llX hit=0x%llX [%s | %llX |%s]",
-                 kPluginName, request.slot, static_cast<unsigned long long>(request.resource),
-                 static_cast<unsigned long long>(address), before,
-                 static_cast<unsigned long long>(request.resource), after);
-        if (hits >= 6) break;
-        if (i > limit - 8) break;
-      }
-      scanned += size;
-    }
-    cursor = base + size;
-  }
-  _MESSAGE("%s: material probe ps=t%u resource=0x%llX done, hits=%u scanned=%lluMB", kPluginName,
-           request.slot, static_cast<unsigned long long>(request.resource), hits,
-           static_cast<unsigned long long>(scanned >> 20));
-}
-
-// Material-level replacement (opt-in): write the replacement texture pointer into every structure
-// that holds the engine's original pointer, so the engine builds its own SRVs from our resource.
-// Only 8-byte aligned atomic stores inside other modules' writable memory are used, and every patch
-// is logged with its address so it can be reverted.
-
-struct MaterialPatchEntry {
-  uintptr_t address = 0;
-  uintptr_t original = 0;
-};
-
-std::mutex g_patchMutex;
-std::vector<MaterialPatchEntry> g_patched;
-
-bool AddressInOurModule(uintptr_t address) {
-  static const uintptr_t moduleBase =
-      reinterpret_cast<uintptr_t>(GetModuleHandleW(L"Nioh3ModLoader.dll"));
-  if (moduleBase == 0) return true;  // unknown: be conservative
-  MEMORY_BASIC_INFORMATION info{};
-  if (VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof(info)) != sizeof(info)) {
-    return true;
-  }
-  return reinterpret_cast<uintptr_t>(info.AllocationBase) == moduleBase;
-}
-
-uint32_t PatchMaterialRecords(uint32_t slot, uintptr_t original, uintptr_t replacement) {
-  if (!g_config.materialPatch || original == 0 || replacement == 0) return 0;
-  uint32_t patched = 0;
-  SYSTEM_INFO info{};
-  GetSystemInfo(&info);
-  auto* cursor = static_cast<uint8_t*>(info.lpMinimumApplicationAddress);
-  auto* end = static_cast<uint8_t*>(info.lpMaximumApplicationAddress);
-  MEMORY_BASIC_INFORMATION region{};
-  while (cursor < end && patched < 16) {
-    if (VirtualQuery(cursor, &region, sizeof(region)) != sizeof(region)) break;
-    auto* base = static_cast<uint8_t*>(region.BaseAddress);
-    const size_t size = region.RegionSize;
-    const bool writable = region.State == MEM_COMMIT && region.Type == MEM_PRIVATE &&
-                          (region.Protect & PAGE_READWRITE) != 0 && (region.Protect & PAGE_GUARD) == 0;
-    if (writable && size >= 8) {
-      for (size_t i = 0; i + 8 <= size; i += 8) {
-        auto* cell = reinterpret_cast<uintptr_t*>(base + i);
-        if (*cell != original) continue;
-        const uintptr_t address = reinterpret_cast<uintptr_t>(cell);
-        if (AddressInOurModule(address)) continue;
-        *cell = replacement;  // aligned 8-byte store
-        {
-          std::lock_guard lock(g_patchMutex);
-          g_patched.push_back(MaterialPatchEntry{address, original});
-        }
-        ++patched;
-        if (patched <= 8) {
-          _MESSAGE("%s: material patch ps=t%u at 0x%llX 0x%llX -> 0x%llX", kPluginName, slot,
-                   static_cast<unsigned long long>(address),
-                   static_cast<unsigned long long>(original),
-                   static_cast<unsigned long long>(replacement));
-        }
-        if (patched >= 16) break;
-      }
-    }
-    cursor = base + size;
-  }
-  if (patched > 0) {
-    _MESSAGE("%s: material patch ps=t%u resource=0x%llX -> 0x%llX in %u location(s)", kPluginName,
-             slot, static_cast<unsigned long long>(original),
-             static_cast<unsigned long long>(replacement), patched);
-  }
-  return patched;
-}
-
-void DrainMaterialProbes() {
-  MaterialProbeRequest request;
-  {
-    std::lock_guard lock(g_probeMutex);
-    if (g_probeQueue.empty()) return;
-    request = g_probeQueue.front();
-    g_probeQueue.erase(g_probeQueue.begin());
-  }
-  if (g_config.materialPatch) {
-    // The replacement for this resource is recorded by ApplyTextureOverride via materialPatchTargets.
-    uintptr_t replacement = 0;
-    {
-      std::lock_guard lock(g_textureMutex);
-      const auto found = g_textureTargets.find(request.resource);
-      if (found != g_textureTargets.end()) replacement = found->second.resource;
-    }
-    if (replacement != 0) PatchMaterialRecords(request.slot, request.resource, replacement);
-  }
-  RunMaterialProbe(request);
 }
 
 // --- scanning / building ----------------------------------------------------
@@ -1169,15 +971,6 @@ void ScanMods() {
     std::lock_guard lock(g_tiledMutex);
     g_tiledTargets.clear();
     g_tiledTargetCount.store(0, std::memory_order_release);
-  }
-  {
-    std::lock_guard lock(g_verifyMutex);
-    g_verifiedTiledCopies.clear();
-  }
-  {
-    std::lock_guard lock(g_copyIneffectiveMutex);
-    g_copyIneffective.clear();
-    g_copyIneffectiveCount.store(0, std::memory_order_release);
   }
   const std::filesystem::path root = PluginDirectory().parent_path() / kModsDirectory;
   std::vector<std::unique_ptr<ModSlot>> parsed;
@@ -1735,19 +1528,6 @@ bool ReadMipsInto(ID3D12Resource* resource, uint32_t mipCount, uint32_t layerCou
   return true;
 }
 
-bool ReadMip0Into(ID3D12Resource* resource, std::vector<uint8_t>& pixels, uint32_t& rowPitch,
-                  uint32_t& rows, std::string& error) {
-  std::vector<MipData> mips;
-  if (!ReadMipsInto(resource, 1, 1, mips, error)) return false;
-  if (mips.empty()) {
-    error = "no mip levels were read";
-    return false;
-  }
-  pixels = std::move(mips[0].pixels);
-  rowPitch = mips[0].rowPitch;
-  rows = mips[0].rows;
-  return true;
-}
 
 // Fills every mip level of the engine's texture the way the engine fills it: placed-footprint copies
 // from a linear buffer. That is the only copy form that reaches a 64KB swizzled resource (the
@@ -1887,82 +1667,9 @@ bool WriteMipsFromBuffer(ID3D12Resource* destination, const D3D12_RESOURCE_DESC&
   return SubmitAndWait(device, list.value, "texture write", error);
 }
 
-// One-shot check per attempt: does the engine's texture now hold the mod's pixels? Returns
-// 1 (landed), 0 (did not land), -1 (unknown / already measured).
-int VerifyTiledCopy(uintptr_t original, const TextureOverrideArm& arm, const char* attempt) {
-  {
-    std::lock_guard lock(g_verifyMutex);
-    if (!g_verifiedTiledCopies.insert(original).second) return -1;
-  }
-  std::vector<uint8_t> expected;
-  std::vector<uint8_t> actual;
-  uint32_t expectedPitch = 0;
-  uint32_t expectedRows = 0;
-  uint32_t actualPitch = 0;
-  uint32_t actualRows = 0;
-  std::string error;
-  if (!ReadMip0Into(reinterpret_cast<ID3D12Resource*>(arm.resource), expected, expectedPitch,
-                    expectedRows, error) ||
-      !ReadMip0Into(reinterpret_cast<ID3D12Resource*>(original), actual, actualPitch, actualRows,
-                    error)) {
-    _MESSAGE("%s: %s verify ps=t%u unavailable: %s", kPluginName, attempt, arm.shaderRegister,
-             error.c_str());
-    return -1;
-  }
-  if (expectedPitch != actualPitch || expectedRows != actualRows) {
-    _MESSAGE("%s: %s verify ps=t%u shape differs (rows=%u pitch=%u vs rows=%u pitch=%u)", kPluginName,
-             attempt, arm.shaderRegister, expectedRows, expectedPitch, actualRows, actualPitch);
-    return -1;
-  }
-  size_t differing = 0;
-  size_t firstDifference = 0;
-  size_t expectedNonZero = 0;
-  size_t actualNonZero = 0;
-  for (size_t i = 0; i < expected.size(); ++i) {
-    if (expected[i] != 0) ++expectedNonZero;
-    if (actual[i] != 0) ++actualNonZero;
-    if (expected[i] == actual[i]) continue;
-    if (differing == 0) firstDifference = i;
-    ++differing;
-  }
-  // The readback of a 64KB swizzled resource is not a defined operation, so the numbers alone do
-  // not say whether the write or the read is at fault: the nonzero counts say whether either side
-  // carries data at all, and the mapped tile count says whether the resource is even resident.
-  _MESSAGE("%s: %s verify ps=t%u resource=0x%llX differing=%zu/%zu first=%zu landed=%d expected-nonzero=%zu actual-nonzero=%zu mapped-tiles=%u",
-           kPluginName, attempt, arm.shaderRegister, static_cast<unsigned long long>(original),
-           differing, expected.size(), firstDifference, differing == 0 ? 1 : 0, expectedNonZero,
-           actualNonZero, TiledResourceMappedTiles(original));
-  return differing == 0 ? 1 : 0;
-}
 
-bool CopyKnownIneffective(uintptr_t resource) {
-  if (g_copyIneffectiveCount.load(std::memory_order_relaxed) == 0) return false;
-  std::lock_guard lock(g_copyIneffectiveMutex);
-  return g_copyIneffective.contains(resource);
-}
 
-void MarkCopyIneffective(uintptr_t resource, uint32_t shaderRegister) {
-  {
-    // The copy was already measured; let the next attempt be measured on its own.
-    std::lock_guard lock(g_verifyMutex);
-    g_verifiedTiledCopies.erase(resource);
-  }
-  std::lock_guard lock(g_copyIneffectiveMutex);
-  if (!g_copyIneffective.insert(resource).second) return;
-  g_copyIneffectiveCount.store(static_cast<uint32_t>(g_copyIneffective.size()),
-                               std::memory_order_release);
-  _MESSAGE("%s: in-place copy does not reach ps=t%u resource=0x%llX - switching that texture to buffer writes",
-           kPluginName, shaderRegister, static_cast<unsigned long long>(resource));
-}
 
-void MarkTiledWriteFailed(uintptr_t original) {
-  std::lock_guard lock(g_tiledMutex);
-  const auto found = g_tiledTargets.find(original);
-  if (found == g_tiledTargets.end() || found->second.failed) return;
-  found->second.failed = true;
-  _MESSAGE("%s: texture write does not land for resource=0x%llX - leaving it to the SRV override",
-           kPluginName, static_cast<unsigned long long>(original));
-}
 
 // Writes the mod's pixels into the engine's texture through the buffer path, reading the mod's own
 // texture back once so the rows are in the layout the copy wants. Returns true when the resource
@@ -2071,14 +1778,8 @@ bool EnsureTiledWrite(uintptr_t original, const TextureOverrideArm& arm,
     target->ready = true;
   }
   const uint64_t now = GetTickCount64();
-  g_diagTiledCalls.fetch_add(1, std::memory_order_relaxed);
   if (target->writes > 0 &&
       (!target->dirty.load(std::memory_order_relaxed) || now < target->nextWrite)) {
-    if (!target->dirty.load(std::memory_order_relaxed)) {
-      g_diagTiledSkipClean.fetch_add(1, std::memory_order_relaxed);
-    } else {
-      g_diagTiledSkipThrottle.fetch_add(1, std::memory_order_relaxed);
-    }
     return true;  // our pixels are the most recent write
   }
   std::string writeError;
@@ -2119,9 +1820,6 @@ bool EnsureTiledWrite(uintptr_t original, const TextureOverrideArm& arm,
 // Registered as the SRV substitution callback; defined below.
 bool SubstituteModTexture(uintptr_t resource, D3D12_SHADER_RESOURCE_VIEW_DESC& desc,
                           uintptr_t& replacement);
-// Registered as the descriptor-copy observer; defined below.
-void ObserveDescriptorCopy(uintptr_t destination, uintptr_t source, uint32_t count,
-                           uint32_t increment);
 
 void InitializeModLoader() {
   if (g_initialized) return;
@@ -2132,10 +1830,8 @@ void InitializeModLoader() {
   SetSrvSubstitutionCallback(&SubstituteModTexture);
   // Re-pointing the engine's copied descriptors is opt-in: writing into its descriptor heaps from
   // that hook crashed the game.
-  if (g_config.textureDescriptorFix) SetDescriptorCopyObserver(&ObserveDescriptorCopy);
   // Tile uploads invalidate whatever the mod wrote into a streamed texture.
   SetTiledUploadObserver(&ObserveTiledUpload);
-  SetTiledUploadBlocker(&BlockEngineUploadIntoModTexture);
   ScanMods();
 }
 
@@ -2156,14 +1852,13 @@ void PollMods(bool force) {
       ScanMods();
     }
   }
-  DrainMaterialProbes();
   ProcessSourceProbes();
   VerifyPending();
   BuildPending();
   const uint64_t now = GetTickCount64();
   if (now - g_lastDiagLog < 5000) return;
   g_lastDiagLog = now;
-  _MESSAGE("%s: mod diag: vbSwap=%llu ibSwap=%llu drawApplied=%llu drawMissed=%llu adopt=%llu probe=%llu probeMiss=%llu hide=%llu hideVerify=%llu texRewrite=%llu texUnknown=%llu descCopy=%llu descFix=%llu tileWrite=%llu tileDirty=%llu tileFail=%llu texPathWrite=%llu texPathCopy=%llu texPathView=%llu",
+  _MESSAGE("%s: mod diag: vbSwap=%llu ibSwap=%llu drawApplied=%llu drawMissed=%llu adopt=%llu probe=%llu probeMiss=%llu hide=%llu hideVerify=%llu texRewrite=%llu texUnknown=%llu descCopy=%llu tileWrite=%llu tileDirty=%llu tileFail=%llu texPathWrite=%llu texPathCopy=%llu texPathView=%llu",
            kPluginName, static_cast<unsigned long long>(g_diagVbSwaps.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagIbSwaps.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagDrawApplied.load(std::memory_order_relaxed)),
@@ -2176,41 +1871,12 @@ void PollMods(bool force) {
            static_cast<unsigned long long>(g_diagTextureRewrites.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagTextureUnknown.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagDescriptorCopies.load(std::memory_order_relaxed)),
-           static_cast<unsigned long long>(g_diagDescriptorFixes.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagTiledWrites.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagTiledDirty.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagTiledFailures.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagTextureWrites.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagTextureCopies.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagTextureViews.load(std::memory_order_relaxed)));
-  _MESSAGE("%s: texture slots left to the engine (format/shape mismatch): %llu", kPluginName,
-           static_cast<unsigned long long>(g_diagTextureMismatch.load(std::memory_order_relaxed)));
-  _MESSAGE("%s: tile write calls=%llu wrote=%llu skipClean=%llu skipThrottle=%llu dirtyMarks=%llu",
-           kPluginName,
-           static_cast<unsigned long long>(g_diagTiledCalls.load(std::memory_order_relaxed)),
-           static_cast<unsigned long long>(g_diagTiledWrites.load(std::memory_order_relaxed)),
-           static_cast<unsigned long long>(g_diagTiledSkipClean.load(std::memory_order_relaxed)),
-           static_cast<unsigned long long>(g_diagTiledSkipThrottle.load(std::memory_order_relaxed)),
-           static_cast<unsigned long long>(g_diagTiledDirty.load(std::memory_order_relaxed)));
-  // Which written texture is still being streamed by the engine: the dirty count only ever grows
-  // while it uploads, so a target whose writes stop but whose dirty count is far above the number of
-  // writes is the one that "sometimes looks original".
-  {
-    std::lock_guard lock(g_tiledMutex);
-    char text[512] = {};
-    size_t used = 0;
-    for (const auto& entry : g_tiledTargets) {
-      if (entry.second.writes == 0) continue;
-      const int written = std::snprintf(text + used, sizeof(text) - used, " 0x%llX:w%u:m%X",
-                                        static_cast<unsigned long long>(entry.first),
-                                        entry.second.writes, entry.second.dirtyMips);
-      if (written <= 0 || used + static_cast<size_t>(written) >= sizeof(text)) break;
-      used += static_cast<size_t>(written);
-    }
-    if (used > 0) {
-      _MESSAGE("%s: texture targets written:%s", kPluginName, text);
-    }
-  }
 }
 
 void LogMods() {
@@ -2492,16 +2158,12 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
     }
   }
   if (haveOriginal && arm.resource != 0) {
-    QueueMaterialProbe(arm.shaderRegister, original);
     // Remember original -> replacement so SRVs the engine builds from now on start out pointing at
     // the replacement instead of being rewritten at every draw.
     std::lock_guard lock(g_textureMutex);
     const auto found = g_textureTargets.find(original);
     if (found == g_textureTargets.end() || found->second.resource != arm.resource) {
       g_textureTargets[original] = arm;
-      // Material level: re-point the engine's own view object for this descriptor at the replacement,
-      // so every later SRV it builds from that view already uses the mod's texture.
-      PatchEngineDescriptorView(descriptor, original, arm.resource);
     }
   }
   if (haveOriginal && arm.shaderRegister == 3) {
@@ -2529,7 +2191,7 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
       originalDesc.MipLevels == arm.replaceMips &&
       originalDesc.DepthOrArraySize == arm.replaceArraySize;
   const bool swizzled = haveOriginal && IsSwizzledTextureLayout(originalDesc.Layout);
-  const bool copyWorks = original != 0 && !CopyKnownIneffective(original);
+  const bool copyWorks = original != 0;
   // The buffer write fills mip 0 only, so it does not need matching mip/array counts: those come
   // from the engine's own mip chain and our extra layers simply go unused. Requiring them sent
   // half of the slots to the per-draw SRV override, which is the path that flickers.
@@ -2563,8 +2225,7 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
       // "did not land" falls back to the per-draw SRV override, which is what flickers. Measured in
       // game: the buffer write does put the mod's pixels on screen, while the readback disagrees.
       g_diagTextureWrites.fetch_add(1, std::memory_order_relaxed);
-      if (g_config.textureVerifyLog) VerifyTiledCopy(original, arm, "texture write");
-      return true;
+          return true;
     }
     static std::atomic<uint64_t> writeFailLog{0};
     if (writeFailLog.fetch_add(1, std::memory_order_relaxed) < 8) {
@@ -2622,10 +2283,6 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
                kPluginName, arm.shaderRegister, static_cast<unsigned long long>(boundResource),
                uploads, static_cast<uint32_t>(originalDesc.Layout));
       g_diagTextureCopies.fetch_add(1, std::memory_order_relaxed);
-      if (g_config.textureVerifyLog) {
-        const int landed = VerifyTiledCopy(boundResource, arm, "copy");
-        if (landed == 0) MarkCopyIneffective(boundResource, arm.shaderRegister);
-      }
       return true;
     }
     error = "in-place copy failed: " + copyError;
@@ -2644,7 +2301,6 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
       (originalDesc.DepthOrArraySize != std::max(1u, arm.replaceArraySize) ||
        (familyOf(static_cast<uint32_t>(originalDesc.Format)) != familyOf(arm.replaceFormat) &&
         !convertible))) {
-    g_diagTextureMismatch.fetch_add(1, std::memory_order_relaxed);
     static std::atomic<uint64_t> mismatchLog{0};
     if (mismatchLog.fetch_add(1, std::memory_order_relaxed) < 16) {
       _MESSAGE("%s: leaving the engine's texture for ps=t%u: array/format differs from the export (runtime fmt=%u array=%u, export fmt=%u array=%u)",
@@ -2728,46 +2384,3 @@ bool SubstituteModTexture(uintptr_t resource, D3D12_SHADER_RESOURCE_VIEW_DESC& d
 // Only used when TextureDescriptorFix is enabled: re-point the descriptors the mod owns in a copy
 // right after the engine made it. Writing into the engine's descriptor heaps can crash the game, so
 // this stays opt-in.
-void ObserveDescriptorCopy(uintptr_t destination, uintptr_t source, uint32_t count,
-                           uint32_t increment) {
-  (void)source;
-  if (count == 0 || increment == 0 || destination == 0) return;
-  g_diagDescriptorCopies.fetch_add(1, std::memory_order_relaxed);
-  if (g_overriddenCount.load(std::memory_order_relaxed) == 0) return;
-  const uint64_t span = static_cast<uint64_t>(count - 1) * increment;
-  if (span > UINTPTR_MAX) return;
-  const uintptr_t last = destination + static_cast<uintptr_t>(span);
-  if (last < g_overriddenLow.load(std::memory_order_relaxed) ||
-      destination > g_overriddenHigh.load(std::memory_order_relaxed)) {
-    return;
-  }
-  auto* device = reinterpret_cast<ID3D12Device*>(D3D12Device());
-  if (device == nullptr) return;
-  constexpr uint32_t kMaxFixes = 16;
-  uintptr_t handles[kMaxFixes] = {};
-  TextureOverrideArm arms[kMaxFixes];
-  uint32_t found = 0;
-  {
-    std::lock_guard lock(g_textureMutex);
-    for (const auto& entry : g_overriddenDescriptors) {
-      if (found == kMaxFixes) break;
-      const uintptr_t handle = entry.first;
-      if (handle < destination || handle > last) continue;
-      if ((handle - destination) % increment != 0) continue;
-      handles[found] = handle;
-      arms[found] = entry.second;
-      ++found;
-    }
-  }
-  for (uint32_t i = 0; i < found; ++i) {
-    if (arms[i].resource == 0) continue;
-    D3D12_SHADER_RESOURCE_VIEW_DESC view{};
-    std::string error;
-    if (!BuildReplacementViewDesc(arms[i], view, error)) continue;
-    auto* resource = reinterpret_cast<ID3D12Resource*>(arms[i].resource);
-    if (resource == nullptr) continue;
-    D3D12_CPU_DESCRIPTOR_HANDLE copied{handles[i]};
-    device->CreateShaderResourceView(resource, &view, copied);
-    g_diagDescriptorFixes.fetch_add(1, std::memory_order_relaxed);
-  }
-}

@@ -76,34 +76,18 @@ void LoadConfig(const char* pluginsDirectory) {
 
   g_config.applyGeometry = GetPrivateProfileIntA(kSection, "ApplyGeometry", 1, g_iniPath) != 0;
   g_config.applyTextures = GetPrivateProfileIntA(kSection, "ApplyTextures", 1, g_iniPath) != 0;
-  g_config.textureDescriptorFix =
-      GetPrivateProfileIntA(kSection, "TextureDescriptorFix", 0, g_iniPath) != 0;
   g_config.textureTileWrite =
       GetPrivateProfileIntA(kSection, "TextureTileWrite", 0, g_iniPath) != 0;
-  g_config.textureVerifyLog =
-      GetPrivateProfileIntA(kSection, "TextureVerifyLog", 0, g_iniPath) != 0;
-  g_config.srvStackLog = GetPrivateProfileIntA(kSection, "SrvStackLog", 0, g_iniPath) != 0;
-  g_config.materialPatch = GetPrivateProfileIntA(kSection, "MaterialPatch", 0, g_iniPath) != 0;
   g_config.textureSrvSubstitute =
       GetPrivateProfileIntA(kSection, "TextureSrvSubstitute", 1, g_iniPath) != 0;
   g_config.textureFormatAdapt =
       GetPrivateProfileIntA(kSection, "TextureFormatAdapt", 1, g_iniPath) != 0;
-  g_config.textureBlockEngineUploads =
-      GetPrivateProfileIntA(kSection, "TextureBlockEngineUploads", 0, g_iniPath) != 0;
-  g_config.materialViewPatch =
-      GetPrivateProfileIntA(kSection, "MaterialViewPatch", 0, g_iniPath) != 0;
-  g_config.materialProbe = GetPrivateProfileIntA(kSection, "MaterialProbe", 0, g_iniPath) != 0;
 
   // Print the switches that change behaviour: an unparsed ini (for example one saved with a BOM)
   // silently falls back to the defaults, which is impossible to see otherwise.
-  _MESSAGE("%s: config flags geometry=%d textures=%d tileWrite=%d descriptorFix=%d srvStack=%d materialViewPatch=%d materialProbe=%d materialPatch=%d",
+  _MESSAGE("%s: config flags geometry=%d textures=%d tileWrite=%d srvSubstitute=%d formatAdapt=%d",
            kPluginName, g_config.applyGeometry ? 1 : 0, g_config.applyTextures ? 1 : 0,
-           g_config.textureTileWrite ? 1 : 0, g_config.textureDescriptorFix ? 1 : 0,
-           g_config.srvStackLog ? 1 : 0, g_config.materialViewPatch ? 1 : 0,
-           g_config.materialProbe ? 1 : 0, g_config.materialPatch ? 1 : 0);
-  _MESSAGE("%s: config flags srvSubstitute=%d blockEngineUploads=%d viewPatch=%d formatAdapt=%d",
-           kPluginName, g_config.textureSrvSubstitute ? 1 : 0,
-           g_config.textureBlockEngineUploads ? 1 : 0, g_config.materialViewPatch ? 1 : 0,
+           g_config.textureTileWrite ? 1 : 0, g_config.textureSrvSubstitute ? 1 : 0,
            g_config.textureFormatAdapt ? 1 : 0);
   _MESSAGE("%s: config %s | F9=%d F12=%d F7=%d F8=%d F5=%d F6=%d F10=%d", kPluginName, g_iniPath,
            g_config.hotkey, g_config.exportHotkey, g_config.selectPreviousHotkey,

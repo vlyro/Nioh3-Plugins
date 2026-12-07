@@ -18,33 +18,15 @@ struct Config {
 
   bool applyGeometry = true;
   bool applyTextures = true;
-  // Re-point the engine's copied descriptors at the mod's textures right after the engine copies
-  // them. Kept off by default - every variant of writing into the engine's own descriptor heaps
-  // from that hook crashed the game shortly after launch.
-  bool textureDescriptorFix = false;
-  // Write a 64KB-swizzled texture with CopyTiles instead of CopyTextureRegion. Off means the
-  // in-place copy is used for those textures as well, which is the thing being measured.
+  // Force the buffer write for linear textures too. Swizzled textures are always written that way;
+  // this only exists to compare the two paths on a linear resource.
   bool textureTileWrite = false;
-  // Opt-in: read the written texture back and log the comparison. The readback of a 64KB
-  // swizzled resource is not a defined operation, so its verdict is not used to pick a path.
-  bool textureVerifyLog = false;
-  // Diagnostic: log the caller stack of every SRV creation (material-level investigation).
-  bool srvStackLog = false;
-  // Diagnostic: find the memory locations that hold an engine texture pointer (material table).
-  bool materialProbe = false;
-  // Rebuild the engine's descriptor from the mod's texture when it creates the SRV, instead of
+  // Let the engine build the descriptor from the mod's texture when it creates the SRV, instead of
   // writing the descriptor on every draw (that write is what races with the engine).
   bool textureSrvSubstitute = true;
-  // Opt-in: replace the texture pointers inside the engine's material structures.
-  bool materialPatch = false;
   // Re-encode the mod's blocks when the slot's runtime format differs but has the same footprint
   // (BC1 <-> BC4), instead of leaving that slot on the engine's texture.
   bool textureFormatAdapt = true;
-  // Opt-in: drop the engine's streaming uploads into textures the mod already wrote, so nothing can
-  // put the original tiles back.
-  bool textureBlockEngineUploads = false;
-  // Material-level: re-point the engine's own texture view objects at the mod's textures.
-  bool materialViewPatch = false;
 };
 
 extern Config g_config;

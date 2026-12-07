@@ -13,14 +13,6 @@ void FreezeShaderResourceView(uintptr_t handle);
 // Hooks D3D12CreateDevice and the engine view constructor to track SRV creation and copies.
 void InstallTextureContentAtDeviceCreation();
 
-// Re-points the engine's own texture view objects that still reference `original` at
-// `replacement`, so the engine builds its SRVs from the mod's texture from now on.
-// Returns the number of views patched.
-uint32_t PatchEngineMaterialViews(uintptr_t original, uintptr_t replacement);
-
-// Same, but only for the engine view that produced `descriptor`.
-uint32_t PatchEngineDescriptorView(uintptr_t descriptor, uintptr_t original,
-                                   uintptr_t replacement);
 void InstallResourceConstructorHooks(ID3D12Device* device);
 bool D3D12DeviceHookLive();
 void RetryDeviceHook();
@@ -48,16 +40,12 @@ void SetDescriptorCopyObserver(DescriptorCopyObserver observer);
 // flood the SRV cache with transient plugin handles (and feed them to the copy observer).
 void SetDescriptorCopySuppressed(bool suppressed);
 
-// The engine fills 64KB swizzled textures with CopyTiles and streams over whatever a mod wrote
-// there. Called for every tile upload with the destination resource.
+// The texture inventory: reserved (tiled) textures get their pixels from whatever tiles are mapped,
+// so both a tile upload and a tile remap mean "the mod has to write this texture again".
 using TiledUploadObserver = void (*)(uintptr_t tiledResource, uint32_t subresource);
 void SetTiledUploadObserver(TiledUploadObserver observer);
 
-// Returns true when an upload into that resource should be dropped (the mod owns its pixels).
-using TiledUploadBlocker = bool (*)(uintptr_t tiledResource);
-void SetTiledUploadBlocker(TiledUploadBlocker blocker);
-
-// Legacy content inventory helpers used by the diagnostic log.
+// Content inventory helpers used by the export path.
 uint64_t HashTextureContent(const void* data, uint32_t width, uint32_t height, uint32_t format,
                             uint32_t rowPitch);
 void LogTextureContentTable();

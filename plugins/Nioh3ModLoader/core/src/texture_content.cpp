@@ -27,10 +27,6 @@ ModuleRange FindD3D12Range();
 constexpr uintptr_t kVtableCopyTextureRegion = 0x80;
 constexpr uintptr_t kVtableCopyBufferRegion = 0x78;
 constexpr uintptr_t kVtableCopyResource = 0x88;
-// Slot 18 of ID3D12GraphicsCommandList. This is the only API that is legal for uploading into a
-// D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE (tiled) resource, so if the engine's streaming
-// uploads are not going through CopyTextureRegion this is where they have to be.
-constexpr uintptr_t kVtableCopyTiles = 0x90;
 
 // A mirror of D3D12_TEXTURE_COPY_LOCATION (only the fields used here). The union at +0x10
 // holds either a subresource index (Type 0) or a placed footprint (Type 1); the placed
@@ -53,9 +49,6 @@ using FnCopyTextureRegion = void (*)(void* self, const void* dst, uint32_t dstX,
 using FnCopyResource = void (*)(void* self, void* dst, void* src);
 using FnCopyBufferRegion = void (*)(void* self, void* dst, uint64_t dstOffset, void* src,
                                     uint64_t srcOffset, uint64_t bytes);
-using FnCopyTiles = void (*)(void* self, void* tiledResource, const void* startCoordinate,
-                             const void* regionSize, void* buffer, uint64_t bufferOffset,
-                             uint32_t flags);
 using FnMap = long (*)(void* self, uint32_t subresource, const void* readRange, void** data);
 using FnUnmap = void (*)(void* self, uint32_t subresource, const void* writtenRange);
 
@@ -73,13 +66,7 @@ FnCopyTextureRegion g_origCopyTextureRegion = nullptr;
 // texture a shader samples.
 FnCopyResource g_origCopyResource = nullptr;
 FnCopyBufferRegion g_origCopyBufferRegion = nullptr;
-FnCopyTiles g_origCopyTiles = nullptr;
-std::atomic<uint64_t> g_copyTilesCalls{0};
-std::atomic<uint32_t> g_copyTilesLog{0};
 TiledUploadObserver g_tiledUploadObserver = nullptr;
-// Asked before an engine upload into a texture the mod has written: returning true drops the
-// upload, so the engine cannot put its own tiles back.
-TiledUploadBlocker g_tiledUploadBlocker = nullptr;
 std::atomic<uint32_t> g_copyResourceEdges{0};
 // Retries are allowed: the first attempts can run before the device is ready, and latching
 // on the first failure disabled the whole feature for the session.
@@ -417,18 +404,6 @@ void HookCapture(void* self, const void* dst, uint32_t dstX, uint32_t dstY, uint
     }
   } catch (...) {
   }
-  if (g_tiledUploadBlocker != nullptr && g_config.textureBlockEngineUploads && dst != nullptr) {
-    const auto* dstLocation = static_cast<const CopyLocation*>(dst);
-    const auto blockedResource = reinterpret_cast<uintptr_t>(dstLocation->resource);
-    if (blockedResource != 0 && g_tiledUploadBlocker(blockedResource)) {
-      static std::atomic<uint64_t> blockedLog{0};
-      if (blockedLog.fetch_add(1, std::memory_order_relaxed) < 16) {
-        _MESSAGE("%s: blocked engine upload into mod texture resource=0x%llX", kPluginName,
-                 static_cast<unsigned long long>(blockedResource));
-      }
-      return;
-    }
-  }
   original(self, dst, dstX, dstY, dstZ, src, box);
 }
 
@@ -471,44 +446,6 @@ void HookCopyBufferRegion(void* self, void* dst, uint64_t dstOffset, void* src, 
   } catch (...) {
   }
   original(self, dst, dstOffset, src, srcOffset, bytes);
-}
-
-// CopyTiles carries the data for tiled (64KB swizzled) resources. Nothing else can populate them,
-// so seeing these is what would explain - and let us fix - mip 0 tiles that read back as zeros.
-void HookCopyTiles(void* self, void* tiledResource, const void* startCoordinate,
-                   const void* regionSize, void* buffer, uint64_t bufferOffset, uint32_t flags) {
-  const FnCopyTiles original = g_origCopyTiles;
-  if (original == nullptr) return;
-  const uintptr_t resource = reinterpret_cast<uintptr_t>(tiledResource);
-  try {
-    g_copyTilesCalls.fetch_add(1, std::memory_order_relaxed);
-    const uint32_t index = g_copyTilesLog.fetch_add(1, std::memory_order_relaxed);
-    if (index < 24 || resource == DiagnosticTextureResource()) {
-      uint32_t tiles = 0;
-      uint32_t subresource = 0;
-      if (regionSize != nullptr) {
-        const auto* size = static_cast<const D3D12_TILE_REGION_SIZE*>(regionSize);
-        tiles = size->UseBox != 0 ? size->Width * size->Height * size->Depth : size->NumTiles;
-      }
-      if (startCoordinate != nullptr) {
-        subresource =
-            static_cast<const D3D12_TILED_RESOURCE_COORDINATE*>(startCoordinate)->Subresource;
-      }
-      _MESSAGE("%s: copy tiles resource=0x%llX sub=%u tiles=%u buffer=0x%llX offset=0x%llX flags=0x%X total=%llu",
-               kPluginName, static_cast<unsigned long long>(resource), subresource, tiles,
-               static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(buffer)),
-               static_cast<unsigned long long>(bufferOffset), flags,
-               static_cast<unsigned long long>(g_copyTilesCalls.load()));
-    }
-  } catch (...) {
-  }
-  uint32_t uploadedSubresource = UINT32_MAX;
-  if (startCoordinate != nullptr) {
-    uploadedSubresource =
-        static_cast<const D3D12_TILED_RESOURCE_COORDINATE*>(startCoordinate)->Subresource;
-  }
-  original(self, tiledResource, startCoordinate, regionSize, buffer, bufferOffset, flags);
-  if (g_tiledUploadObserver != nullptr) g_tiledUploadObserver(resource, uploadedSubresource);
 }
 
 }  // namespace
@@ -706,9 +643,6 @@ void PatchCommandListCopy(void* list) {
             reinterpret_cast<void**>(&g_origCopyResource));
   patchSlot(kVtableCopyBufferRegion, reinterpret_cast<void*>(&HookCopyBufferRegion),
             reinterpret_cast<void**>(&g_origCopyBufferRegion));
-  patchSlot(kVtableCopyTiles, reinterpret_cast<void*>(&HookCopyTiles),
-            reinterpret_cast<void**>(&g_origCopyTiles));
-
   // The renderer binds descriptors per draw on this same list; the probe watches that.
   PatchDescriptorProbe(vtable, d3d12.start, d3d12.end);
 
@@ -988,90 +922,6 @@ void HookCreateShaderResourceView(void* self, void* resource,
         replacement != 0) {
       created = reinterpret_cast<void*>(replacement);
       createdDesc = &substituted;
-      if (g_config.srvStackLog) {
-        static std::atomic<uint64_t> substituteLog{0};
-        if (substituteLog.fetch_add(1, std::memory_order_relaxed) < 24) {
-          _MESSAGE("%s: srv substituted 0x%llX -> 0x%llX dst=0x%llX", kPluginName,
-                   static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(resource)),
-                   static_cast<unsigned long long>(replacement),
-                   static_cast<unsigned long long>(destination));
-        }
-      }
-    }
-  }
-  if (g_config.srvStackLog) {
-    static std::atomic<uint64_t> stackLog{0};
-    static const uintptr_t gameBase = []() -> uintptr_t {
-      return reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-    }();
-    static std::atomic<bool> baseLogged{false};
-    if (!baseLogged.exchange(true, std::memory_order_acq_rel)) {
-      _MESSAGE("%s: srv stack log on, game base=0x%llX", kPluginName,
-               static_cast<unsigned long long>(gameBase));
-    }
-    if (stackLog.fetch_add(1, std::memory_order_relaxed) < 600) {
-      void* frames[10] = {};
-      const USHORT depth = CaptureStackBackTrace(2, 10, frames, nullptr);
-      char text[512] = {};
-      size_t used = 0;
-      for (USHORT i = 0; i < depth && i < 10; ++i) {
-        const uintptr_t address = reinterpret_cast<uintptr_t>(frames[i]);
-        int written = 0;
-        if (gameBase != 0 && address > gameBase && address - gameBase < (256ull << 20)) {
-          written = std::snprintf(text + used, sizeof(text) - used, " +%llX",
-                                  static_cast<unsigned long long>(address - gameBase));
-        } else {
-          written = std::snprintf(text + used, sizeof(text) - used, " %llX",
-                                  static_cast<unsigned long long>(address));
-        }
-        if (written <= 0 || used + static_cast<size_t>(written) >= sizeof(text)) break;
-        used += static_cast<size_t>(written);
-      }
-      // Callee-saved registers still hold the caller's values here, and the engine's material
-      // builder keeps its material object in one of them; dumping them (plus a little memory at the
-      // most pointer-like ones) identifies the structure without a debugger.
-      CONTEXT context{};
-      RtlCaptureContext(&context);
-      const uint64_t candidates[6] = {context.Rbx, context.Rsi, context.Rdi, context.R12,
-                                      context.R13, context.R14};
-      char regs[256] = {};
-      size_t regUsed = 0;
-      for (int i = 0; i < 6; ++i) {
-        regUsed += static_cast<size_t>(std::snprintf(regs + regUsed, sizeof(regs) - regUsed,
-                                                     " r%d=0x%llX", i,
-                                                     static_cast<unsigned long long>(candidates[i])));
-      }
-      char dump[640] = {};
-      size_t dumpUsed = 0;
-      for (int i = 0; i < 6 && dumpUsed + 48 < sizeof(dump); ++i) {
-        const auto address = static_cast<uintptr_t>(candidates[i]);
-        if (address < 0x10000 || (address & 7) != 0) continue;
-        MEMORY_BASIC_INFORMATION info{};
-        if (VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof(info)) != sizeof(info) ||
-            info.State != MEM_COMMIT || (info.Protect & PAGE_GUARD) != 0 ||
-            (info.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
-                             PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)) == 0) {
-          continue;
-        }
-        const auto* bytes = reinterpret_cast<const uint8_t*>(address);
-        dumpUsed += static_cast<size_t>(std::snprintf(dump + dumpUsed, sizeof(dump) - dumpUsed,
-                                                      " r%d[", i));
-        for (int k = 0; k < 4 && dumpUsed + 24 < sizeof(dump); ++k) {
-          uint64_t value = 0;
-          std::memcpy(&value, bytes + k * 8, sizeof(value));
-          dumpUsed += static_cast<size_t>(std::snprintf(dump + dumpUsed, sizeof(dump) - dumpUsed,
-                                                        " %llX",
-                                                        static_cast<unsigned long long>(value)));
-        }
-        dumpUsed += static_cast<size_t>(std::snprintf(dump + dumpUsed, sizeof(dump) - dumpUsed,
-                                                      " ]"));
-      }
-      _MESSAGE("%s: srv create res=0x%llX fmt=%u dim=%u dst=0x%llX regs:%s mem:%s frames:%s",
-               kPluginName,
-               static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(resource)),
-               createdDesc != nullptr ? static_cast<uint32_t>(createdDesc->Format) : 0u,
-               createdDesc != nullptr ? static_cast<uint32_t>(createdDesc->ViewDimension) : 0u,
-               static_cast<unsigned long long>(destination), regs, dump, text);
     }
   }
   original(self, created, createdDesc, destination);
@@ -1227,9 +1077,6 @@ void SetTiledUploadObserver(TiledUploadObserver observer) {
   g_tiledUploadObserver = observer;
 }
 
-void SetTiledUploadBlocker(TiledUploadBlocker blocker) {
-  g_tiledUploadBlocker = blocker;
-}
 
 // Installs the device hook for one already-loaded d3d12 module. Called as soon as the
 // module exists (from the loader hook) and again from the worker as a fallback.
@@ -1730,55 +1577,6 @@ using FnEngineCreateShaderResourceView = int64_t (*)(uintptr_t destination, uint
 FnEngineCreateShaderResourceView g_origEngineCreateShaderResourceView = nullptr;
 SafetyHookInline g_engineCreateShaderResourceViewHook;
 
-// The engine keeps one view object per material texture slot and builds its SRV from the resource
-// pointer stored at view+0x08. Recording every (view, resource) pair lets the mod re-point those slots
-// at its own textures: the engine then builds the SRV from the mod's resource on every later rebuild,
-// which is the material-level replacement (no descriptor writes, no per-frame race).
-constexpr uint32_t kMaxRecordedViews = 8192;
-struct RecordedView {
-  uintptr_t view = 0;
-  uintptr_t resource = 0;
-};
-RecordedView g_recordedViews[kMaxRecordedViews];
-std::atomic<uint32_t> g_recordedViewCount{0};
-
-// descriptor handle -> the engine view it was built from, so the mod can re-point exactly the slot it
-// is overriding instead of every view that happens to reference the same texture.
-constexpr uint32_t kMaxRecordedDescriptors = 4096;
-struct RecordedDescriptor {
-  uintptr_t descriptor = 0;
-  uintptr_t view = 0;
-};
-RecordedDescriptor g_recordedDescriptors[kMaxRecordedDescriptors];
-std::atomic<uint32_t> g_recordedDescriptorCount{0};
-
-void RecordDescriptorView(uintptr_t destination, uintptr_t view) {
-  if (destination == 0 || view == 0) return;
-  const uint32_t count = g_recordedDescriptorCount.load(std::memory_order_relaxed);
-  if (count >= kMaxRecordedDescriptors) return;
-  g_recordedDescriptors[count].descriptor = destination;
-  g_recordedDescriptors[count].view = view;
-  g_recordedDescriptorCount.store(count + 1, std::memory_order_release);
-}
-
-void RecordEngineView(uintptr_t view, uintptr_t resource) {
-  if (view == 0 || resource == 0) return;
-  const uint32_t count = g_recordedViewCount.load(std::memory_order_relaxed);
-  if (count >= kMaxRecordedViews) return;
-  g_recordedViews[count].view = view;
-  g_recordedViews[count].resource = resource;
-  g_recordedViewCount.store(count + 1, std::memory_order_release);
-}
-
-bool WritableSlot(uintptr_t address) {
-  MEMORY_BASIC_INFORMATION info{};
-  if (VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof(info)) != sizeof(info)) {
-    return false;
-  }
-  return info.State == MEM_COMMIT && (info.Protect & PAGE_GUARD) == 0 &&
-         (info.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE)) != 0;
-}
-
 int64_t HookEngineCreateShaderResourceView(uintptr_t destination, uintptr_t view) {
   const FnEngineCreateShaderResourceView original = g_origEngineCreateShaderResourceView;
   if (original == nullptr) return 0;
@@ -1788,102 +1586,11 @@ int64_t HookEngineCreateShaderResourceView(uintptr_t destination, uintptr_t view
     RememberOriginalShaderResourceView(
         destination, resource,
         reinterpret_cast<const D3D12_SHADER_RESOURCE_VIEW_DESC*>(view + 0x50));
-    // Only while the view patch is enabled: these tables exist for it, and the SRV creation hook is
-    // otherwise a hot path (hundreds of calls per second) that must stay cheap.
-    if (g_config.materialViewPatch) {
-      RecordEngineView(view, resource);
-      RecordDescriptorView(destination, view);
-    }
-    if (g_config.srvStackLog) {
-      static std::atomic<uint64_t> viewLog{0};
-      if (viewLog.fetch_add(1, std::memory_order_relaxed) < 40) {
-        const auto* desc = reinterpret_cast<const D3D12_SHADER_RESOURCE_VIEW_DESC*>(view + 0x50);
-        // Dump the view object: identifying a stable asset id inside it is what lets the mod
-        // recognise "the same texture" after a material rebuild, when the resource pointer changed.
-        char words[400] = {};
-        size_t used = 0;
-        for (int k = 0; k < 16 && used + 20 < sizeof(words); ++k) {
-          uint64_t value = 0;
-          std::memcpy(&value, reinterpret_cast<const void*>(view + k * 8), sizeof(value));
-          used += static_cast<size_t>(std::snprintf(words + used, sizeof(words) - used, " %llX",
-                                                    static_cast<unsigned long long>(value)));
-        }
-        _MESSAGE("%s: engine view view=0x%llX res=0x%llX fmt=%u dim=%u dst=0x%llX words:%s",
-                 kPluginName, static_cast<unsigned long long>(view),
-                 static_cast<unsigned long long>(resource),
-                 desc != nullptr ? static_cast<uint32_t>(desc->Format) : 0u,
-                 desc != nullptr ? static_cast<uint32_t>(desc->ViewDimension) : 0u,
-                 static_cast<unsigned long long>(destination), words);
-      }
-    }
   }
   return original(destination, view);
 }
 
-// Re-points every recorded view that still holds `original` at `replacement`. Runs on the replay
-// thread (same thread that records), so the table needs no lock.
-uint32_t PatchRecordedViews(uintptr_t original, uintptr_t replacement) {
-  if (!g_config.materialViewPatch || original == 0 || replacement == 0) return 0;
-  const uint32_t count = g_recordedViewCount.load(std::memory_order_acquire);
-  uint32_t patched = 0;
-  for (uint32_t i = 0; i < count && patched < 32; ++i) {
-    RecordedView& record = g_recordedViews[i];
-    if (record.resource != original || record.view == 0) continue;
-    if (!WritableSlot(record.view + 0x08)) continue;
-    uintptr_t current = 0;
-    std::memcpy(&current, reinterpret_cast<const void*>(record.view + 0x08), sizeof(current));
-    if (current != original) continue;
-    const uintptr_t value = replacement;
-    std::memcpy(reinterpret_cast<void*>(record.view + 0x08), &value, sizeof(value));
-    record.resource = replacement;
-    ++patched;
-    if (patched <= 8) {
-      _MESSAGE("%s: material view patched view=0x%llX 0x%llX -> 0x%llX", kPluginName,
-               static_cast<unsigned long long>(record.view),
-               static_cast<unsigned long long>(original),
-               static_cast<unsigned long long>(replacement));
-    }
-  }
-  if (patched > 0) {
-    _MESSAGE("%s: material view patched 0x%llX -> 0x%llX in %u view(s)", kPluginName,
-             static_cast<unsigned long long>(original),
-             static_cast<unsigned long long>(replacement), patched);
-  }
-  return patched;
-}
-
 }  // namespace
-
-uint32_t PatchEngineMaterialViews(uintptr_t original, uintptr_t replacement) {
-  return PatchRecordedViews(original, replacement);
-}
-
-// Re-points the one engine view that built the descriptor being overridden. Precise: no other object
-// that shares the texture is touched.
-uint32_t PatchEngineDescriptorView(uintptr_t descriptor, uintptr_t original, uintptr_t replacement) {
-  if (!g_config.materialViewPatch || descriptor == 0 || original == 0 || replacement == 0) return 0;
-  const uint32_t count = g_recordedDescriptorCount.load(std::memory_order_acquire);
-  uint32_t patched = 0;
-  for (uint32_t i = 0; i < count && patched < 8; ++i) {
-    RecordedDescriptor& record = g_recordedDescriptors[i];
-    if (record.descriptor != descriptor || record.view == 0) continue;
-    if (!WritableSlot(record.view + 0x08)) continue;
-    uintptr_t current = 0;
-    std::memcpy(&current, reinterpret_cast<const void*>(record.view + 0x08), sizeof(current));
-    if (current != original) continue;
-    const uintptr_t value = replacement;
-    std::memcpy(reinterpret_cast<void*>(record.view + 0x08), &value, sizeof(value));
-    ++patched;
-    if (patched <= 4) {
-      _MESSAGE("%s: material view patched for dst=0x%llX view=0x%llX 0x%llX -> 0x%llX", kPluginName,
-               static_cast<unsigned long long>(descriptor),
-               static_cast<unsigned long long>(record.view),
-               static_cast<unsigned long long>(original),
-               static_cast<unsigned long long>(replacement));
-    }
-  }
-  return patched;
-}
 
 void InstallEngineViewHooks() {
   static bool attempted = false;

@@ -924,3 +924,24 @@ view + 0x50  → D3D12_SHADER_RESOURCE_VIEW_DESC
 - 引擎 view 对象是**临时 scratch**（同一地址复用于不同资源）→ "记录 view 再改写"无效，已关闭；
 - 因此真正的材质级替换 = **SRV 创建时替换资源** + **资源内写满全部 mip/slice**，
   不再依赖每帧写描述符。
+
+## 全文写入收敛（11:31 实机，提交 5e2e5d4）
+
+新写入路径在实机跑通，关键指标：
+
+```text
+texture chain written resource=0x... levels=9 layers=1 slices=1 (original mips=9)
+tile write calls=5120  wrote=56  skipClean=5064  skipThrottle=0  dirtyMarks=618
+texture slots left to the engine (format/shape mismatch): 0
+texture targets written: 0x..:w4:m0 0x..:w10:m0 0x..:w5:m1FC ...   （多数 m0 = 写后干净）
+```
+
+含义：
+
+- **mismatch = 0**：没有任何贴图槽位因格式/形状不匹配被放弃，全部写入成功；
+- `skipClean` 占 99%：99% 的绘制发现"我们的像素还在"直接跳过，没有无效写入；
+- `wrote=56 / dirtyMarks=618`：引擎每批 tile 上传（约 11 个一批）后补写一次，收敛正常；
+- `layers=1 slices=1`：这几张是单 slice 贴图；数组贴图（t17/t18，9/12 slice）在两者都加载时
+  才会出现 `layers=9 / slices=12`。
+
+仍未验证：**幻化切走再切回的实机画面**（需要人眼确认近处/远处/闪烁）。

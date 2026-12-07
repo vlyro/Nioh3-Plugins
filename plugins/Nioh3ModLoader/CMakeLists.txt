@@ -54,7 +54,7 @@ add_executable(${PROJECT_NAME}ConfigTests
     src/draw_selection.cpp
     src/dds_export.cpp
     core/src/config.cpp
-    core/src/bc_convert.cpp
+    core/src/texture/bc_convert.cpp
 )
 target_include_directories(${PROJECT_NAME}ConfigTests PRIVATE
     ${CMAKE_SOURCE_DIR}/common/include

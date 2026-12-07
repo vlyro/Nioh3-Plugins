@@ -12,6 +12,11 @@ void FreezeShaderResourceView(uintptr_t handle);
 
 // Hooks D3D12CreateDevice and the engine view constructor to track SRV creation and copies.
 void InstallTextureContentAtDeviceCreation();
+
+// Re-points the engine's own texture view objects that still reference `original` at
+// `replacement`, so the engine builds its SRVs from the mod's texture from now on.
+// Returns the number of views patched.
+uint32_t PatchEngineMaterialViews(uintptr_t original, uintptr_t replacement);
 void InstallResourceConstructorHooks(ID3D12Device* device);
 bool D3D12DeviceHookLive();
 void RetryDeviceHook();

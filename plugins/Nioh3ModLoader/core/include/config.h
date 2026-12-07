@@ -32,6 +32,10 @@ struct Config {
   bool srvStackLog = false;
   // Diagnostic: find the memory locations that hold an engine texture pointer (material table).
   bool materialProbe = false;
+  // Opt-in: replace the texture pointers inside the engine's material structures.
+  bool materialPatch = false;
+  // Material-level: re-point the engine's own texture view objects at the mod's textures.
+  bool materialViewPatch = false;
 };
 
 extern Config g_config;

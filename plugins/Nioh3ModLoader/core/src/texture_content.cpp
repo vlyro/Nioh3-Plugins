@@ -1690,6 +1690,36 @@ using FnEngineCreateShaderResourceView = int64_t (*)(uintptr_t destination, uint
 FnEngineCreateShaderResourceView g_origEngineCreateShaderResourceView = nullptr;
 SafetyHookInline g_engineCreateShaderResourceViewHook;
 
+// The engine keeps one view object per material texture slot and builds its SRV from the resource
+// pointer stored at view+0x08. Recording every (view, resource) pair lets the mod re-point those slots
+// at its own textures: the engine then builds the SRV from the mod's resource on every later rebuild,
+// which is the material-level replacement (no descriptor writes, no per-frame race).
+constexpr uint32_t kMaxRecordedViews = 8192;
+struct RecordedView {
+  uintptr_t view = 0;
+  uintptr_t resource = 0;
+};
+RecordedView g_recordedViews[kMaxRecordedViews];
+std::atomic<uint32_t> g_recordedViewCount{0};
+
+void RecordEngineView(uintptr_t view, uintptr_t resource) {
+  if (view == 0 || resource == 0) return;
+  const uint32_t count = g_recordedViewCount.load(std::memory_order_relaxed);
+  if (count >= kMaxRecordedViews) return;
+  g_recordedViews[count].view = view;
+  g_recordedViews[count].resource = resource;
+  g_recordedViewCount.store(count + 1, std::memory_order_release);
+}
+
+bool WritableSlot(uintptr_t address) {
+  MEMORY_BASIC_INFORMATION info{};
+  if (VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof(info)) != sizeof(info)) {
+    return false;
+  }
+  return info.State == MEM_COMMIT && (info.Protect & PAGE_GUARD) == 0 &&
+         (info.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE)) != 0;
+}
+
 int64_t HookEngineCreateShaderResourceView(uintptr_t destination, uintptr_t view) {
   const FnEngineCreateShaderResourceView original = g_origEngineCreateShaderResourceView;
   if (original == nullptr) return 0;
@@ -1699,11 +1729,60 @@ int64_t HookEngineCreateShaderResourceView(uintptr_t destination, uintptr_t view
     RememberOriginalShaderResourceView(
         destination, resource,
         reinterpret_cast<const D3D12_SHADER_RESOURCE_VIEW_DESC*>(view + 0x50));
+    RecordEngineView(view, resource);
+    if (g_config.srvStackLog) {
+      static std::atomic<uint64_t> viewLog{0};
+      if (viewLog.fetch_add(1, std::memory_order_relaxed) < 40) {
+        const auto* desc = reinterpret_cast<const D3D12_SHADER_RESOURCE_VIEW_DESC*>(view + 0x50);
+        _MESSAGE("%s: engine view view=0x%llX res=0x%llX fmt=%u dim=%u dst=0x%llX",
+                 kPluginName, static_cast<unsigned long long>(view),
+                 static_cast<unsigned long long>(resource),
+                 desc != nullptr ? static_cast<uint32_t>(desc->Format) : 0u,
+                 desc != nullptr ? static_cast<uint32_t>(desc->ViewDimension) : 0u,
+                 static_cast<unsigned long long>(destination));
+      }
+    }
   }
   return original(destination, view);
 }
 
+// Re-points every recorded view that still holds `original` at `replacement`. Runs on the replay
+// thread (same thread that records), so the table needs no lock.
+uint32_t PatchRecordedViews(uintptr_t original, uintptr_t replacement) {
+  if (!g_config.materialViewPatch || original == 0 || replacement == 0) return 0;
+  const uint32_t count = g_recordedViewCount.load(std::memory_order_acquire);
+  uint32_t patched = 0;
+  for (uint32_t i = 0; i < count && patched < 32; ++i) {
+    RecordedView& record = g_recordedViews[i];
+    if (record.resource != original || record.view == 0) continue;
+    if (!WritableSlot(record.view + 0x08)) continue;
+    uintptr_t current = 0;
+    std::memcpy(&current, reinterpret_cast<const void*>(record.view + 0x08), sizeof(current));
+    if (current != original) continue;
+    const uintptr_t value = replacement;
+    std::memcpy(reinterpret_cast<void*>(record.view + 0x08), &value, sizeof(value));
+    record.resource = replacement;
+    ++patched;
+    if (patched <= 8) {
+      _MESSAGE("%s: material view patched view=0x%llX 0x%llX -> 0x%llX", kPluginName,
+               static_cast<unsigned long long>(record.view),
+               static_cast<unsigned long long>(original),
+               static_cast<unsigned long long>(replacement));
+    }
+  }
+  if (patched > 0) {
+    _MESSAGE("%s: material view patched 0x%llX -> 0x%llX in %u view(s)", kPluginName,
+             static_cast<unsigned long long>(original),
+             static_cast<unsigned long long>(replacement), patched);
+  }
+  return patched;
+}
+
 }  // namespace
+
+uint32_t PatchEngineMaterialViews(uintptr_t original, uintptr_t replacement) {
+  return PatchRecordedViews(original, replacement);
+}
 
 void InstallEngineViewHooks() {
   static bool attempted = false;

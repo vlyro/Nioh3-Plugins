@@ -952,7 +952,7 @@ std::vector<MaterialProbeRequest> g_probeQueue;
 std::unordered_set<uintptr_t> g_probeDone;
 
 void QueueMaterialProbe(uint32_t slot, uintptr_t resource) {
-  if (!g_config.materialProbe || resource == 0) return;
+  if ((!g_config.materialProbe && !g_config.materialPatch) || resource == 0) return;
   std::lock_guard lock(g_probeMutex);
   if (g_probeDone.size() >= 8 || !g_probeDone.insert(resource).second) return;
   g_probeQueue.push_back(MaterialProbeRequest{slot, resource});
@@ -1026,6 +1026,75 @@ void RunMaterialProbe(const MaterialProbeRequest& request) {
            static_cast<unsigned long long>(scanned >> 20));
 }
 
+// Material-level replacement (opt-in): write the replacement texture pointer into every structure
+// that holds the engine's original pointer, so the engine builds its own SRVs from our resource.
+// Only 8-byte aligned atomic stores inside other modules' writable memory are used, and every patch
+// is logged with its address so it can be reverted.
+
+struct MaterialPatchEntry {
+  uintptr_t address = 0;
+  uintptr_t original = 0;
+};
+
+std::mutex g_patchMutex;
+std::vector<MaterialPatchEntry> g_patched;
+
+bool AddressInOurModule(uintptr_t address) {
+  static const uintptr_t moduleBase =
+      reinterpret_cast<uintptr_t>(GetModuleHandleW(L"Nioh3ModLoader.dll"));
+  if (moduleBase == 0) return true;  // unknown: be conservative
+  MEMORY_BASIC_INFORMATION info{};
+  if (VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof(info)) != sizeof(info)) {
+    return true;
+  }
+  return reinterpret_cast<uintptr_t>(info.AllocationBase) == moduleBase;
+}
+
+uint32_t PatchMaterialRecords(uint32_t slot, uintptr_t original, uintptr_t replacement) {
+  if (!g_config.materialPatch || original == 0 || replacement == 0) return 0;
+  uint32_t patched = 0;
+  SYSTEM_INFO info{};
+  GetSystemInfo(&info);
+  auto* cursor = static_cast<uint8_t*>(info.lpMinimumApplicationAddress);
+  auto* end = static_cast<uint8_t*>(info.lpMaximumApplicationAddress);
+  MEMORY_BASIC_INFORMATION region{};
+  while (cursor < end && patched < 16) {
+    if (VirtualQuery(cursor, &region, sizeof(region)) != sizeof(region)) break;
+    auto* base = static_cast<uint8_t*>(region.BaseAddress);
+    const size_t size = region.RegionSize;
+    const bool writable = region.State == MEM_COMMIT && region.Type == MEM_PRIVATE &&
+                          (region.Protect & PAGE_READWRITE) != 0 && (region.Protect & PAGE_GUARD) == 0;
+    if (writable && size >= 8) {
+      for (size_t i = 0; i + 8 <= size; i += 8) {
+        auto* cell = reinterpret_cast<uintptr_t*>(base + i);
+        if (*cell != original) continue;
+        const uintptr_t address = reinterpret_cast<uintptr_t>(cell);
+        if (AddressInOurModule(address)) continue;
+        *cell = replacement;  // aligned 8-byte store
+        {
+          std::lock_guard lock(g_patchMutex);
+          g_patched.push_back(MaterialPatchEntry{address, original});
+        }
+        ++patched;
+        if (patched <= 8) {
+          _MESSAGE("%s: material patch ps=t%u at 0x%llX 0x%llX -> 0x%llX", kPluginName, slot,
+                   static_cast<unsigned long long>(address),
+                   static_cast<unsigned long long>(original),
+                   static_cast<unsigned long long>(replacement));
+        }
+        if (patched >= 16) break;
+      }
+    }
+    cursor = base + size;
+  }
+  if (patched > 0) {
+    _MESSAGE("%s: material patch ps=t%u resource=0x%llX -> 0x%llX in %u location(s)", kPluginName,
+             slot, static_cast<unsigned long long>(original),
+             static_cast<unsigned long long>(replacement), patched);
+  }
+  return patched;
+}
+
 void DrainMaterialProbes() {
   MaterialProbeRequest request;
   {
@@ -1033,6 +1102,16 @@ void DrainMaterialProbes() {
     if (g_probeQueue.empty()) return;
     request = g_probeQueue.front();
     g_probeQueue.erase(g_probeQueue.begin());
+  }
+  if (g_config.materialPatch) {
+    // The replacement for this resource is recorded by ApplyTextureOverride via materialPatchTargets.
+    uintptr_t replacement = 0;
+    {
+      std::lock_guard lock(g_textureMutex);
+      const auto found = g_textureTargets.find(request.resource);
+      if (found != g_textureTargets.end()) replacement = found->second.resource;
+    }
+    if (replacement != 0) PatchMaterialRecords(request.slot, request.resource, replacement);
   }
   RunMaterialProbe(request);
 }
@@ -2251,6 +2330,9 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
     const auto found = g_textureTargets.find(original);
     if (found == g_textureTargets.end() || found->second.resource != arm.resource) {
       g_textureTargets[original] = arm;
+      // Material level: re-point the engine's own view objects at the replacement, so every later
+      // SRV it builds from them already uses the mod's texture.
+      PatchEngineMaterialViews(original, arm.resource);
     }
   }
   if (haveOriginal && arm.shaderRegister == 3) {

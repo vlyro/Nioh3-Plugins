@@ -192,3 +192,20 @@ cube = 0
 ```text
 cmake --build build --config Release --target Nioh3ModLoader
 ```
+
+## 代码结构
+
+```text
+main.cpp                       导出 DLL 入口
+src\mod_loader.cpp             包扫描 / 构建 / 重载检测 / 绘制期几何替换
+src	exture	exture_write.cpp  贴图写入：读回替换图、整条 mip 链写入、BC1<->BC4 重编码
+src	exture	exture_override.cpp 绘制期的贴图覆盖应用（SRV 替换回调）
+src\geometry\                  几何签名
+src\gpu_readback.cpp           从 GPU 读回贴图
+core\src\config.cpp            ini 解析
+core\src\descriptor_probe.cpp  根签名 / 描述符表定位
+core\src	exture\              D3D12 贴图钩子、上传缓存、内容散列、BC 转换
+```
+
+`include	exture_write.h` 持有贴图写入这一段共享的状态（目标表、mip 缓存、计数器），
+两个贴图模块和 `mod_loader.cpp` 都通过它访问。

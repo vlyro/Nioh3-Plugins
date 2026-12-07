@@ -898,6 +898,9 @@ std::mutex g_tiledMutex;
 std::unordered_map<uintptr_t, TiledTarget> g_tiledTargets;  // key: the engine's original resource
 std::atomic<uint32_t> g_tiledTargetCount{0};
 std::atomic<uint64_t> g_diagTiledWrites{0};
+std::atomic<uint64_t> g_diagTiledCalls{0};
+std::atomic<uint64_t> g_diagTiledSkipClean{0};
+std::atomic<uint64_t> g_diagTiledSkipThrottle{0};
 std::atomic<uint64_t> g_diagTiledDirty{0};
 std::atomic<uint64_t> g_diagTiledFailures{0};
 
@@ -1959,8 +1962,14 @@ bool EnsureTiledWrite(uintptr_t original, const TextureOverrideArm& arm,
     target->ready = true;
   }
   const uint64_t now = GetTickCount64();
+  g_diagTiledCalls.fetch_add(1, std::memory_order_relaxed);
   if (target->writes > 0 &&
       (!target->dirty.load(std::memory_order_relaxed) || now < target->nextWrite)) {
+    if (!target->dirty.load(std::memory_order_relaxed)) {
+      g_diagTiledSkipClean.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      g_diagTiledSkipThrottle.fetch_add(1, std::memory_order_relaxed);
+    }
     return true;  // our pixels are the most recent write
   }
   std::string writeError;
@@ -2060,6 +2069,13 @@ void PollMods(bool force) {
            static_cast<unsigned long long>(g_diagTextureWrites.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagTextureCopies.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagTextureViews.load(std::memory_order_relaxed)));
+  _MESSAGE("%s: tile write calls=%llu wrote=%llu skipClean=%llu skipThrottle=%llu dirtyMarks=%llu",
+           kPluginName,
+           static_cast<unsigned long long>(g_diagTiledCalls.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagTiledWrites.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagTiledSkipClean.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagTiledSkipThrottle.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagTiledDirty.load(std::memory_order_relaxed)));
   // Which written texture is still being streamed by the engine: the dirty count only ever grows
   // while it uploads, so a target whose writes stop but whose dirty count is far above the number of
   // writes is the one that "sometimes looks original".

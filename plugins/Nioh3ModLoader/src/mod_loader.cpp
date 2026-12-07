@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "config.h"
+#include "texture_subresource.h"
 #include "d3d12_texture.h"
 #include "geometry_signature.h"
 #include "ktgl_views.h"
@@ -1615,7 +1616,8 @@ bool ReadMipsInto(ID3D12Resource* resource, uint32_t mipCount, uint32_t layerCou
       sub.layer = layer;
       sub.level = level;
       uint64_t bytes = 0;
-      device->GetCopyableFootprints(&desc, level + layer * levels, 1, 0, &sub.footprint, &sub.rows,
+      device->GetCopyableFootprints(&desc, TextureSubresourceIndex(level, layer, levels), 1, 0,
+                                    &sub.footprint, &sub.rows,
                                     &sub.rowSize, &bytes);
       if (bytes == 0 || sub.rows == 0 || sub.rowSize == 0) {
         error = "mip level has no copyable footprint";
@@ -1663,7 +1665,7 @@ bool ReadMipsInto(ID3D12Resource* resource, uint32_t mipCount, uint32_t layerCou
     D3D12_TEXTURE_COPY_LOCATION origin{};
     origin.pResource = resource;
     origin.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    origin.SubresourceIndex = sub.level + sub.layer * levels;
+    origin.SubresourceIndex = TextureSubresourceIndex(sub.level, sub.layer, levels);
     list.value->CopyTextureRegion(&destination, 0, 0, 0, &origin, nullptr);
   }
   Transition(list.value, resource, D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -1862,7 +1864,7 @@ bool WriteMipsFromBuffer(ID3D12Resource* destination, const D3D12_RESOURCE_DESC&
       D3D12_TEXTURE_COPY_LOCATION targetLocation{};
       targetLocation.pResource = destination;
       targetLocation.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-      targetLocation.SubresourceIndex = level + slice * declaredLevels;
+      targetLocation.SubresourceIndex = TextureSubresourceIndex(level, slice, declaredLevels);
       D3D12_TEXTURE_COPY_LOCATION sourceLocation{};
       sourceLocation.pResource = upload.value;
       sourceLocation.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;

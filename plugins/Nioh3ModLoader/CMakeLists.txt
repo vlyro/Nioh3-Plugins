@@ -1,7 +1,7 @@
 get_filename_component(PROJECT_NAME ${CMAKE_CURRENT_SOURCE_DIR} NAME)
 project(${PROJECT_NAME})
 
-file(GLOB CORE_SOURCES CONFIGURE_DEPENDS
+file(GLOB_RECURSE CORE_SOURCES CONFIGURE_DEPENDS
     "core/src/*.cpp"
     "core/include/*.h"
 )

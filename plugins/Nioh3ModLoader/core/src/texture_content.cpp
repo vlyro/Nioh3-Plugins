@@ -1702,6 +1702,25 @@ struct RecordedView {
 RecordedView g_recordedViews[kMaxRecordedViews];
 std::atomic<uint32_t> g_recordedViewCount{0};
 
+// descriptor handle -> the engine view it was built from, so the mod can re-point exactly the slot it
+// is overriding instead of every view that happens to reference the same texture.
+constexpr uint32_t kMaxRecordedDescriptors = 4096;
+struct RecordedDescriptor {
+  uintptr_t descriptor = 0;
+  uintptr_t view = 0;
+};
+RecordedDescriptor g_recordedDescriptors[kMaxRecordedDescriptors];
+std::atomic<uint32_t> g_recordedDescriptorCount{0};
+
+void RecordDescriptorView(uintptr_t destination, uintptr_t view) {
+  if (destination == 0 || view == 0) return;
+  const uint32_t count = g_recordedDescriptorCount.load(std::memory_order_relaxed);
+  if (count >= kMaxRecordedDescriptors) return;
+  g_recordedDescriptors[count].descriptor = destination;
+  g_recordedDescriptors[count].view = view;
+  g_recordedDescriptorCount.store(count + 1, std::memory_order_release);
+}
+
 void RecordEngineView(uintptr_t view, uintptr_t resource) {
   if (view == 0 || resource == 0) return;
   const uint32_t count = g_recordedViewCount.load(std::memory_order_relaxed);
@@ -1730,6 +1749,7 @@ int64_t HookEngineCreateShaderResourceView(uintptr_t destination, uintptr_t view
         destination, resource,
         reinterpret_cast<const D3D12_SHADER_RESOURCE_VIEW_DESC*>(view + 0x50));
     RecordEngineView(view, resource);
+    RecordDescriptorView(destination, view);
     if (g_config.srvStackLog) {
       static std::atomic<uint64_t> viewLog{0};
       if (viewLog.fetch_add(1, std::memory_order_relaxed) < 40) {
@@ -1792,6 +1812,33 @@ uint32_t PatchRecordedViews(uintptr_t original, uintptr_t replacement) {
 
 uint32_t PatchEngineMaterialViews(uintptr_t original, uintptr_t replacement) {
   return PatchRecordedViews(original, replacement);
+}
+
+// Re-points the one engine view that built the descriptor being overridden. Precise: no other object
+// that shares the texture is touched.
+uint32_t PatchEngineDescriptorView(uintptr_t descriptor, uintptr_t original, uintptr_t replacement) {
+  if (!g_config.materialViewPatch || descriptor == 0 || original == 0 || replacement == 0) return 0;
+  const uint32_t count = g_recordedDescriptorCount.load(std::memory_order_acquire);
+  uint32_t patched = 0;
+  for (uint32_t i = 0; i < count && patched < 8; ++i) {
+    RecordedDescriptor& record = g_recordedDescriptors[i];
+    if (record.descriptor != descriptor || record.view == 0) continue;
+    if (!WritableSlot(record.view + 0x08)) continue;
+    uintptr_t current = 0;
+    std::memcpy(&current, reinterpret_cast<const void*>(record.view + 0x08), sizeof(current));
+    if (current != original) continue;
+    const uintptr_t value = replacement;
+    std::memcpy(reinterpret_cast<void*>(record.view + 0x08), &value, sizeof(value));
+    ++patched;
+    if (patched <= 4) {
+      _MESSAGE("%s: material view patched for dst=0x%llX view=0x%llX 0x%llX -> 0x%llX", kPluginName,
+               static_cast<unsigned long long>(descriptor),
+               static_cast<unsigned long long>(record.view),
+               static_cast<unsigned long long>(original),
+               static_cast<unsigned long long>(replacement));
+    }
+  }
+  return patched;
 }
 
 void InstallEngineViewHooks() {

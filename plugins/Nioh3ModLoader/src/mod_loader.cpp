@@ -2330,9 +2330,9 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
     const auto found = g_textureTargets.find(original);
     if (found == g_textureTargets.end() || found->second.resource != arm.resource) {
       g_textureTargets[original] = arm;
-      // Material level: re-point the engine's own view objects at the replacement, so every later
-      // SRV it builds from them already uses the mod's texture.
-      PatchEngineMaterialViews(original, arm.resource);
+      // Material level: re-point the engine's own view object for this descriptor at the replacement,
+      // so every later SRV it builds from that view already uses the mod's texture.
+      PatchEngineDescriptorView(descriptor, original, arm.resource);
     }
   }
   if (haveOriginal && arm.shaderRegister == 3) {

@@ -17,6 +17,10 @@ void InstallTextureContentAtDeviceCreation();
 // `replacement`, so the engine builds its SRVs from the mod's texture from now on.
 // Returns the number of views patched.
 uint32_t PatchEngineMaterialViews(uintptr_t original, uintptr_t replacement);
+
+// Same, but only for the engine view that produced `descriptor`.
+uint32_t PatchEngineDescriptorView(uintptr_t descriptor, uintptr_t original,
+                                   uintptr_t replacement);
 void InstallResourceConstructorHooks(ID3D12Device* device);
 bool D3D12DeviceHookLive();
 void RetryDeviceHook();

@@ -104,16 +104,36 @@ ApplyGeometry=1
 ApplyTextures=1
 ```
 
-### 贴图：引擎自己的写入会让拷贝过期
+### 贴图：写进引擎自己的资源，让引擎自己建 SRV
 
-能原地拷贝的贴图（格式/尺寸/mips/array 完全一致）会被写进引擎自己的资源。游戏是按 64KB
-tile 流式上传的，重载时我们的拷贝往往早于流式上传完成，剩下的 tile 会把 mod 像素覆盖回原图。
-所以每个已拷贝资源都记录“引擎写了多少次”，写入次数一变就重拷：
+贴图不走“每帧改写描述符”，也不需要改引擎的材质结构。运行时对每个 `ps-tN` 槽位做三件事：
 
-- 引擎的写入由 `CopyTextureRegion` / `CopyResource` 钩子报告，mod 自己的拷贝不计入；
-- 同一个资源 400ms 内最多重拷一次，避免流式上传期间每帧一次 GPU 拷贝；
-- 重载后原始贴图属性若和导出时不同，会退回到每帧 SRV 改写（日志
-  `original differs from export ... using SRV override`）。
+1. **swizzled（64KB tile）资源**：把 mod 的**整条 mip 链**读回 CPU，再用
+   `CopyTextureRegion` 逐级写进引擎自己的资源；数组贴图按
+   `子资源 = mip + slice * mipLevels` 写满**每一个 slice**（`TextureSubresourceIndex`，有单元测试）。
+   只写 mip0 会让远景用原图，只写 slice 0 会让部分部位是原图，两者都已修掉。
+2. **线性资源**：原地纹理→纹理拷贝。
+3. **格式/形状与导出不一致的槽位**：不写（写进去只会花屏），也不改写描述符，按槽位计数
+   `texture slots left to the engine (format/shape mismatch)` 报告——这个数大于 0 就说明该槽位
+   的导出格式和运行时要求不同，属于导出内容问题，不是插件没做事。
+
+引擎会流式重传贴图，所以每个已写入资源都记录“引擎写了多少次”，次数一变就重写整链（16ms 节流）。
+实测稳态：约 99.8% 的绘制发现“我们的像素还在”直接跳过，引擎每批 tile 上传后补写一次即收敛。
+
+描述符本身留给引擎：`TextureSrvSubstitute=1`（默认开）时插件只在引擎创建 SRV 的那一刻把资源换成
+mod 的替换贴图（`srv substituted 0x原 -> 0x替换`），因此没有“插件和引擎同时写同一个描述符”的竞争，
+这也是闪烁的来源被去掉的原因。
+
+诊断开关（平时保持默认 0）：
+
+```ini
+SrvStackLog=1        ; 记录每次 SRV 创建的资源/格式/调用栈、engine view 结构、替换次数
+MaterialProbe=1      ; 只读扫描：内存里哪些位置持有某张引擎贴图指针（结构分析用）
+MaterialViewPatch=1  ; 实验：改写引擎 view 对象里的资源指针（实测 view 是临时对象，无效）
+MaterialPatch=1      ; 实验：按资源指针扫描并改写内存（危险，默认 0）
+TextureVerifyLog=1   ; 读回校验（swizzled 资源的读回未定义，仅参考）
+```
+
 
 ## 导出包格式
 

@@ -2024,8 +2024,10 @@ bool EnsureTiledWrite(uintptr_t original, const TextureOverrideArm& arm,
   ++target->writes;
   g_diagTiledWrites.fetch_add(1, std::memory_order_relaxed);
   if (target->writes == 1) {
-    _MESSAGE("%s: texture chain written resource=0x%llX levels=%zu (original mips=%u)",
+    _MESSAGE("%s: texture chain written resource=0x%llX levels=%zu layers=%u slices=%u (original mips=%u)",
              kPluginName, static_cast<unsigned long long>(original), target->mips.size(),
+             target->sourceLayers,
+             std::min<uint32_t>(std::max<uint32_t>(1, desc.DepthOrArraySize), kMaxTextureSlices),
              desc.MipLevels);
   }
   if (target->writes == 20 || target->writes == 100) {

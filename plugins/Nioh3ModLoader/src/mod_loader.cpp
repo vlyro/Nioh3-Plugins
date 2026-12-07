@@ -945,6 +945,15 @@ void ObserveTiledUpload(uintptr_t resource, uint32_t subresource) {
 // The engine writes textures in two forms: a texture-to-texture copy and a placed-footprint copy
 // from a buffer. Both are engine writes, so both stale a copy the mod made and both invalidate the
 // tiles it wrote.
+bool BlockEngineUploadIntoModTexture(uintptr_t destination) {
+  if (!g_config.textureBlockEngineUploads || destination == 0) return false;
+  if (g_tiledTargetCount.load(std::memory_order_relaxed) == 0) return false;
+  std::lock_guard lock(g_tiledMutex);
+  const auto found = g_tiledTargets.find(destination);
+  // Only after our pixels are in: before that the engine's upload is the only source of data.
+  return found != g_tiledTargets.end() && found->second.writes > 0;
+}
+
 void ObserveTextureUpload(uintptr_t destination, uintptr_t source, uint32_t subresource) {
   if (destination == 0) return;
   ObserveTiledUpload(destination, subresource);
@@ -2082,6 +2091,7 @@ void InitializeModLoader() {
   if (g_config.textureDescriptorFix) SetDescriptorCopyObserver(&ObserveDescriptorCopy);
   // Tile uploads invalidate whatever the mod wrote into a streamed texture.
   SetTiledUploadObserver(&ObserveTiledUpload);
+  SetTiledUploadBlocker(&BlockEngineUploadIntoModTexture);
   ScanMods();
 }
 

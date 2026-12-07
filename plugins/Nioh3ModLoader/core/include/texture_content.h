@@ -53,6 +53,10 @@ void SetDescriptorCopySuppressed(bool suppressed);
 using TiledUploadObserver = void (*)(uintptr_t tiledResource, uint32_t subresource);
 void SetTiledUploadObserver(TiledUploadObserver observer);
 
+// Returns true when an upload into that resource should be dropped (the mod owns its pixels).
+using TiledUploadBlocker = bool (*)(uintptr_t tiledResource);
+void SetTiledUploadBlocker(TiledUploadBlocker blocker);
+
 // Legacy content inventory helpers used by the diagnostic log.
 uint64_t HashTextureContent(const void* data, uint32_t width, uint32_t height, uint32_t format,
                             uint32_t rowPitch);

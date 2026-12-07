@@ -37,6 +37,9 @@ struct Config {
   bool textureSrvSubstitute = true;
   // Opt-in: replace the texture pointers inside the engine's material structures.
   bool materialPatch = false;
+  // Opt-in: drop the engine's streaming uploads into textures the mod already wrote, so nothing can
+  // put the original tiles back.
+  bool textureBlockEngineUploads = false;
   // Material-level: re-point the engine's own texture view objects at the mod's textures.
   bool materialViewPatch = false;
 };

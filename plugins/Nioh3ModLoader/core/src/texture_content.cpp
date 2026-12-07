@@ -77,6 +77,9 @@ FnCopyTiles g_origCopyTiles = nullptr;
 std::atomic<uint64_t> g_copyTilesCalls{0};
 std::atomic<uint32_t> g_copyTilesLog{0};
 TiledUploadObserver g_tiledUploadObserver = nullptr;
+// Asked before an engine upload into a texture the mod has written: returning true drops the
+// upload, so the engine cannot put its own tiles back.
+TiledUploadBlocker g_tiledUploadBlocker = nullptr;
 std::atomic<uint32_t> g_copyResourceEdges{0};
 // Retries are allowed: the first attempts can run before the device is ready, and latching
 // on the first failure disabled the whole feature for the session.
@@ -413,6 +416,18 @@ void HookCapture(void* self, const void* dst, uint32_t dstX, uint32_t dstY, uint
       g_copies.fetch_add(1, std::memory_order_relaxed);
     }
   } catch (...) {
+  }
+  if (g_tiledUploadBlocker != nullptr && g_config.textureBlockEngineUploads && dst != nullptr) {
+    const auto* dstLocation = static_cast<const CopyLocation*>(dst);
+    const auto blockedResource = reinterpret_cast<uintptr_t>(dstLocation->resource);
+    if (blockedResource != 0 && g_tiledUploadBlocker(blockedResource)) {
+      static std::atomic<uint64_t> blockedLog{0};
+      if (blockedLog.fetch_add(1, std::memory_order_relaxed) < 16) {
+        _MESSAGE("%s: blocked engine upload into mod texture resource=0x%llX", kPluginName,
+                 static_cast<unsigned long long>(blockedResource));
+      }
+      return;
+    }
   }
   original(self, dst, dstX, dstY, dstZ, src, box);
 }
@@ -1203,6 +1218,10 @@ void SetDescriptorCopySuppressed(bool suppressed) {
 
 void SetTiledUploadObserver(TiledUploadObserver observer) {
   g_tiledUploadObserver = observer;
+}
+
+void SetTiledUploadBlocker(TiledUploadBlocker blocker) {
+  g_tiledUploadBlocker = blocker;
 }
 
 // Installs the device hook for one already-loaded d3d12 module. Called as soon as the

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <mutex>
 
 #include "d3d12_texture.h"
 #include "texture_upload_cache.h"
@@ -259,13 +260,33 @@ struct GpuReadback::State {
   HANDLE event = nullptr;
   uint64_t fenceValue = 0;
 
+  // One readback at a time. Recursive because a public entry point (ReadTextureOnce) re-enters
+  // private helpers (ReadTiledMip0 / ProbeMip0Tiles) that take the same lock.
+  std::recursive_mutex mutex;
+  // Reused by ReadBuffer, which is the only hot caller (the geometry signature probe reads the
+  // index and the vertex range of every draw it verifies). Creating a READBACK resource per read
+  // put a GPU allocation in the middle of the replay thread; the buffer only ever grows.
+  ID3D12Resource* staging = nullptr;
+  uint64_t stagingCapacity = 0;
+
   ~State() {
     if (event != nullptr) CloseHandle(event);
+    Release(staging);
     Release(fence);
     Release(list);
     Release(allocator);
     Release(queue);
     Release(device);
+  }
+
+  ID3D12Resource* AcquireStaging(uint64_t size, std::string& error) {
+    if (staging != nullptr && stagingCapacity >= size) return staging;
+    Release(staging);
+    stagingCapacity = 0;
+    staging = CreateBuffer(size, error);
+    if (staging == nullptr) return nullptr;
+    stagingCapacity = size;
+    return staging;
   }
 
   ID3D12Resource* CreateBuffer(uint64_t size, std::string& error) {
@@ -317,32 +338,49 @@ struct GpuReadback::State {
 GpuReadback::GpuReadback() = default;
 
 GpuReadback::~GpuReadback() {
-  delete state_;
+  // The state is shared and lives for the process lifetime: a fresh command queue per readback cost
+  // more than every readback it was used for, and tearing D3D12 objects down during DLL/process
+  // shutdown is a crash risk with no upside.
+  state_ = nullptr;
 }
 
 bool GpuReadback::Initialize(std::string& error) {
   error.clear();
   if (state_ != nullptr && state_->device != nullptr) return true;
-  if (state_ == nullptr) state_ = new State;
+  // Everything the plugin reads back goes through one queue, one allocator, one fence and one
+  // event. Creating them per call was the single most expensive part of verifying a draw.
+  static std::mutex initMutex;
+  static State* shared = nullptr;
   auto* device = reinterpret_cast<ID3D12Device*>(D3D12Device());
   if (device == nullptr) return Fail(error, "D3D12 device is not available yet");
-  state_->device = device;
-  state_->device->AddRef();
-
-  D3D12_COMMAND_QUEUE_DESC queueDesc{};
-  queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-  HRESULT result = state_->device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&state_->queue));
-  if (FAILED(result)) return Fail(error, HResultError("CreateCommandQueue", result));
-  result = state_->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
-                                                  IID_PPV_ARGS(&state_->allocator));
-  if (FAILED(result)) return Fail(error, HResultError("CreateCommandAllocator", result));
-  result = state_->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, state_->allocator,
-                                             nullptr, IID_PPV_ARGS(&state_->list));
-  if (FAILED(result)) return Fail(error, HResultError("CreateCommandList", result));
-  result = state_->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&state_->fence));
-  if (FAILED(result)) return Fail(error, HResultError("CreateFence", result));
-  state_->event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-  if (state_->event == nullptr) return Fail(error, "CreateEvent failed");
+  {
+    std::lock_guard lock(initMutex);
+    if (shared == nullptr) {
+      auto state = std::make_unique<State>();
+      state->device = device;
+      state->device->AddRef();
+      D3D12_COMMAND_QUEUE_DESC queueDesc{};
+      queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+      HRESULT result = state->device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&state->queue));
+      if (FAILED(result)) return Fail(error, HResultError("CreateCommandQueue", result));
+      result = state->device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                     IID_PPV_ARGS(&state->allocator));
+      if (FAILED(result)) return Fail(error, HResultError("CreateCommandAllocator", result));
+      result = state->device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                state->allocator, nullptr,
+                                                IID_PPV_ARGS(&state->list));
+      if (FAILED(result)) return Fail(error, HResultError("CreateCommandList", result));
+      result = state->device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&state->fence));
+      if (FAILED(result)) return Fail(error, HResultError("CreateFence", result));
+      state->event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+      if (state->event == nullptr) return Fail(error, "CreateEvent failed");
+      shared = state.release();
+      _MESSAGE("%s: gpu readback - single shared queue/fence ready", kPluginName);
+    } else if (shared->device != device) {
+      return Fail(error, "the D3D12 device changed");
+    }
+  }
+  state_ = shared;
   return true;
 }
 
@@ -363,28 +401,25 @@ bool GpuReadback::ReadBuffer(uintptr_t resourceAddress, uint64_t offset, uint64_
     return Fail(error, "buffer readback range is outside the resource");
   }
 
-  ID3D12Resource* readback = state_->CreateBuffer(size, error);
+  // One readback at a time, on the one shared queue (see Initialize).
+  std::lock_guard lock(state_->mutex);
+  ID3D12Resource* readback = state_->AcquireStaging(size, error);
   if (readback == nullptr) return false;
   Transition(state_->list, resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
   state_->list->CopyBufferRegion(readback, 0, resource, offset, size);
   Transition(state_->list, resource, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
-  if (!state_->Execute(error)) {
-    Release(readback);
-    return false;
-  }
+  if (!state_->Execute(error)) return false;
 
   uint8_t* mapped = nullptr;
   D3D12_RANGE range{0, static_cast<SIZE_T>(size)};
   const HRESULT result = readback->Map(0, &range, reinterpret_cast<void**>(&mapped));
   if (FAILED(result) || mapped == nullptr) {
     error = HResultError("readback Map", result);
-    Release(readback);
     return false;
   }
   data.resize(static_cast<size_t>(size));
   std::memcpy(data.data(), mapped, data.size());
   readback->Unmap(0, nullptr);
-  Release(readback);
   return true;
 }
 
@@ -394,6 +429,8 @@ bool GpuReadback::ReadTiledMip0(uintptr_t resourceAddress, uint32_t width, uint3
   out.clear();
   error.clear();
   if (state_ == nullptr || state_->device == nullptr || resourceAddress == 0) return false;
+  // The queue/allocator/fence are shared, so one readback runs at a time.
+  std::lock_guard lock(state_->mutex);
   // The engine uses D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE (2); the standard flag below is
   // only defined for 64KB_STANDARD_SWIZZLE (3), so for 2 the tiles are copied unchanged. That is
   // still a legal CopyTiles and answers whether the "missing" tiles hold data at all.
@@ -454,6 +491,8 @@ bool GpuReadback::ProbeMip0Tiles(uintptr_t resourceAddress, uint32_t blockBytes,
   error.clear();
   if (state_ == nullptr || state_->device == nullptr || resourceAddress == 0) return false;
   if (blockBytes != 8 && blockBytes != 16) return false;
+  // The queue/allocator/fence are shared, so one readback runs at a time.
+  std::lock_guard lock(state_->mutex);
   auto* resource = reinterpret_cast<ID3D12Resource*>(resourceAddress);
   const D3D12_RESOURCE_DESC desc = resource->GetDesc();
   if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Width == 0 ||
@@ -720,6 +759,8 @@ bool GpuReadback::ReadTextureOnce(uintptr_t resourceAddress, DdsImage& image, st
   if (resource == nullptr || state_ == nullptr || state_->device == nullptr) {
     return Fail(error, "readback is not initialized or the texture is null");
   }
+  // The queue/allocator/fence are shared, so one readback runs at a time.
+  std::lock_guard lock(state_->mutex);
   const D3D12_RESOURCE_DESC desc = resource->GetDesc();
   if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Width > UINT32_MAX ||
       desc.Height == 0 || desc.MipLevels == 0 || desc.DepthOrArraySize == 0) {

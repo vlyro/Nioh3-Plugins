@@ -40,6 +40,13 @@ void SetDescriptorCopyObserver(DescriptorCopyObserver observer);
 // flood the SRV cache with transient plugin handles (and feed them to the copy observer).
 void SetDescriptorCopySuppressed(bool suppressed);
 
+// The plugin's own uploads (DDS upload, mip-chain write, mip readback) are not engine uploads, but
+// the copy hook inspects them as if they were: each one costs an O(asset inventory) lookup plus, for
+// a swizzled source, a snapshot copy. A mip-chain write records slices*mips copies, so a level load
+// spent ~750ms of replay-thread time instrumenting the plugin's own work. Useful side effect: those
+// copies no longer mark their own destination dirty.
+void SetTextureCopySuppressed(bool suppressed);
+
 // The texture inventory: reserved (tiled) textures get their pixels from whatever tiles are mapped,
 // so both a tile upload and a tile remap mean "the mod has to write this texture again".
 using TiledUploadObserver = void (*)(uintptr_t tiledResource, uint32_t subresource);

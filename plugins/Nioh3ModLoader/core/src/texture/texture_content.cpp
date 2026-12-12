@@ -81,6 +81,10 @@ std::atomic<uintptr_t> g_textureSet[kSetSlots];
 std::atomic<uint32_t> g_setBuiltCount{0xFFFFFFFFu};
 std::mutex g_setMutex;
 
+// Set while this thread is recording the plugin's own uploads (see SetTextureCopySuppressed); the
+// copy hooks then go straight to the real implementation.
+thread_local bool g_textureCopySuppressed = false;
+
 struct ContentEntry {
   std::atomic<uintptr_t> resource{0};
   uint64_t hash = 0;
@@ -245,6 +249,10 @@ void HookCapture(void* self, const void* dst, uint32_t dstX, uint32_t dstY, uint
                  const void* src, const void* box) {
   const FnCopyTextureRegion original = g_origCopyTextureRegion;
   if (original == nullptr) return;
+  if (g_textureCopySuppressed) {
+    original(self, dst, dstX, dstY, dstZ, src, box);
+    return;
+  }
 
   try {
     if (dst != nullptr && src != nullptr) {
@@ -413,6 +421,10 @@ void HookCapture(void* self, const void* dst, uint32_t dstX, uint32_t dstY, uint
 void HookCopyResource(void* self, void* dst, void* src) {
   const FnCopyResource original = g_origCopyResource;
   if (original == nullptr) return;
+  if (g_textureCopySuppressed) {
+    original(self, dst, src);
+    return;
+  }
   try {
     const uintptr_t dstResource = reinterpret_cast<uintptr_t>(dst);
     bool inSet = InTextureSet(dstResource);
@@ -437,6 +449,10 @@ void HookCopyBufferRegion(void* self, void* dst, uint64_t dstOffset, void* src, 
                           uint64_t bytes) {
   const FnCopyBufferRegion original = g_origCopyBufferRegion;
   if (original == nullptr) return;
+  if (g_textureCopySuppressed) {
+    original(self, dst, dstOffset, src, srcOffset, bytes);
+    return;
+  }
   try {
     const uintptr_t dstResource = reinterpret_cast<uintptr_t>(dst);
     if (InTextureSet(dstResource)) {
@@ -1083,6 +1099,10 @@ void SetDescriptorCopyObserver(DescriptorCopyObserver observer) {
 
 void SetDescriptorCopySuppressed(bool suppressed) {
   g_copySuppressed = suppressed;
+}
+
+void SetTextureCopySuppressed(bool suppressed) {
+  g_textureCopySuppressed = suppressed;
 }
 
 void SetTiledUploadObserver(TiledUploadObserver observer) {

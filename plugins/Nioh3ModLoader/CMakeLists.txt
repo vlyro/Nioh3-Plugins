@@ -39,6 +39,9 @@ if(MSVC)
     string(REGEX REPLACE "/EHsc" "" CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE}")
     string(REGEX REPLACE "/EHsc" "" CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG}")
     target_compile_options(${PROJECT_NAME} PRIVATE /EHa)
+    # The plugin is post-mortemed from Nioh3ModLoader_diagnostics.log, which records module-relative
+    # addresses and nothing else, so a symbol map is the only way to name a faulting frame.
+    target_link_options(${PROJECT_NAME} PRIVATE /MAP)
 endif()
 
 target_compile_features(${PROJECT_NAME} PUBLIC cxx_std_23)

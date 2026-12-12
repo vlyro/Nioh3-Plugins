@@ -104,22 +104,12 @@ bool CopyReplacementIntoOriginal(ID3D12Resource* destination, ID3D12Resource* so
     error = "device or resource missing";
     return false;
   }
-  if (!EnsureUploadQueue(device, error)) return false;
-  ComPtr<ID3D12CommandAllocator> allocator;
-  if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
-                                            IID_PPV_ARGS(&allocator.value)))) {
-    error = "CreateCommandAllocator failed";
-    return false;
-  }
-  ComPtr<ID3D12GraphicsCommandList> list;
-  if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.value, nullptr,
-                                       IID_PPV_ARGS(&list.value)))) {
-    error = "CreateCommandList failed";
-    return false;
-  }
-  Transition(list.value, source, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+  UploadSession session(error);
+  if (!session.ok()) return false;
+  auto* list = session.list();
+  Transition(list, source, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
              D3D12_RESOURCE_STATE_COPY_SOURCE);
-  Transition(list.value, destination, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+  Transition(list, destination, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
              D3D12_RESOURCE_STATE_COPY_DEST);
   for (uint32_t layer = 0; layer < desc.DepthOrArraySize; ++layer) {
     for (uint32_t mip = 0; mip < desc.MipLevels; ++mip) {
@@ -131,14 +121,14 @@ bool CopyReplacementIntoOriginal(ID3D12Resource* destination, ID3D12Resource* so
       src.pResource = source;
       src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
       src.SubresourceIndex = dst.SubresourceIndex;
-      list.value->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+      list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
     }
   }
-  Transition(list.value, destination, D3D12_RESOURCE_STATE_COPY_DEST,
+  Transition(list, destination, D3D12_RESOURCE_STATE_COPY_DEST,
              D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
-  Transition(list.value, source, D3D12_RESOURCE_STATE_COPY_SOURCE,
+  Transition(list, source, D3D12_RESOURCE_STATE_COPY_SOURCE,
              D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
-  return SubmitAndWait(device, list.value, "in-place copy", error);
+  return session.Submit("in-place copy", error);
 }
 
 // Reads the first `mipCount` mip levels of layer 0 into CPU memory, one MipData per level, each
@@ -181,9 +171,26 @@ bool ReadMipsInto(ID3D12Resource* resource, uint32_t mipCount, uint32_t layerCou
         error = "mip level has no copyable footprint";
         return false;
       }
+      // The row fill below writes `RowPitch * rows` bytes for this subresource, so that is what the
+      // slot has to be. D3D12 sizes TotalBytes for the last row only ((rows-1)*RowPitch + last row's
+      // data), so every multi-row subresource is short by up to RowPitch - rowBytes - allocating
+      // from it is what overran the readback buffer (read AV in the row fill). Sizing by the larger
+      // of the two makes that impossible.
+      const uint64_t needed =
+          static_cast<uint64_t>(sub.footprint.Footprint.RowPitch) * sub.rows;
+      const uint64_t slotBytes = std::max<uint64_t>(bytes, needed);
+      if (needed > bytes) {
+        // Expected D3D12 behaviour, not a fault: report it once per session (the first case is
+        // enough to show the guard is active) instead of once per subresource.
+        static std::atomic<bool> shortfallReported{false};
+        if (!shortfallReported.exchange(true, std::memory_order_relaxed)) {
+          _MESSAGE("%s: readback slots sized by RowPitch*rows (D3D12 reports %llu bytes less than that for this subresource's last row)",
+                   kPluginName, static_cast<unsigned long long>(needed - bytes));
+        }
+      }
       sub.offset = totalBytes;
-      sub.bytes = bytes;
-      totalBytes += bytes;
+      sub.bytes = slotBytes;
+      totalBytes += slotBytes;
       subs.push_back(sub);
     }
   }
@@ -191,7 +198,8 @@ bool ReadMipsInto(ID3D12Resource* resource, uint32_t mipCount, uint32_t layerCou
     error = "mip chain is too large to read back";
     return false;
   }
-  if (!EnsureUploadQueue(device, error)) return false;
+  UploadSession session(error);
+  if (!session.ok()) return false;
   ComPtr<ID3D12Resource> readback;
   if (FAILED(CreateBuffer(device, D3D12_HEAP_TYPE_READBACK, totalBytes,
                           D3D12_RESOURCE_STATE_COPY_DEST, readback)) ||
@@ -199,19 +207,8 @@ bool ReadMipsInto(ID3D12Resource* resource, uint32_t mipCount, uint32_t layerCou
     error = "CreateCommittedResource(readback) failed";
     return false;
   }
-  ComPtr<ID3D12CommandAllocator> allocator;
-  if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
-                                            IID_PPV_ARGS(&allocator.value)))) {
-    error = "CreateCommandAllocator failed";
-    return false;
-  }
-  ComPtr<ID3D12GraphicsCommandList> list;
-  if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.value, nullptr,
-                                       IID_PPV_ARGS(&list.value)))) {
-    error = "CreateCommandList failed";
-    return false;
-  }
-  Transition(list.value, resource, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+  auto* list = session.list();
+  Transition(list, resource, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
              D3D12_RESOURCE_STATE_COPY_SOURCE);
   for (const Sub& sub : subs) {
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT placed = sub.footprint;
@@ -224,39 +221,11 @@ bool ReadMipsInto(ID3D12Resource* resource, uint32_t mipCount, uint32_t layerCou
     origin.pResource = resource;
     origin.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     origin.SubresourceIndex = TextureSubresourceIndex(sub.level, sub.layer, levels);
-    list.value->CopyTextureRegion(&destination, 0, 0, 0, &origin, nullptr);
+    list->CopyTextureRegion(&destination, 0, 0, 0, &origin, nullptr);
   }
-  Transition(list.value, resource, D3D12_RESOURCE_STATE_COPY_SOURCE,
+  Transition(list, resource, D3D12_RESOURCE_STATE_COPY_SOURCE,
              D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
-  if (FAILED(list.value->Close())) {
-    error = "command list Close failed";
-    return false;
-  }
-  ID3D12CommandList* lists[] = {list.value};
-  g_uploadQueue->ExecuteCommandLists(1, lists);
-  ComPtr<ID3D12Fence> fence;
-  if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence.value)))) {
-    error = "CreateFence failed";
-    return false;
-  }
-  HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-  if (event == nullptr) {
-    error = "CreateEvent failed";
-    return false;
-  }
-  bool completed = false;
-  if (SUCCEEDED(g_uploadQueue->Signal(fence.value, 1))) {
-    if (fence.value->GetCompletedValue() >= 1) {
-      completed = true;
-    } else if (SUCCEEDED(fence.value->SetEventOnCompletion(1, event))) {
-      completed = WaitForSingleObject(event, 10000) == WAIT_OBJECT_0;
-    }
-  }
-  CloseHandle(event);
-  if (!completed) {
-    error = "GPU readback wait timed out";
-    return false;
-  }
+  if (!session.Submit("mip readback", error)) return false;
   uint8_t* mapped = nullptr;
   D3D12_RANGE range{0, static_cast<SIZE_T>(totalBytes)};
   if (FAILED(readback.value->Map(0, &range, reinterpret_cast<void**>(&mapped))) ||
@@ -297,12 +266,15 @@ bool WriteMipsFromBuffer(ID3D12Resource* destination, const D3D12_RESOURCE_DESC&
     error = "device or resource missing";
     return false;
   }
-  const uint32_t sourceLevels = target.sourceLevels;
-  const uint32_t sourceLayers = std::max<uint32_t>(1, target.sourceLayers);
-  if (sourceLevels == 0 || target.mips.size() < static_cast<size_t>(sourceLevels) * sourceLayers) {
+  const uint32_t sourceLevels = target.chain != nullptr ? target.chain->levels : 0;
+  const uint32_t sourceLayers =
+      target.chain != nullptr ? std::max<uint32_t>(1, target.chain->layers) : 1;
+  if (target.chain == nullptr || sourceLevels == 0 ||
+      target.chain->mips.size() < static_cast<size_t>(sourceLevels) * sourceLayers) {
     error = "replacement mips are not loaded";
     return false;
   }
+  const std::vector<MipData>& source = target.chain->mips;
   const uint32_t declaredLevels = std::max<uint32_t>(1, desc.MipLevels);
   const uint32_t levels = std::min<uint32_t>(sourceLevels, declaredLevels);
   if (declaredLevels > levels) {
@@ -333,7 +305,7 @@ bool WriteMipsFromBuffer(ID3D12Resource* destination, const D3D12_RESOURCE_DESC&
       uint64_t bytes = 0;
       device->GetCopyableFootprints(&desc, level, 1, 0, &region.footprint, &region.rows,
                                     &region.rowSize, &bytes);
-      const MipData& mip = target.mips[static_cast<size_t>(layer) * sourceLevels + level];
+      const MipData& mip = source[static_cast<size_t>(layer) * sourceLevels + level];
       if (bytes == 0 || region.rows == 0 || region.rowSize == 0) {
         error = "mip level has no copyable footprint";
         return false;
@@ -355,24 +327,20 @@ bool WriteMipsFromBuffer(ID3D12Resource* destination, const D3D12_RESOURCE_DESC&
     error = "mip chain is empty";
     return false;
   }
-  if (!EnsureUploadQueue(device, error)) return false;
-  ComPtr<ID3D12Resource> upload;
-  if (FAILED(CreateBuffer(device, D3D12_HEAP_TYPE_UPLOAD, totalBytes,
-                          D3D12_RESOURCE_STATE_GENERIC_READ, upload)) ||
-      upload.value == nullptr) {
-    error = "CreateCommittedResource(upload) failed";
-    return false;
-  }
+  UploadSession session(error);
+  if (!session.ok()) return false;
+  ID3D12Resource* upload = session.Staging(totalBytes, error);
+  if (upload == nullptr) return false;
   void* mapped = nullptr;
   D3D12_RANGE noRead{0, 0};
-  if (FAILED(upload.value->Map(0, &noRead, &mapped)) || mapped == nullptr) {
+  if (FAILED(upload->Map(0, &noRead, &mapped)) || mapped == nullptr) {
     error = "upload Map failed";
     return false;
   }
   for (uint32_t layer = 0; layer < sourceLayers; ++layer) {
     for (uint32_t level = 0; level < levels; ++level) {
       const Region& region = regions[static_cast<size_t>(layer) * levels + level];
-      const MipData& mip = target.mips[static_cast<size_t>(layer) * sourceLevels + level];
+      const MipData& mip = source[static_cast<size_t>(layer) * sourceLevels + level];
       const uint32_t destinationPitch = region.footprint.Footprint.RowPitch;
       auto* destinationBytes = static_cast<uint8_t*>(mapped) + region.offset;
       for (uint32_t row = 0; row < region.rows; ++row) {
@@ -382,20 +350,9 @@ bool WriteMipsFromBuffer(ID3D12Resource* destination, const D3D12_RESOURCE_DESC&
       }
     }
   }
-  upload.value->Unmap(0, nullptr);
-  ComPtr<ID3D12CommandAllocator> allocator;
-  if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
-                                            IID_PPV_ARGS(&allocator.value)))) {
-    error = "CreateCommandAllocator failed";
-    return false;
-  }
-  ComPtr<ID3D12GraphicsCommandList> list;
-  if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.value, nullptr,
-                                       IID_PPV_ARGS(&list.value)))) {
-    error = "CreateCommandList failed";
-    return false;
-  }
-  Transition(list.value, destination, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+  upload->Unmap(0, nullptr);
+  auto* list = session.list();
+  Transition(list, destination, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
              D3D12_RESOURCE_STATE_COPY_DEST);
   // Array textures hold one image per slice; only slice 0 used to be written (the weapon's t17 and
   // t18 are 9 and 12 slice arrays), so every other slice kept the engine's pixels, which is what
@@ -411,15 +368,15 @@ bool WriteMipsFromBuffer(ID3D12Resource* destination, const D3D12_RESOURCE_DESC&
       targetLocation.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
       targetLocation.SubresourceIndex = TextureSubresourceIndex(level, slice, declaredLevels);
       D3D12_TEXTURE_COPY_LOCATION sourceLocation{};
-      sourceLocation.pResource = upload.value;
+      sourceLocation.pResource = upload;
       sourceLocation.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
       sourceLocation.PlacedFootprint = placed;
-      list.value->CopyTextureRegion(&targetLocation, 0, 0, 0, &sourceLocation, nullptr);
+      list->CopyTextureRegion(&targetLocation, 0, 0, 0, &sourceLocation, nullptr);
     }
   }
-  Transition(list.value, destination, D3D12_RESOURCE_STATE_COPY_DEST,
+  Transition(list, destination, D3D12_RESOURCE_STATE_COPY_DEST,
              D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
-  return SubmitAndWait(device, list.value, "texture write", error);
+  return session.Submit("texture write", error);
 }
 
 
@@ -463,8 +420,175 @@ void AdaptMipFormat(std::vector<MipData>& mips, uint32_t runtimeFormat, uint32_t
   }
 }
 
+// --- replacement mip chain cache -------------------------------------------
+//
+// Two layers, because the readback and the format adaptation have different keys:
+//
+//   raw     keyed by (resource, effective mip count, layers)  - one GPU readback per texture
+//   adapted keyed by the raw key + the destination format     - CPU-only block re-encoding
+//
+// The effective shape is resolved from the resource itself, so a prime done with the DDS's own mip
+// count and a lookup done with the destination's mip count hit the same entry. That is what lets
+// the worker read the chain back at upload time and keeps the replay thread off the GPU entirely.
+
+namespace {
+
+struct MipChainKey {
+  uintptr_t replacement = 0;
+  uint32_t levels = 0;
+  uint32_t layers = 0;
+  uint32_t runtimeFormat = 0;  // 0 = the raw chain
+};
+
+struct MipChainKeyHash {
+  size_t operator()(const MipChainKey& key) const {
+    uint64_t value = key.replacement;
+    value ^= static_cast<uint64_t>(key.levels) * 0x9E3779B97F4A7C15ull;
+    value ^= static_cast<uint64_t>(key.layers) * 0xC2B2AE3D27D4EB4Full;
+    value ^= static_cast<uint64_t>(key.runtimeFormat) * 0x165667B19E3779F9ull;
+    value ^= value >> 33;
+    value *= 0xFF51AFD7ED558CCDull;
+    value ^= value >> 33;
+    return static_cast<size_t>(value);
+  }
+};
+
+struct MipChainKeyEqual {
+  bool operator()(const MipChainKey& a, const MipChainKey& b) const {
+    return a.replacement == b.replacement && a.levels == b.levels && a.layers == b.layers &&
+           a.runtimeFormat == b.runtimeFormat;
+  }
+};
+
+std::mutex g_mipChainMutex;
+std::unordered_map<MipChainKey, MipChainPtr, MipChainKeyHash, MipChainKeyEqual> g_mipChains;
+// Each entry holds a full chain (a 2K BC7 texture is ~2.8MB of CPU memory), so the cache is capped
+// rather than kept for the whole session.
+constexpr size_t kMaxCachedMipChains = 96;
+
+// The shape ReadMipsInto will actually produce, which is what both keys must use.
+bool ResolveChainShape(uintptr_t replacement, uint32_t requestedLevels, uint32_t requestedLayers,
+                       uint32_t& levels, uint32_t& layers) {
+  auto* resource = reinterpret_cast<ID3D12Resource*>(replacement);
+  if (resource == nullptr) return false;
+  const D3D12_RESOURCE_DESC desc = resource->GetDesc();
+  if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) return false;
+  levels = std::min<uint32_t>(std::max<uint32_t>(1, requestedLevels),
+                              std::max<uint32_t>(1, desc.MipLevels));
+  layers = std::min<uint32_t>(std::max<uint32_t>(1, requestedLayers),
+                              std::min<uint32_t>(std::max<uint32_t>(1, desc.DepthOrArraySize),
+                                                 kMaxTextureSlices));
+  return levels != 0 && layers != 0;
+}
+
+MipChainPtr LookupChain(const MipChainKey& key) {
+  std::lock_guard lock(g_mipChainMutex);
+  const auto found = g_mipChains.find(key);
+  return found != g_mipChains.end() ? found->second : MipChainPtr();
+}
+
+void StoreChain(const MipChainKey& key, const MipChainPtr& chain) {
+  std::lock_guard lock(g_mipChainMutex);
+  if (g_mipChains.find(key) != g_mipChains.end()) return;
+  // Drop the oldest generation wholesale when full: chains are cheap to re-read compared with
+  // letting the plugin hold every texture it has ever seen.
+  if (g_mipChains.size() >= kMaxCachedMipChains) g_mipChains.clear();
+  g_mipChains.emplace(key, chain);
+}
+
+// Reads the raw chain, using the cache. Returns null on failure.
+MipChainPtr AcquireRawChain(uintptr_t replacement, uint32_t levels, uint32_t layers,
+                            std::string& error) {
+  const MipChainKey key{replacement, levels, layers, 0};
+  if (MipChainPtr cached = LookupChain(key)) return cached;
+  // Read outside the lock: this is a GPU round trip with a fence wait.
+  auto chain = std::make_shared<MipChain>();
+  if (!ReadMipsInto(reinterpret_cast<ID3D12Resource*>(replacement), levels, layers, chain->mips,
+                    error)) {
+    return nullptr;
+  }
+  chain->layers = layers;
+  chain->levels = static_cast<uint32_t>(chain->mips.size()) / chain->layers;
+  if (chain->levels == 0) {
+    error = "replacement read returned no mip levels";
+    return nullptr;
+  }
+  MipChainPtr stored = chain;
+  StoreChain(key, stored);
+  // Another thread may have won the race; prefer the alpha-named one for consistency.
+  if (MipChainPtr cached = LookupChain(key)) return cached;
+  return stored;
+}
+
+}  // namespace
+
+bool PrimeMipChain(uintptr_t replacement, uint32_t mipLevels, uint32_t layerCount,
+                   std::string& error) {
+  if (replacement == 0) {
+    error = "no replacement resource";
+    return false;
+  }
+  uint32_t levels = 0;
+  uint32_t layers = 0;
+  if (!ResolveChainShape(replacement, mipLevels, layerCount, levels, layers)) {
+    error = "replacement resource shape is not a 2D texture";
+    return false;
+  }
+  return AcquireRawChain(replacement, levels, layers, error) != nullptr;
+}
+
+bool AcquireMipChain(uintptr_t replacement, uint32_t mipLevels, uint32_t layerCount,
+                     uint32_t runtimeFormat, uint32_t exportFormat, MipChainPtr& out,
+                     std::string& error) {
+  out.reset();
+  if (replacement == 0) {
+    error = "no replacement resource";
+    return false;
+  }
+  uint32_t levels = 0;
+  uint32_t layers = 0;
+  if (!ResolveChainShape(replacement, mipLevels, layerCount, levels, layers)) {
+    error = "replacement resource shape is not a 2D texture";
+    return false;
+  }
+  const MipChainKey adaptedKey{replacement, levels, layers, runtimeFormat};
+  if (MipChainPtr cached = LookupChain(adaptedKey)) {
+    out = cached;
+    return true;
+  }
+  MipChainPtr raw = AcquireRawChain(replacement, levels, layers, error);
+  if (raw == nullptr) return false;
+  if (!CanAdaptFormat(runtimeFormat, exportFormat)) {
+    out = raw;
+    return true;
+  }
+  // Pure CPU work: re-encode the blocks for a slot whose runtime format differs from the export.
+  auto adapted = std::make_shared<MipChain>(*raw);
+  AdaptMipFormat(adapted->mips, runtimeFormat, exportFormat);
+  MipChainPtr stored = adapted;
+  StoreChain(adaptedKey, stored);
+  static std::atomic<uint64_t> adaptLog{0};
+  if (adaptLog.fetch_add(1, std::memory_order_relaxed) < 8) {
+    _MESSAGE("%s: texture format adapted %u -> %u for resource=0x%llX", kPluginName, exportFormat,
+             runtimeFormat, static_cast<unsigned long long>(replacement));
+  }
+  out = stored;
+  return true;
+}
+
 bool EnsureTiledWrite(uintptr_t original, const TextureOverrideArm& arm,
                       const D3D12_RESOURCE_DESC& desc, std::string& error) {
+  // The cheap case is a tracked, already-written, clean target: it must stay a couple of atomic
+  // loads. Only the paths that can block are timed, so the five-second line can attribute frame
+  // cost to this function instead of leaving it to guesswork.
+  const uint64_t entered = NowMicros();
+  struct Timer {
+    uint64_t started = 0;
+    std::atomic<uint64_t>* total = nullptr;
+    ~Timer() {
+      if (total != nullptr) total->fetch_add(NowMicros() - started, std::memory_order_relaxed);
+    }
+  } timer{entered, &g_diagTiledWriteUs};
   if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Width == 0 ||
       desc.Height == 0) {
     error = "original is not a 2D texture";
@@ -473,15 +597,26 @@ bool EnsureTiledWrite(uintptr_t original, const TextureOverrideArm& arm,
   // Only the replay thread inserts entries, so a pointer taken here stays valid; the GPU work below
   // must not run under the lock or the upload hook would stall behind a fence wait.
   TiledTarget* target = nullptr;
+  const uint32_t generation = g_tiledGeneration.load(std::memory_order_acquire);
   {
     std::lock_guard lock(g_tiledMutex);
+    // A rescan bumps the generation instead of clearing the table (see ScanMods); resetting the
+    // entry here is what actually invalidates it, and it happens on the thread that uses it.
+    if (g_tiledTargets.size() > 512) {
+      g_tiledTargets.clear();
+      g_tiledTargetCount.store(0, std::memory_order_release);
+    }
     const bool fresh = g_tiledTargets.find(original) == g_tiledTargets.end();
     target = &g_tiledTargets[original];
-    target->blockBytes = CompressedBlockBytes(static_cast<uint32_t>(desc.Format));
     if (fresh) {
+      target->generation = generation;
       g_tiledTargetCount.store(static_cast<uint32_t>(g_tiledTargets.size()),
                                std::memory_order_release);
+    } else if (target->generation != generation) {
+      target->Reset(generation);
     }
+    // After Reset(), which clears it.
+    target->blockBytes = CompressedBlockBytes(static_cast<uint32_t>(desc.Format));
   }
   if (target->failed) {
     error = "previous attempt failed";
@@ -498,38 +633,30 @@ bool EnsureTiledWrite(uintptr_t original, const TextureOverrideArm& arm,
       }
     }
     target->replacement = arm.resource;
-    target->mips.clear();
+    target->chain.reset();
     target->ready = false;
     target->writes = 0;
     target->dirty.store(true, std::memory_order_relaxed);
   }
   if (!target->ready) {
-    // The whole chain, not just mip 0: the engine shows the reduced levels at a distance.
+    // The whole chain, not just mip 0: the engine shows the reduced levels at a distance. Reading it
+    // is cached per replacement resource, so a package rescan (glamour switch, scene change) does not
+    // pay for another GPU readback of every texture.
     const uint32_t readLayers2 = arm.replaceArraySize != 0 ? arm.replaceArraySize : 1;
-    if (!ReadMipsInto(reinterpret_cast<ID3D12Resource*>(arm.resource), desc.MipLevels, readLayers2,
-                      target->mips, error)) {
+    MipChainPtr chain;
+    if (!AcquireMipChain(arm.resource, desc.MipLevels, readLayers2,
+                         static_cast<uint32_t>(desc.Format), arm.replaceFormat, chain, error)) {
       target->failed = true;
       g_diagTiledFailures.fetch_add(1, std::memory_order_relaxed);
       return false;
     }
-    if (CanAdaptFormat(static_cast<uint32_t>(desc.Format), arm.replaceFormat)) {
-      AdaptMipFormat(target->mips, static_cast<uint32_t>(desc.Format), arm.replaceFormat);
-      static std::atomic<uint64_t> adaptLog{0};
-      if (adaptLog.fetch_add(1, std::memory_order_relaxed) < 8) {
-        _MESSAGE("%s: texture format adapted %u -> %u for resource=0x%llX",
-                 kPluginName, arm.replaceFormat, static_cast<uint32_t>(desc.Format),
-                 static_cast<unsigned long long>(original));
-      }
-    }
-    // The chain is layer-major; the writer needs both counts to address it.
-    target->sourceLayers = std::max<uint32_t>(1, readLayers2);
-    target->sourceLevels = static_cast<uint32_t>(target->mips.size()) / target->sourceLayers;
-    if (target->sourceLevels == 0) {
+    if (chain == nullptr || chain->levels == 0) {
       target->failed = true;
       error = "replacement read returned no mip levels";
       g_diagTiledFailures.fetch_add(1, std::memory_order_relaxed);
       return false;
     }
+    target->chain = std::move(chain);
     target->ready = true;
   }
   const uint64_t now = GetTickCount64();
@@ -557,8 +684,8 @@ bool EnsureTiledWrite(uintptr_t original, const TextureOverrideArm& arm,
   g_diagTiledWrites.fetch_add(1, std::memory_order_relaxed);
   if (target->writes == 1) {
     _MESSAGE("%s: texture chain written resource=0x%llX levels=%zu layers=%u slices=%u (original mips=%u)",
-             kPluginName, static_cast<unsigned long long>(original), target->mips.size(),
-             target->sourceLayers,
+             kPluginName, static_cast<unsigned long long>(original), target->chain->mips.size(),
+             target->chain->layers,
              std::min<uint32_t>(std::max<uint32_t>(1, desc.DepthOrArraySize), kMaxTextureSlices),
              desc.MipLevels);
   }

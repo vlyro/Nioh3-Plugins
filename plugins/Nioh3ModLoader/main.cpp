@@ -31,20 +31,26 @@ void ReloadMods() {
 }
 
 void WorkerThread() {
-  try {
-    InitializeSelectionOverlay();
-    bool reloadWasDown = false;
-    bool exportWasDown = false;
-    bool previousWasDown = false;
-    bool nextWasDown = false;
-    bool batchWasDown = false;
-    bool hideWasDown = false;
-    bool copyMatchWasDown = false;
-    constexpr ULONGLONG kHoldDelayMs = 450;
-constexpr ULONGLONG kHoldRepeatMs = 150;
-ULONGLONG previousRepeatAt = 0;
-    ULONGLONG nextRepeatAt = 0;
-    while (g_running.load(std::memory_order_relaxed)) {
+  // One failing step must not take the whole worker down. The worker is what applies the mod,
+  // rebuilds after a reload and services every hotkey, so if it exits the plugin keeps running with
+  // its hooks installed and silently stops doing anything - the mod appears broken with no symptom
+  // beyond "it does not work". Each iteration is guarded instead, and a repeating failure backs off
+  // so one broken operation cannot turn into a busy loop or a flood of log lines.
+  InitializeSelectionOverlay();
+  constexpr ULONGLONG kHoldDelayMs = 450;
+  constexpr ULONGLONG kHoldRepeatMs = 150;
+  ULONGLONG previousRepeatAt = 0;
+  ULONGLONG nextRepeatAt = 0;
+  bool reloadWasDown = false;
+  bool exportWasDown = false;
+  bool previousWasDown = false;
+  bool nextWasDown = false;
+  bool batchWasDown = false;
+  bool hideWasDown = false;
+  bool copyMatchWasDown = false;
+  uint32_t consecutiveFailures = 0;
+  while (g_running.load(std::memory_order_relaxed)) {
+    try {
       Sleep(50);
       PollMods(false);
       InstallDrawBindingHooks();
@@ -101,11 +107,24 @@ ULONGLONG previousRepeatAt = 0;
       copyMatchWasDown = copyMatchDown;
       UpdateSelectionFlash();
       UpdateSelectionOverlay();
+      consecutiveFailures = 0;
+    } catch (const std::exception& exception) {
+      ++consecutiveFailures;
+      if (consecutiveFailures <= 5 || consecutiveFailures % 100 == 0) {
+        _MESSAGE("%s: worker step failed (%u in a row), continuing: %s", kPluginName,
+                 consecutiveFailures, exception.what());
+      }
+      Sleep(consecutiveFailures >= 5 ? 1000 : 0);
+    } catch (...) {
+      // /EHa turns a native fault into a catchable exception, so this is also the path a bad
+      // pointer from the engine takes.
+      ++consecutiveFailures;
+      if (consecutiveFailures <= 5 || consecutiveFailures % 100 == 0) {
+        _MESSAGE("%s: worker step failed (%u in a row), continuing: unknown exception",
+                 kPluginName, consecutiveFailures);
+      }
+      Sleep(consecutiveFailures >= 5 ? 1000 : 0);
     }
-  } catch (const std::exception& exception) {
-    _MESSAGE("%s: worker failed: %s", kPluginName, exception.what());
-  } catch (...) {
-    _MESSAGE("%s: worker failed: unknown exception", kPluginName);
   }
 }
 

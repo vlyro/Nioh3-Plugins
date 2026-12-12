@@ -27,6 +27,11 @@ struct Config {
   // Re-encode the mod's blocks when the slot's runtime format differs but has the same footprint
   // (BC1 <-> BC4), instead of leaving that slot on the engine's texture.
   bool textureFormatAdapt = true;
+  // Read a replacement's mip chain back on the worker right after the DDS upload, instead of
+  // lazily on the replay thread the first time the texture is drawn. Removes the load-time hitch
+  // (measured 717ms + 337ms of replay-thread time) but is opt-in: the first attempt crashed the
+  // worker, so the default stays on the path that is known to work.
+  bool texturePrefetch = false;
 };
 
 extern Config g_config;

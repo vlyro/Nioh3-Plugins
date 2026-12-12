@@ -134,6 +134,82 @@ MaterialPatch=1      ; 实验：按资源指针扫描并改写内存（危险，
 TextureVerifyLog=1   ; 读回校验（swizzled 资源的读回未定义，仅参考）
 ```
 
+## 掉帧：插件的渲染线程开销
+
+功能正确但掉帧，原因是插件在**replay（渲染）线程**上做了几件本来可以不做的事。定位到的四处：
+
+1. **每次贴图回写都创建一整套 GPU 对象。** `WriteMipsFromBuffer` / `CopyReplacementIntoOriginal` /
+   `ReadMipsInto` / `UploadDds` 都各自 `CreateCommittedResource`（整个 mip 链的 UPLOAD 堆）+
+   `CreateCommandAllocator` + `CreateCommandList` + `CreateFence` + `CreateEventW`，然后同步等待。
+   引擎流式上传一次就打一次，正好落在帧中间。
+   现在全部走同一个上传执行器：一次分配的分配合/命令列表/围栏/事件 + 一个只增不减的暂存缓冲，
+   每次只 Reset。
+2. **几何签名读回每次新建一个命令队列。** `GpuReadback::Initialize` 原来每次调用都
+   `CreateCommandQueue`（内核对象，代价很高），而 `ReadGeometrySignatures` 每个候选 draw 调用一次。
+   现在队列/分配器/列表/围栏/事件全进程共用一份，读回缓冲复用，串行执行。
+3. **`VerifyPending` 没有退避。** 包启用了但当前场景里没有这个 mesh（武器收在背上、在菜单里、
+   换了套装备）时，它每 50ms 扫一遍 draw 表，并对每个 `count:stride:start` 命中的行做一次 GPU 读回，
+   **永久持续**。现在每轮最多 4 次读回，轮次按 500ms→2s 退避，已判定不匹配的 (vb,ib) 对按
+   1s→15s 退避，不再重复读。
+4. **hide 校验在 draw 钩子里做 GPU 读回。** `SkipModDraws` 在 hide 规则没校验过时，直接在渲染线程
+   调 `ReadGeometrySignatures`——一次完整的 GPU 往返，而资源重载（幻化/读档/切场景）后每次都会重新
+   触发。现在渲染线程只发布 (vb,ib)，由工作线程校验；已校验过的 view 对直接 hide，
+   新 view 对在通过校验后 hide（最多约 100ms + 一个工作线程周期）。
+
+顺带修掉的两个隐患：
+
+- `ScanMods` 原来在工作线程里 `g_tiledTargets.clear()`，而渲染线程可能正持有其中 `TiledTarget*`
+  （回写期间）——这是一个 use-after-free。现在改为 generation 计数，条目在渲染线程自己访问时失效。
+- 替换贴图的 mip 链按（资源, mip 数, 层数, 目标格式）缓存，重载重扫不再每张贴图重新读回一次
+  （幻化切换原来每次都付这个代价）。
+
+还有一条更容易踩的：**工作线程原来整圈套一个 `try/catch`，抛一次异常线程就退出了**——钩子还在、
+进程正常，但校验/构建/贴图/热键全部停摆，表现就是"mod 不生效"，日志里只有一行
+`worker failed: unknown exception`。现在每轮独立 `try/catch`：失败记一行、连续失败退避、继续跑。
+
+### 加载毛刺（`TexturePrefetch`，默认关闭）
+
+替换贴图的 mip 链是**第一次被绘制时**才读回的，落在渲染线程上。实测两个窗口里分别吃掉
+717 ms 和 337 ms 渲染线程时间（就是"武器刚出现 / 切场景"那几帧的卡顿）。
+
+`TexturePrefetch=1` 把读回挪到工作线程（DDS 上传完成后立刻预读）。默认关闭：第一版预读在数组贴图
+上让 `ReadMipsInto` 的行填充 `memcpy` 读越界（不写坏数据，只崩工作线程），`ReadMipsInto` 现在按
+`RowPitch * rows` 给每个回读槽位分配（不再信 `GetCopyableFootprints` 的 `TotalBytes`），越界不可能
+再发生，但没有机内验证过，所以默认仍走已验证的懒读回路径。
+
+开启后日志会出现每张贴图一行：
+
+```text
+texture mip prefetched 0x... (9 mips, 1 slices) in 870 us
+```
+
+并且 `readback footprint is short: ...` 会指出 `GetCopyableFootprints` 到底少给了多少（若从未出现，
+说明越界另有原因）。
+
+## 诊断符号
+
+`CMakeLists.txt` 给插件加了 `/MAP`，产物是 `build/bin/Release/Nioh3ModLoader.map`。诊断日志
+（`logs/Nioh3ModLoader_diagnostics.log`）记录的是 `模块+RVA` 形式的崩溃地址，没有 map 就只能看着
+`Nioh3ModLoader+0xAEE51` 猜；有 map 可以直接查出函数名和偏移：
+
+```powershell
+$map = Get-Content 'build\bin\Release\Nioh3ModLoader.map'
+# RVA = .text 起始(0x1000) + map 里的 0001:偏移
+```
+
+### 怎么确认收益
+
+五分钟一次的诊断行新增三个数：
+
+```text
+gpuSubmit=<次数>  gpuWaitUs=<累计微秒>  texWriteUs=<累计微秒>
+```
+
+- `gpuSubmit` / `gpuWaitUs`：插件自己提交的 GPU 工作次数，以及其中花在围栏等待上的总时间。
+  两者之比就是“每次阻塞多久”。掉帧时这个值会明显上涨；修好后应当很小且不再增长。
+- `texWriteUs`：`EnsureTiledWrite` 在渲染线程上花掉的总微秒（含读回、写回、等待）。
+
+日志：`logs/Nioh3ModLoader.log`，搜索 `mod diag:`。
 
 ## 导出包格式
 

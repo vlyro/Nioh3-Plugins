@@ -82,6 +82,13 @@ struct TextureRule {
   LoadedTexture loaded;
 };
 
+// One hide rule: the duplicate/merged draw that has to be suppressed once the package's replacement
+// geometry is drawn.
+//
+// Which view pair the engine uses for that duplicate changes on a resource reload, so the rule is
+// verified against the *content* of the pair, exactly like ModSlot::sources. The verification used
+// to run inline in the draw hook, on the replay thread, and a readback there is a GPU round trip in
+// the middle of a frame; the draw hook now only asks, and the worker answers.
 struct HideSpec {
   uint32_t count = 0;
   uint32_t stride = 0;
@@ -90,9 +97,42 @@ struct HideSpec {
   uint64_t ibHash = 0;
   uint32_t firstVertex = 0;
   uint32_t vertexCount = 0;
-  bool verified = false;
-  uintptr_t verifiedVb = 0;
-  uintptr_t verifiedIb = 0;
+  // Pairs whose bytes were hashed and matched. `verified` stays as the "has ever matched" flag the
+  // diagnostics report; the accepted set is what the draw hook tests.
+  std::atomic<SourceSetPtr> sources{std::shared_ptr<const SourceSet>()};
+  std::atomic<bool> verified{false};
+  std::atomic<bool> everAccepted{false};
+  // Probe handoff: the replay thread publishes the pair it just saw, the worker validates it.
+  // requestThrottle is replay-thread-only, probeSeen/validateNotBefore are worker-only, so no
+  // field here is written by both threads.
+  std::atomic<uint32_t> probeSeq{0};
+  std::atomic<uintptr_t> probeVb{0};
+  std::atomic<uintptr_t> probeIb{0};
+  uint32_t probeSeen = 0;
+  uint64_t requestThrottle = 0;
+  uint64_t validateNotBefore = 0;
+
+  bool Matches(uint32_t drawCount, uint32_t drawStride, uint32_t drawStart) const {
+    return count == drawCount && stride == drawStride && start == drawStart;
+  }
+
+  bool Accepts(uintptr_t vb, uintptr_t ib) const {
+    const auto accepted = sources.load(std::memory_order_acquire);
+    return accepted != nullptr && accepted->Contains(vb, ib);
+  }
+
+  // Returns true when the pair was newly accepted (so the caller can log a first match or a
+  // re-adoption after a resource change).
+  bool AddAccepted(uintptr_t vb, uintptr_t ib) {
+    auto previous = sources.load(std::memory_order_acquire);
+    auto next = std::make_shared<SourceSet>();
+    if (previous != nullptr) *next = *previous;
+    const bool added = next->Add(vb, ib);
+    if (!added) return false;
+    sources.store(SourceSetPtr(next), std::memory_order_release);
+    verified.store(true, std::memory_order_release);
+    return true;
+  }
 };
 
 struct ModSlot {
@@ -147,7 +187,9 @@ struct ModSlot {
   std::atomic<bool> forceIbRebuild{false};
   // A reload replaces the engine's buffers but not their content. Re-adopting the pair keeps the
   // views alive without rebuilding them from scratch: the old view object is still valid.
-  std::vector<HideSpec> hides;
+  // deque, not vector: HideSpec holds atomics (no copy/move), and the set is only ever appended to
+  // while the package is being parsed.
+  std::deque<HideSpec> hides;
   std::vector<std::shared_ptr<TextureRule>> textures;
 
   // Probe handoff from the replay thread (which sees the live draw) to the worker (which can do a
@@ -161,6 +203,12 @@ struct ModSlot {
   uint32_t probeSeen = 0;
   uint64_t probeNotBefore = 0;
   uint32_t probeLogs = 0;
+  // VerifyPending rounds are throttled and budgeted: a package whose mesh is not in the scene
+  // (a weapon mod while the weapon is sheathed, an outfit mod in a menu) would otherwise scan the
+  // draw table and read geometry back every 50ms for as long as the game runs. Each round is a GPU
+  // readback with a fence wait, so an unverifiable package used to cost frames continuously.
+  uint64_t verifyNotBefore = 0;
+  uint32_t verifyRounds = 0;
   uint64_t lastAdoptTick = 0;
   uint32_t rejectionNext = 0;
   ProbeRejection rejections[8];
@@ -192,6 +240,24 @@ std::atomic<uint64_t> g_diagTextureWrites{0};
 std::atomic<uint64_t> g_diagTextureCopies{0};
 std::atomic<uint64_t> g_diagTextureViews{0};
 std::atomic<uint64_t> g_diagDescriptorCopies{0};
+std::atomic<uint64_t> g_diagSubmitCount{0};
+std::atomic<uint64_t> g_diagSubmitWaitUs{0};
+std::atomic<uint64_t> g_diagTiledWriteUs{0};
+std::atomic<uint64_t> g_diagPrefetchAttempts{0};
+std::atomic<uint64_t> g_diagPrefetchHits{0};
+std::atomic<uint64_t> g_diagPrefetchMisses{0};
+std::atomic<uint64_t> g_diagPrefetchFailures{0};
+
+uint64_t NowMicros() {
+  static const double scale = [] {
+    LARGE_INTEGER frequency{};
+    QueryPerformanceFrequency(&frequency);
+    return frequency.QuadPart != 0 ? 1e6 / static_cast<double>(frequency.QuadPart) : 0.0;
+  }();
+  LARGE_INTEGER counter{};
+  QueryPerformanceCounter(&counter);
+  return static_cast<uint64_t>(static_cast<double>(counter.QuadPart) * scale);
+}
 uint64_t g_lastDiagLog = 0;
 // Set when a resource reload is detected; the worker then runs the same rescan the F9 hotkey does.
 std::atomic<bool> g_rescanRequested{false};
@@ -380,35 +446,127 @@ void Transition(ID3D12GraphicsCommandList* list, ID3D12Resource* resource,
   list->ResourceBarrier(1, &barrier);
 }
 
+// --- upload executor -------------------------------------------------------
+//
+// Every upload/copy/readback the plugin performs (DDS upload, in-place texture copy, mip-chain
+// write, mip readback) goes through one command allocator, one command list, one fence and one
+// event, and reuses one grow-only upload buffer.
+//
+// Creating those objects per operation was the plugin's dominant frame cost: a texture the engine
+// had just streamed cost a D3D12 allocation plus five kernel objects, on the replay thread, in the
+// middle of a frame. They are all re-usable; only the reset is per operation.
+
+namespace {
+
+struct UploadExecutor {
+  ID3D12CommandAllocator* allocator = nullptr;
+  ID3D12GraphicsCommandList* list = nullptr;
+  ID3D12Fence* fence = nullptr;
+  HANDLE event = nullptr;
+  uint64_t fenceValue = 0;
+  ID3D12Resource* staging = nullptr;
+  uint64_t stagingCapacity = 0;
+  std::mutex mutex;
+};
+
+UploadExecutor g_uploadExecutor;
+
+}  // namespace
+
+// Caller must hold g_uploadExecutor.mutex.
+static bool PrepareUploadList(ID3D12Device* device, ID3D12GraphicsCommandList** list,
+                              std::string& error) {
+  UploadExecutor& executor = g_uploadExecutor;
+  if (list == nullptr) {
+    error = "no command list out parameter";
+    return false;
+  }
+  if (executor.allocator == nullptr) {
+    if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                              IID_PPV_ARGS(&executor.allocator)))) {
+      error = "CreateCommandAllocator failed";
+      return false;
+    }
+  }
+  if (executor.list == nullptr) {
+    if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, executor.allocator,
+                                         nullptr, IID_PPV_ARGS(&executor.list)))) {
+      error = "CreateCommandList failed";
+      return false;
+    }
+    if (FAILED(executor.list->Close())) {
+      error = "command list initial Close failed";
+      return false;
+    }
+  }
+  if (FAILED(executor.allocator->Reset()) || FAILED(executor.list->Reset(executor.allocator, nullptr))) {
+    error = "command allocator/list Reset failed";
+    return false;
+  }
+  *list = executor.list;
+  return true;
+}
+
+// Caller must hold g_uploadExecutor.mutex. The buffer is only reused after the previous submission
+// completed, which SubmitAndWait guarantees, so a pending copy never reads recycled bytes.
+static ID3D12Resource* AcquireUploadStaging(ID3D12Device* device, uint64_t bytes,
+                                            std::string& error) {
+  UploadExecutor& executor = g_uploadExecutor;
+  if (executor.staging != nullptr && executor.stagingCapacity >= bytes) return executor.staging;
+  if (executor.staging != nullptr) {
+    executor.staging->Release();
+    executor.staging = nullptr;
+    executor.stagingCapacity = 0;
+  }
+  ComPtr<ID3D12Resource> buffer;
+  if (FAILED(CreateBuffer(device, D3D12_HEAP_TYPE_UPLOAD, bytes,
+                          D3D12_RESOURCE_STATE_GENERIC_READ, buffer)) ||
+      buffer.value == nullptr) {
+    error = "CreateCommittedResource(upload) failed";
+    return nullptr;
+  }
+  executor.staging = buffer.Detach();
+  executor.stagingCapacity = bytes;
+  return executor.staging;
+}
+
 // Serialises one upload/copy submission on the plugin's own queue and waits for it, so the caller
-// can release the source buffer right afterwards.
+// can release the source buffer (and the executor can recycle it) right afterwards.
 bool SubmitAndWait(ID3D12Device* device, ID3D12GraphicsCommandList* list, const char* what,
                    std::string& error) {
+  UploadExecutor& executor = g_uploadExecutor;
   if (FAILED(list->Close())) {
     error = std::string(what) + ": command list Close failed";
     return false;
   }
   ID3D12CommandList* lists[] = {list};
   g_uploadQueue->ExecuteCommandLists(1, lists);
-  ComPtr<ID3D12Fence> fence;
-  if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence.value)))) {
-    error = std::string(what) + ": CreateFence failed";
-    return false;
-  }
-  HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-  if (event == nullptr) {
-    error = std::string(what) + ": CreateEvent failed";
-    return false;
-  }
-  bool completed = false;
-  if (SUCCEEDED(g_uploadQueue->Signal(fence.value, 1))) {
-    if (fence.value->GetCompletedValue() >= 1) {
-      completed = true;
-    } else if (SUCCEEDED(fence.value->SetEventOnCompletion(1, event))) {
-      completed = WaitForSingleObject(event, 30000) == WAIT_OBJECT_0;
+  if (executor.fence == nullptr) {
+    if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&executor.fence)))) {
+      error = std::string(what) + ": CreateFence failed";
+      return false;
     }
   }
-  CloseHandle(event);
+  if (executor.event == nullptr) {
+    executor.event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (executor.event == nullptr) {
+      error = std::string(what) + ": CreateEvent failed";
+      return false;
+    }
+  }
+  const uint64_t value = ++executor.fenceValue;
+  bool completed = false;
+  const uint64_t waitStart = NowMicros();
+  if (SUCCEEDED(g_uploadQueue->Signal(executor.fence, value))) {
+    if (executor.fence->GetCompletedValue() >= value) {
+      completed = true;
+    } else if (SUCCEEDED(executor.fence->SetEventOnCompletion(value, executor.event))) {
+      completed = WaitForSingleObject(executor.event, 30000) == WAIT_OBJECT_0;
+    }
+  }
+  const uint64_t waited = NowMicros() - waitStart;
+  g_diagSubmitCount.fetch_add(1, std::memory_order_relaxed);
+  g_diagSubmitWaitUs.fetch_add(waited, std::memory_order_relaxed);
   if (!completed) {
     error = std::string(what) + ": GPU wait timed out";
     return false;
@@ -423,6 +581,47 @@ bool EnsureUploadQueue(ID3D12Device* device, std::string& error) {
   if (FAILED(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&g_uploadQueue))) ||
       g_uploadQueue == nullptr) {
     error = "CreateCommandQueue failed";
+    return false;
+  }
+  return true;
+}
+
+UploadSession::UploadSession(std::string& error) : lock_(g_uploadExecutor.mutex) {
+  // Every copy recorded through this session is the plugin's own upload, not an engine upload. The
+  // engine copy hook would otherwise inspect each of them: a mip-chain write records slices*mips
+  // copies and each inspection costs an O(asset inventory) lookup plus, for a swizzled source, a
+  // snapshot copy. That made a level load cost ~750ms of replay-thread time.
+  SetTextureCopySuppressed(true);
+  auto* device = reinterpret_cast<ID3D12Device*>(D3D12Device());
+  if (device == nullptr) {
+    error = "D3D12 device is not ready";
+    return;
+  }
+  if (!EnsureUploadQueue(device, error)) return;
+  if (!PrepareUploadList(device, &list_, error)) list_ = nullptr;
+}
+
+UploadSession::~UploadSession() {
+  // A list left open would keep the shared allocator from being reset for the next session.
+  if (list_ != nullptr && !submitted_) list_->Close();
+  SetTextureCopySuppressed(false);
+}
+
+ID3D12Resource* UploadSession::Staging(uint64_t bytes, std::string& error) {
+  if (list_ == nullptr) {
+    error = "upload session is not ready";
+    return nullptr;
+  }
+  return AcquireUploadStaging(reinterpret_cast<ID3D12Device*>(D3D12Device()), bytes, error);
+}
+
+bool UploadSession::Submit(const char* what, std::string& error) {
+  if (list_ == nullptr) {
+    error = "upload session is not ready";
+    return false;
+  }
+  submitted_ = true;
+  if (!SubmitAndWait(reinterpret_cast<ID3D12Device*>(D3D12Device()), list_, what, error)) {
     return false;
   }
   return true;
@@ -499,13 +698,10 @@ bool UploadDds(const std::filesystem::path& path, uintptr_t* resource, LoadedTex
     }
   }
 
-  ComPtr<ID3D12Resource> upload;
-  hr = CreateBuffer(device, D3D12_HEAP_TYPE_UPLOAD, uploadBytes,
-                    D3D12_RESOURCE_STATE_GENERIC_READ, upload);
-  if (FAILED(hr) || upload.value == nullptr) {
-    error = "CreateCommittedResource(upload) failed";
-    return false;
-  }
+  UploadSession session(error);
+  if (!session.ok()) return false;
+  ID3D12Resource* upload = session.Staging(uploadBytes, error);
+  if (upload == nullptr) return false;
   uint8_t* mapped = nullptr;
   D3D12_RANGE noRead{0, 0};
   hr = upload->Map(0, &noRead, reinterpret_cast<void**>(&mapped));
@@ -524,36 +720,22 @@ bool UploadDds(const std::filesystem::path& path, uintptr_t* resource, LoadedTex
   }
   upload->Unmap(0, nullptr);
 
-  if (!EnsureUploadQueue(device, error)) return false;
-  ComPtr<ID3D12CommandAllocator> allocator;
-  hr = device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
-                                      IID_PPV_ARGS(&allocator.value));
-  if (FAILED(hr)) {
-    error = "CreateCommandAllocator failed";
-    return false;
-  }
-  ComPtr<ID3D12GraphicsCommandList> list;
-  hr = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.value, nullptr,
-                                 IID_PPV_ARGS(&list.value));
-  if (FAILED(hr)) {
-    error = "CreateCommandList failed";
-    return false;
-  }
-  Transition(list.value, target.value, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+  auto* list = session.list();
+  Transition(list, target.value, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
   for (const Copy& copy : copies) {
     D3D12_TEXTURE_COPY_LOCATION destination{};
     destination.pResource = target.value;
     destination.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     destination.SubresourceIndex = copy.subresource;
     D3D12_TEXTURE_COPY_LOCATION source{};
-    source.pResource = upload.value;
+    source.pResource = upload;
     source.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     source.PlacedFootprint = copy.layout;
     list->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
   }
-  Transition(list.value, target.value, D3D12_RESOURCE_STATE_COPY_DEST,
+  Transition(list, target.value, D3D12_RESOURCE_STATE_COPY_DEST,
              D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
-  if (!SubmitAndWait(device, list.value, "DDS upload", error)) return false;
+  if (!session.Submit("DDS upload", error)) return false;
 
   *resource = reinterpret_cast<uintptr_t>(target.Detach());
   out->width = dds.width;
@@ -616,19 +798,18 @@ bool ParseModIni(const std::filesystem::path& ini, std::unique_ptr<ModSlot>& out
       if (i == 0) continue;
       break;
     }
-    HideSpec spec;
+    slot->hides.emplace_back();
+    HideSpec& spec = slot->hides.back();
     unsigned long long vbHash = 0;
     unsigned long long ibHash = 0;
     const int fields = std::sscanf(value.c_str(), "%u:%u:%u:%llx:%llx:%u:%u", &spec.count,
                                    &spec.stride, &spec.start, &vbHash, &ibHash,
                                    &spec.firstVertex, &spec.vertexCount);
-    if (fields >= 3) {
-      if (fields >= 5) {
-        spec.vbHash = vbHash;
-        spec.ibHash = ibHash;
-      }
-      slot->hides.push_back(spec);
+    if (fields >= 5) {
+      spec.vbHash = vbHash;
+      spec.ibHash = ibHash;
     }
+    if (fields < 3) slot->hides.pop_back();
   }
   slot->stamp = FileStamp(slot->iniPath);
   if (slot->vbPath.empty() || slot->ibPath.empty()) return false;
@@ -814,6 +995,49 @@ void RequestSourceProbe(ModSlot& slot, const DrawSample& sample, uint32_t count,
   slot.probeSeq.fetch_add(1, std::memory_order_release);
 }
 
+// Worker thread: validate the pairs the replay thread published for the hide rules.
+void ProcessHideProbes() {
+  const auto snapshot = GetSnapshot();
+  const uint64_t now = GetTickCount64();
+  for (ModSlot* slot : *snapshot) {
+    if (!slot->enabled) continue;
+    for (HideSpec& hide : slot->hides) {
+      if (hide.vbHash == 0 || hide.ibHash == 0) continue;
+      const uint32_t seq = hide.probeSeq.load(std::memory_order_acquire);
+      if (seq == hide.probeSeen) continue;
+      const uintptr_t vb = hide.probeVb.load(std::memory_order_acquire);
+      const uintptr_t ib = hide.probeIb.load(std::memory_order_acquire);
+      if (vb == 0 || ib == 0) {
+        hide.probeSeen = seq;
+        continue;
+      }
+      if (now < hide.validateNotBefore) continue;
+      hide.probeSeen = seq;
+      hide.validateNotBefore = now + 100;
+      uint64_t vbHash = 0;
+      uint64_t ibHash = 0;
+      std::string error;
+      if (!ReadGeometrySignatures(vb, ib, hide.count, hide.stride, hide.start, hide.firstVertex,
+                                  hide.vertexCount, vbHash, ibHash, error)) {
+        continue;
+      }
+      if (vbHash != hide.vbHash || ibHash != hide.ibHash) continue;
+      const bool wasAccepted = hide.everAccepted.load(std::memory_order_acquire);
+      if (!hide.AddAccepted(vb, ib)) continue;
+      hide.everAccepted.store(true, std::memory_order_release);
+      if (wasAccepted) {
+        g_diagHideReverified.fetch_add(1, std::memory_order_relaxed);
+        _MESSAGE("%s: mod hide re-verified after a resource change: %s | count=%u stride=%u vb=0x%llX ib=0x%llX",
+                 kPluginName, slot->key.c_str(), hide.count, hide.stride,
+                 static_cast<unsigned long long>(vb), static_cast<unsigned long long>(ib));
+      } else {
+        _MESSAGE("%s: mod hide verified: %s | count=%u stride=%u start=%u",
+                 kPluginName, slot->key.c_str(), hide.count, hide.stride, hide.start);
+      }
+    }
+  }
+}
+
 // --- texture state ---------------------------------------------------------
 
 // One entry per engine texture the mod wrote into in place. The engine streams these textures and
@@ -848,6 +1072,7 @@ std::atomic<uintptr_t> g_overriddenHigh{0};
 std::mutex g_tiledMutex;
 std::unordered_map<uintptr_t, TiledTarget> g_tiledTargets;  // key: the engine's original resource
 std::atomic<uint32_t> g_tiledTargetCount{0};
+std::atomic<uint32_t> g_tiledGeneration{1};
 std::atomic<uint64_t> g_diagTiledWrites{0};
 std::atomic<uint64_t> g_diagTiledDirty{0};
 std::atomic<uint64_t> g_diagTiledFailures{0};
@@ -912,8 +1137,10 @@ void ScanMods() {
   }
   {
     std::lock_guard lock(g_tiledMutex);
-    g_tiledTargets.clear();
-    g_tiledTargetCount.store(0, std::memory_order_release);
+    // Not a clear(): the replay thread holds TiledTarget* across a GPU submission, and clearing the
+    // map underneath it was a use-after-free. Bumping the generation makes the entry reset on the
+    // next replay-thread visit instead, and keeps the bookkeeping that survives a reload.
+    g_tiledGeneration.fetch_add(1, std::memory_order_release);
   }
   const std::filesystem::path root = PluginDirectory().parent_path() / kModsDirectory;
   std::vector<std::unique_ptr<ModSlot>> parsed;
@@ -944,6 +1171,16 @@ void ScanMods() {
 
 // Before the mod has ever seen a matching draw, find one pair by hashing the rows that are live in
 // the draw table. Runs on the worker thread; the replay thread never reads geometry back.
+//
+// Each candidate costs one GPU readback with a fence wait, so the search is budgeted per round and
+// the rounds are backed off: a package that does not match anything in the current scene must stay
+// cheap, because "the mesh is not on screen right now" is the normal state most of the time.
+constexpr uint32_t kMaxVerifyReadbacksPerRound = 4;
+constexpr uint64_t kVerifyBackoffMs = 500;
+// Capped low on purpose: once the package's mesh does appear, this is the worst-case delay before
+// it is applied. The per-pair rejection backoff is what actually keeps a long-running scene cheap.
+constexpr uint64_t kVerifyBackoffMaxMs = 2000;
+
 void VerifyPending() {
   const auto snapshot = GetSnapshot();
   bool any = false;
@@ -962,7 +1199,11 @@ void VerifyPending() {
       slot->verified.store(true, std::memory_order_release);
       continue;
     }
+    if (now < slot->verifyNotBefore) continue;
+    uint32_t readbacks = 0;
+    bool matched = false;
     for (const Row& row : g_rows) {
+      if (readbacks >= kMaxVerifyReadbacksPerRound) break;
       if (row.state.load(std::memory_order_acquire) != kRowReady || row.kind != 1 ||
           row.vb[0] == 0 || row.ib == 0 ||
           row.lastSeen.load(std::memory_order_acquire) + 2000 < now) {
@@ -971,17 +1212,65 @@ void VerifyPending() {
       if (row.count != slot->count || row.stride != slot->stride || row.start != slot->start) {
         continue;
       }
+      // A pair this package already rejected is not re-read until its backoff expires.
+      uint64_t notBefore = 0;
+      if (!ProbeAllowed(*slot, row.vb[0], row.ib, now, notBefore)) continue;
+      ++readbacks;
       uint64_t vbHash = 0;
       uint64_t ibHash = 0;
       std::string error;
       if (!ReadGeometrySignatures(row.vb[0], row.ib, row.count, row.stride, row.start,
                                   slot->firstVertex, slot->vertexCount, vbHash, ibHash, error)) {
+        RememberProbeRejection(*slot, row.vb[0], row.ib, now);
         continue;
       }
-      if (vbHash != slot->vbHash || ibHash != slot->ibHash) continue;
+      if (vbHash != slot->vbHash || ibHash != slot->ibHash) {
+        RememberProbeRejection(*slot, row.vb[0], row.ib, now);
+        continue;
+      }
       AdoptSourcePair(*slot, row.vb[0], row.ib);
+      matched = true;
       break;
     }
+    if (!matched) {
+      const uint64_t backoff = std::min<uint64_t>(
+          kVerifyBackoffMs << std::min<uint32_t>(slot->verifyRounds, 4), kVerifyBackoffMaxMs);
+      slot->verifyNotBefore = now + backoff;
+      if (slot->verifyRounds < 64) ++slot->verifyRounds;
+    }
+  }
+}
+
+// Worker thread: read the replacement's mip chain back now, so the frame that first draws it does
+// not pay for the readback. Lazy, that readback landed on the replay thread and cost 717ms + 337ms
+// of replay-thread time in the two five-second windows where a level's textures were first used.
+// Opt-in through TexturePrefetch because the first version of this crashed the worker in
+// ReadMipsInto's row fill; ReadMipsInto now sizes each readback slot by RowPitch*rows so that
+// overrun cannot happen, but the default stays on the path that is known to work.
+void PrimeMipChainForTexture(uintptr_t resource, const LoadedTexture& loaded) {
+  if (!g_config.texturePrefetch || resource == 0 || loaded.mips == 0) return;
+  g_diagPrefetchAttempts.fetch_add(1, std::memory_order_relaxed);
+  const uint64_t started = NowMicros();
+  std::string error;
+  if (!PrimeMipChain(resource, loaded.mips, std::max<uint32_t>(1, loaded.arraySize), error)) {
+    g_diagPrefetchFailures.fetch_add(1, std::memory_order_relaxed);
+    static std::atomic<uint64_t> prefetchFailures{0};
+    if (prefetchFailures.fetch_add(1, std::memory_order_relaxed) < 8) {
+      _MESSAGE("%s: texture mip prefetch failed for 0x%llX: %s", kPluginName,
+               static_cast<unsigned long long>(resource), error.c_str());
+    }
+    return;
+  }
+  const uint64_t elapsed = NowMicros() - started;
+  // A real readback costs hundreds of microseconds; a cache hit is a couple. Counting them apart is
+  // what tells "the prefetch ran" from "the replay thread had already read this chain lazily".
+  if (elapsed < 50) {
+    g_diagPrefetchHits.fetch_add(1, std::memory_order_relaxed);
+  } else {
+    g_diagPrefetchMisses.fetch_add(1, std::memory_order_relaxed);
+    _MESSAGE("%s: texture mip prefetched 0x%llX (%u mips, %u slices) in %llu us", kPluginName,
+             static_cast<unsigned long long>(resource), loaded.mips,
+             std::max<uint32_t>(1, loaded.arraySize), static_cast<unsigned long long>(elapsed));
   }
 }
 
@@ -1055,8 +1344,11 @@ void BuildPending() {
         texture->loaded = loaded;
         texture->resource.store(resource, std::memory_order_release);
         texture->ready.store(true, std::memory_order_release);
-        std::lock_guard lock(g_textureMutex);
-        g_replacementTextures.insert(resource);
+        {
+          std::lock_guard lock(g_textureMutex);
+          g_replacementTextures.insert(resource);
+        }
+        PrimeMipChainForTexture(resource, loaded);
         continue;
       }
       if (!UploadDds(texture->path, &resource, &loaded, error)) {
@@ -1073,6 +1365,7 @@ void BuildPending() {
         g_replacementTextures.insert(resource);
         g_uploadedTextures[cacheKey] = UploadedTexture{texture->stamp, resource, loaded};
       }
+      PrimeMipChainForTexture(resource, loaded);
       _MESSAGE("%s: texture ready %s | ps=t%u space=%u %ux%u fmt %u mips %u array %u", kPluginName,
                texture->path.filename().string().c_str(), texture->shaderRegister,
                texture->registerSpace, loaded.width, loaded.height, loaded.format, loaded.mips,
@@ -1236,12 +1529,13 @@ void PollMods(bool force) {
     }
   }
   ProcessSourceProbes();
+  ProcessHideProbes();
   VerifyPending();
   BuildPending();
   const uint64_t now = GetTickCount64();
   if (now - g_lastDiagLog < 5000) return;
   g_lastDiagLog = now;
-  _MESSAGE("%s: mod diag: vbSwap=%llu ibSwap=%llu drawApplied=%llu drawMissed=%llu adopt=%llu probe=%llu probeMiss=%llu hide=%llu hideVerify=%llu texRewrite=%llu texUnknown=%llu descCopy=%llu tileWrite=%llu tileDirty=%llu tileFail=%llu texPathWrite=%llu texPathCopy=%llu texPathView=%llu",
+  _MESSAGE("%s: mod diag: vbSwap=%llu ibSwap=%llu drawApplied=%llu drawMissed=%llu adopt=%llu probe=%llu probeMiss=%llu hide=%llu hideVerify=%llu texRewrite=%llu texUnknown=%llu descCopy=%llu tileWrite=%llu tileDirty=%llu tileFail=%llu texPathWrite=%llu texPathCopy=%llu texPathView=%llu gpuSubmit=%llu gpuWaitUs=%llu texWriteUs=%llu prefetch=%llu/%llu/%llu/%llu",
            kPluginName, static_cast<unsigned long long>(g_diagVbSwaps.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagIbSwaps.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagDrawApplied.load(std::memory_order_relaxed)),
@@ -1259,7 +1553,14 @@ void PollMods(bool force) {
            static_cast<unsigned long long>(g_diagTiledFailures.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagTextureWrites.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagTextureCopies.load(std::memory_order_relaxed)),
-           static_cast<unsigned long long>(g_diagTextureViews.load(std::memory_order_relaxed)));
+           static_cast<unsigned long long>(g_diagTextureViews.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagSubmitCount.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagSubmitWaitUs.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagTiledWriteUs.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagPrefetchAttempts.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagPrefetchMisses.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagPrefetchHits.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagPrefetchFailures.load(std::memory_order_relaxed)));
 }
 
 void LogMods() {
@@ -1384,6 +1685,22 @@ void RestoreModDrawBinding(void* ctx, const DrawSample& sample) {
   }
 }
 
+// Replay thread. Never reads geometry back: that is a GPU round trip, and doing it here put a full
+// fence wait in the middle of a frame every time the engine handed the duplicate a new view pair
+// (which is exactly what a resource reload does). A pair that was hashed before hides immediately;
+// a new pair is published for the worker and hides from the moment it is accepted.
+void RequestHideProbe(HideSpec& hide, const DrawSample& sample) {
+  if (sample.vb0 == 0 || sample.ib == 0) return;
+  const uint64_t now = GetTickCount64();
+  // The first request goes out immediately so a reload only shows the duplicate for one worker tick;
+  // repeats are throttled so a pair that keeps failing cannot flood the queue.
+  if (hide.requestThrottle != 0 && now < hide.requestThrottle) return;
+  hide.requestThrottle = now + 100;
+  hide.probeVb.store(sample.vb0, std::memory_order_relaxed);
+  hide.probeIb.store(sample.ib, std::memory_order_relaxed);
+  hide.probeSeq.fetch_add(1, std::memory_order_release);
+}
+
 bool SkipModDraws(const DrawSample& sample, uint32_t count, uint32_t start, uint32_t* payload) {
   if (!g_config.applyGeometry) return false;
   if (payload == nullptr || !sample.ok) return false;
@@ -1391,31 +1708,14 @@ bool SkipModDraws(const DrawSample& sample, uint32_t count, uint32_t start, uint
   for (ModSlot* slot : *snapshot) {
     if (!slot->enabled || !slot->verified.load(std::memory_order_acquire)) continue;
     for (HideSpec& hide : slot->hides) {
-      if (hide.count != count || hide.stride != sample.stride || hide.start != start) continue;
+      if (!hide.Matches(count, sample.stride, start)) continue;
       if (hide.vbHash != 0 && hide.ibHash != 0) {
-        // The recorded pair identifies the duplicate after a reload too, so a stored pair that no
-        // longer matches is re-hashed instead of dropping the hide: hiding nothing leaves the
+        // The recorded pair identifies the duplicate after a reload too, so a pair that is not in
+        // the accepted set is re-hashed instead of dropping the hide: hiding nothing leaves the
         // original geometry drawn on top of the mod (visible as z-fighting flicker).
-        if (!hide.verified || hide.verifiedVb != sample.vb0 || hide.verifiedIb != sample.ib) {
-          uint64_t vbHash = 0;
-          uint64_t ibHash = 0;
-          std::string error;
-          if (!ReadGeometrySignatures(sample.vb0, sample.ib, count, sample.stride, start,
-                                      hide.firstVertex, hide.vertexCount, vbHash, ibHash, error)) {
-            continue;
-          }
-          if (vbHash != hide.vbHash || ibHash != hide.ibHash) continue;
-          const bool reverified = hide.verified;
-          hide.verified = true;
-          hide.verifiedVb = sample.vb0;
-          hide.verifiedIb = sample.ib;
-          if (reverified) {
-            g_diagHideReverified.fetch_add(1, std::memory_order_relaxed);
-            _MESSAGE("%s: mod hide re-verified after a resource change: %s | count=%u stride=%u vb=0x%llX ib=0x%llX",
-                     kPluginName, slot->key.c_str(), count, sample.stride,
-                     static_cast<unsigned long long>(sample.vb0),
-                     static_cast<unsigned long long>(sample.ib));
-          }
+        if (!hide.Accepts(sample.vb0, sample.ib)) {
+          RequestHideProbe(hide, sample);
+          continue;
         }
       }
       payload[3] = 0;

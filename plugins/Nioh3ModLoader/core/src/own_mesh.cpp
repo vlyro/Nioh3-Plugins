@@ -13,8 +13,6 @@ namespace {
 constexpr uintptr_t kRvaGpuBufferCreate = 0x82A690;  // Buffer* (dev, p2, size, stride, usage, flags)
 constexpr uintptr_t kRvaGpuBufferMapMode = 0x4DF64;  // u64 (Buffer*, void** out, int mode)
 constexpr uintptr_t kRvaGpuBufferUnmap = 0x4DE8C;    // unmap range recorded by MapMode
-constexpr uintptr_t kGpuBufferResourceOffset = 0x18;
-
 constexpr const char* kSigGpuBufferCreate =
     "4C 8B DC 48 83 EC 68 8B 84 24 90 00 00 00 4C 8B D1 49 89 53 B8 33 C9 49 89 4B C0";
 constexpr const char* kSigGpuBufferMapMode =

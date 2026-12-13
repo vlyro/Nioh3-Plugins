@@ -23,11 +23,6 @@ struct Config {
   // the flicker. Bounded to a few seconds after the slot last replaced a draw, so a pair that is
   // never accepted cannot erase the geometry for good.
   bool hideUnverifiedDraw = true;
-  // Bind the mod's own KTGL view inside the 3C/3D bind token instead of swapping the command list
-  // around every draw: the engine binds and draws our geometry itself, so a draw only rewrites its
-  // index range - no per-draw bind/restore and no "already bound" fast path to fight. Verified in
-  // game: vbSwap/ibSwap stay at 0 and the engine's own views never reach the stream.
-  bool nativeBindSubstitution = true;
   bool applyTextures = true;
   // Force the buffer write for linear textures too. Swizzled textures are always written that way;
   // this only exists to compare the two paths on a linear resource.

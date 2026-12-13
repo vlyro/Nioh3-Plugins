@@ -254,10 +254,6 @@ void RecordTextureResource(void* resource, const void* resourceDesc, uint32_t he
   }
 }
 
-bool TextureInventoryInstalled() {
-  return g_hookCreateCommitted ? true : false;
-}
-
 bool IsKnownTexture(uintptr_t resource, uint32_t* width, uint32_t* height, uint32_t* mips,
                     uint32_t* format) {
   if (resource == 0) return false;
@@ -320,12 +316,4 @@ bool GetTextureInfoForResource(uintptr_t resource, TextureInfo* info) {
     if (info->resource == resource) return true;
   }
   return false;
-}
-
-void LogTextureInventorySummary() {
-  _MESSAGE("%s: texture inventory - %u recorded, %u 2D created, %u other resources%s", kPluginName,
-           g_textureCount.load(std::memory_order_acquire),
-           g_textureTotal.load(std::memory_order_relaxed),
-           g_nonTextureTotal.load(std::memory_order_relaxed),
-           TextureInventoryInstalled() ? "" : " (hook not installed yet)");
 }

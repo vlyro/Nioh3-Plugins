@@ -54,23 +54,3 @@ uintptr_t ResolveFn(const char* name, const char* pattern, uintptr_t rva) {
   if (rva == 0) return 0;  // no fallback: base+0 points at the headers, not at code
   return Resolve(rva, name);
 }
-
-uintptr_t ResolveCall(uintptr_t rva, const char* pattern, const char* name) {
-  if (pattern != nullptr && pattern[0] != 0) {
-    const size_t matches = HookUtils::CountIDAPatternMatches(pattern, 2);
-    if (matches == 1) {
-      // relOffset 1 / instructionLength 5: the pattern is the `E8 rel32` call, so the
-      // resolved address is its target rather than the call site.
-      const uintptr_t target = HookUtils::ScanIDAPattern(pattern, 0, 1, 5);
-      if (target != 0 && InsideText(target)) {
-        _MESSAGE("%s: %s via signature at 0x%llX", kPluginName, name,
-                 static_cast<unsigned long long>(target));
-        return target;
-      }
-    } else if (matches > 1) {
-      _MESSAGE("%s: signature for %s matches %zu times - falling back to rva", kPluginName, name,
-               matches);
-    }
-  }
-  return Resolve(rva, name);
-}

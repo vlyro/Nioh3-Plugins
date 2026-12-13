@@ -48,15 +48,16 @@ ApplyTextures=1
 
 1. 每个 draw 先看 replay context 里这一帧实际绑的 VB/IB，用 `mod.ini` 的 `vbHash` / `ibHash`
    回读校验这一对；
-2. 两个 hash 都匹配 → 成对记成新的来源（`SourceSet`），**只在这一条 draw 上**换成 mod 的
-   VB/IB，画完立刻把引擎原来的 view 绑回去；
+2. 两个 hash 都匹配 → 成对记成新的来源（`SourceSet`），下一次 bind token 就换成 mod 的
+   view（按指针集合匹配，不再回读）；
 3. 这一对还没校验过（包括重载后只有 IB 换了、VB 还是已知来源的情况）→ 异步回读校验；
    hash 不对就拒绝，避免把别的 mesh 的 bind 换成 mod 的几何；
 4. 同一个候选对不会连续重试，失败按 1s→15s 退避，不做每秒全量扫描。
 
-注意：插件的 3C/3D 钩子只观察、不改写引擎的 bind token，也不改 token 里的 draw 计数——引擎
-靠“payload 等于 context 就跳过 bind”的快路径工作，改写录制数据会让别的 draw 用错缓冲
-（武器各部件互相串、模型炸开）。
+注意：`3C`/`3D` 的改写是**刻意保留**的，不还原。引擎靠“payload 等于 context 就跳过 bind”的
+快路径工作，两者必须始终一致 —— 把 payload 改回去而 context 还指向我们的 view，反而会让
+某次 bind 被跳过、几何留在上一次的状态。`6A` 的 count/start 则相反：那两个字段是引擎的录制
+数据，改完必须还原。
 
 日志：
 
@@ -123,16 +124,6 @@ ApplyTextures=1
 描述符本身留给引擎：`TextureSrvSubstitute=1`（默认开）时插件只在引擎创建 SRV 的那一刻把资源换成
 mod 的替换贴图（`srv substituted 0x原 -> 0x替换`），因此没有“插件和引擎同时写同一个描述符”的竞争，
 这也是闪烁的来源被去掉的原因。
-
-诊断开关（平时保持默认 0）：
-
-```ini
-SrvStackLog=1        ; 记录每次 SRV 创建的资源/格式/调用栈、engine view 结构、替换次数
-MaterialProbe=1      ; 只读扫描：内存里哪些位置持有某张引擎贴图指针（结构分析用）
-MaterialViewPatch=1  ; 实验：改写引擎 view 对象里的资源指针（实测 view 是临时对象，无效）
-MaterialPatch=1      ; 实验：按资源指针扫描并改写内存（危险，默认 0）
-TextureVerifyLog=1   ; 读回校验（swizzled 资源的读回未定义，仅参考）
-```
 
 ## 掉帧：插件的渲染线程开销
 
@@ -208,6 +199,16 @@ gpuSubmit=<次数>  gpuWaitUs=<累计微秒>  texWriteUs=<累计微秒>
 - `gpuSubmit` / `gpuWaitUs`：插件自己提交的 GPU 工作次数，以及其中花在围栏等待上的总时间。
   两者之比就是“每次阻塞多久”。掉帧时这个值会明显上涨；修好后应当很小且不再增长。
 - `texWriteUs`：`EnsureTiledWrite` 在渲染线程上花掉的总微秒（含读回、写回、等待）。
+
+同一行末尾还有三个几何相关的计数：
+
+- `bindGuard`：`3C` bind 因为 **token offset 非 0** 而被拒绝的次数（见「bind 阶段的守卫」）。
+  大于 0 说明有 draw 仍在用引擎的几何。
+- `nativeMiss`：命中了包、但那一刻还没有任何自己的 view 的次数。只可能出现在「包已 ready」到
+  「第一次 bind 被替换」之间的几帧（实测 76 ms 内一次性出现，之后为 0）。持续增长说明 token
+  替换没在跑，日志里会有 `own VB view cannot be built`。
+- `wrongBind`：bind 已经是我们的 view、但这条 draw 的 count/stride/start 和包不符的次数 ——
+  引擎会拿我们的顶点按错误的跨度读，而 draw token 无法恢复。正常恒为 0。
 
 日志：`logs/Nioh3ModLoader.log`，搜索 `mod diag:`。
 
@@ -413,8 +414,8 @@ Stride         = token header >> 24
 
 ## 几何替换：token 级真替换（默认路径）
 
-3C/3D 绑定 token 的 payload 里存的就是视图对象指针，而我们的 buffer 用引擎自己的构造函数
-（`base+0x62E2D0`）建成了同布局的 KTGL view，所以可以**直接改写 token**：
+3C/3D 绑定 token 的 payload 里存的就是视图对象指针，而我们的 buffer 被建成了同布局的
+KTGL view，所以可以**直接改写 token**：
 
 ```text
 3C/3D  →  payload 的 view 换成我们的 KTGL view
@@ -424,28 +425,67 @@ Stride         = token header >> 24
 
 没有逐帧的 bind/restore，也不用跟引擎的「payload 等于 context 就跳过绑定」快路径较劲。
 
+### 视图是怎么造出来的
+
+首选引擎自己的构造函数（`base+0x62E2D0`），它同时产生 3C handler 读的 `+40/+50/+58`
+和两个标志字（`+88/+8C`）。**但这个 rva 是插件里唯一没有 signature 的地址** —— 一旦它移位，
+以前的表现是替换静默失效（`EnsureMeshView` 一律返回 0，只有一行 `own IB view skipped`）。
+
+现在它是可选的：解析失败时 `CopyEngineVertexView` 照索引视图那套做法，**字节拷引擎自己的
+视图再改指针字段**（`+10` 资源、`+20/+28` 指向自己、`+40` GPU 地址、`+50` 偏移 0、`+58`
+大小），并打一行 `view constructor not resolved`。日志里每条 `own view built #N (constructor)`
+/`(copied)` 都会写清楚用的是哪条。
+
+### bind 阶段的守卫
+
+引擎的 `3C` handler 用 **token 里的 offset** 拼 D3D12 视图的地址，不用我们 view 对象的偏移：
+
+```text
+BufferLocation = [我们的 view +40] + [我们的 view +50] + token offset   （我们的 +50 是 0）
+```
+
+所以**非 0 的 token offset 会把整块替换几何平移**，我们的 view 表达不了 —— 保持绑引擎的几何
+严格更好。实测每一条 bind 的 offset 都是 0。
+
+```text
+bind left on the engine view: <包> | token offset=116 is not zero
+```
+
+**stride 不在 bind 阶段检查。** 曾经把 token header 的 `>> 24` 当成 stride 来拒绝，实测代价是
+工作正常的包每次资源重载丢掉 8–12 次 bind：那个字节读到 116，而包本身、同一包的其它所有 bind
+都读到 32。后来在 draw 阶段加了实测（`sample.stride` 才是引擎真正用的值），
+`strideMiss` 全程为 0 —— 证明**那个字节不是 stride**，这段解码和检查已经删掉。
+
+stride 现在只在权威处校验：`MatchesDraw` 每条 draw 比对 `sample.stride` 和包的 stride。
+
+### 只有一条替换路径
+
+早期的"逐帧 bind/restore"（在 draw token 里直接 `IASetVertexBuffers`，画完再恢复引擎的 view）
+已经**整段删除**。判据：两个会话、48 个诊断采样里 `vbSwap=0 ibSwap=0`，它一次都没执行过 ——
+保留它只是在每帧路径上多一个分支、一份 thread-local 状态，以及一条会闪烁的代码路径。
+
+现在 token 替换失效时的结果只有一个：这次 draw 保持绑引擎的几何（由 `HideUnverifiedDraw`
+决定是空一帧还是画原模型），并计入 `nativeMiss` / `wrongBind`。
+
 游戏内验证（CE 断点 + 日志）：
 
 | 指标 | 值 | 含义 |
 |---|---|---|
-| `vbSwap` / `ibSwap` | 0 / 0 | 旧的逐帧绑定路径一次都没执行 |
 | CE 绑定序列 | 只剩 `sz=67194`（我们的 IB）和 `sz=283904`（我们的 VB） | 引擎的 `97296` / `737696` 完全不进命令流 |
 | `own IB view built` | 全程 3 次 | 不是每帧重建，无掉帧风险 |
-
-**踩过的坑**：`EnsureOwnView` / `EnsureOwnIbView` 的 size 来自 `g_ownVbBytes` / `g_ownIbBytes` /
-`g_ownIbFormat`，而这三个全局变量从来没有任何代码写过，永远是 0 —— 于是每次建视图都以 `size=0`
-失败，替换从未发生、日志被 `own IB view skipped` 刷屏。现在在构建 buffer 时一并写入。
+| `bindGuard` | 0 | 没有 bind 因为 offset 非 0 被拒绝 |
+| `nativeMiss` | 只在首帧出现 | 包 ready 到第一次 bind 被替换之间 |
+| `wrongBind` | 0 | 没有 draw 在拿我们的 view 配错的 count/stride 读 |
 
 视图按 **slot 各自存**（`ModSlot::vbView` / `ibView`），`EnsureMeshView` / `EnsureMeshIbView`
-现在接收 size/format 参数，所以多个几何包可以同时加载、互不覆盖。传 0 会退回旧的
-`g_ownVbBytes` / `g_ownIbBytes` / `g_ownIbFormat` 全局（只有单包时才正确）。
+必须接收 size/format 参数，所以多个几何包可以同时加载、互不覆盖。视图只在引擎换掉自己的
+view 对象（资源重载）或我们的 buffer 重建时才会重建，缓存由 `MeshView::reference/buffer` 决定。
 
-## 两个开关
+## 开关
 
 | ini | 默认 | 作用 |
 |---|---|---|
 | `HideUnverifiedDraw` | 1 | 匹配到包但 VB/IB 对还没被 worker 接受时，把这次 draw 的 count 置 0（空一帧），而不是让引擎把原模型画出来。只在「上次成功替换后 3 秒内」生效，避免永久隐身。 |
-| `NativeBindSubstitution` | 1 | token 级真替换（上面那节）。设 0 退回旧的逐帧 bind/restore 路径，用于对比排查。 |
 
 ## 构建
 

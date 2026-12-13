@@ -40,14 +40,16 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
 
 // Token-layer replacement for the draws that match a package.
 //
-// The bind tokens are only observed: the engine's bind handler has an "already bound" fast
-// path that compares the token payload with the replay context, so rewriting a payload
-// leaves a value the engine will trust on a later replay and skip a bind that is no longer
-// in effect (the weapon parts then draw with each other's buffers). Geometry is swapped at
-// the draw token instead, and RestoreModDrawBinding puts the engine's own binding back.
+// The 3C/3D payload's view pointer is replaced with our own KTGL view, so the engine's own bind
+// handler issues the D3D12 call and the draw token only rewrites the index range. The rewritten
+// payload stays consistent with the replay context, which is what the engine's "already bound, skip
+// the bind" fast path compares.
+//
+// A vertex bind additionally requires the token's offset to be zero (VertexBindOffsetOk): the engine
+// computes BufferLocation from our view's +0x40 plus the token offset, and our view cannot express a
+// non-zero one. The stride is validated on the draw instead, where the engine's own value is known.
 bool ApplyModVertexBinding(uint32_t* payload);
 bool ApplyModIndexBinding(uint32_t* payload);
 bool ApplyModDraw(const DrawSample& sample, uint32_t count, uint32_t start, uint32_t* payload,
                   void* ctx);
-void RestoreModDrawBinding(void* ctx, const DrawSample& sample);
 bool SkipModDraws(const DrawSample& sample, uint32_t count, uint32_t start, uint32_t* payload);

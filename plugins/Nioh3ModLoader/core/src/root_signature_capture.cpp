@@ -50,10 +50,6 @@ FnCreateGraphicsPipelineState g_origCreateGraphicsPipelineState = nullptr;
 std::mutex g_mutex;
 std::unordered_map<void*, std::shared_ptr<const RootSignatureInfo>> g_rootSignatures;
 std::unordered_map<void*, std::shared_ptr<const PixelShaderLayout>> g_pipelines;
-uint32_t g_rootSignatureCount = 0;
-uint32_t g_pipelineCount = 0;
-std::atomic<uint32_t> g_reflectionFailures{0};
-
 bool PixelVisible(D3D12_SHADER_VISIBILITY visibility) {
   return visibility == D3D12_SHADER_VISIBILITY_ALL || visibility == D3D12_SHADER_VISIBILITY_PIXEL;
 }
@@ -154,7 +150,6 @@ void AppendShaderBindings(Reflection* shader, const RootSignatureInfo& root,
   if (shader->GetDesc(&shaderDesc) < 0) {
     shader->Release();
     layout.complete = false;
-    ++g_reflectionFailures;
     return;
   }
   for (uint32_t index = 0; index < shaderDesc.BoundResources; ++index) {
@@ -350,7 +345,6 @@ std::shared_ptr<const PixelShaderLayout> BuildPipelineLayout(
              static_cast<unsigned long>(reflectionError), static_cast<unsigned long>(legacyError));
   }
   layout->complete = false;
-  ++g_reflectionFailures;
   return layout;
 }
 
@@ -364,7 +358,6 @@ long HookCreateRootSignature(void* self, uint32_t nodeMask, const void* blob, ui
     if (info != nullptr) {
       std::lock_guard lock(g_mutex);
       g_rootSignatures[*output] = std::move(info);
-      ++g_rootSignatureCount;
     }
   }
   return result;
@@ -382,7 +375,6 @@ long HookCreateGraphicsPipelineState(void* self, const D3D12_GRAPHICS_PIPELINE_S
     auto layout = BuildPipelineLayout(*desc);
     std::lock_guard lock(g_mutex);
     g_pipelines[*output] = std::move(layout);
-    ++g_pipelineCount;
   }
   return result;
 }
@@ -522,11 +514,6 @@ bool CopyInputLayout(uintptr_t pipeline, StoredInputLayout& out) {
 
 }  // namespace
 
-uint32_t InputLayoutRecordCount() {
-  std::lock_guard lock(g_inputLayoutMutex);
-  return static_cast<uint32_t>(g_distinctInputLayouts.size());
-}
-
 uint32_t InputLayoutElementCountForPipeline(uintptr_t pipeline) {
   StoredInputLayout layout;
   return CopyInputLayout(pipeline, layout) ? layout.count : 0;
@@ -595,10 +582,4 @@ std::shared_ptr<const PixelShaderLayout> FindPixelShaderLayout(void* pipeline) {
   std::lock_guard lock(g_mutex);
   const auto found = g_pipelines.find(pipeline);
   return found == g_pipelines.end() ? nullptr : found->second;
-}
-
-void LogRootSignatureCapture() {
-  std::lock_guard lock(g_mutex);
-  _MESSAGE("%s: pixel SRV reflection: %u root signatures, %u pipelines, %u reflection failures",
-           kPluginName, g_rootSignatureCount, g_pipelineCount, g_reflectionFailures.load());
 }

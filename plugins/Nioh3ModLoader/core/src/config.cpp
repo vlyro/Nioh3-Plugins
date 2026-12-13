@@ -77,8 +77,6 @@ void LoadConfig(const char* pluginsDirectory) {
   g_config.applyGeometry = GetPrivateProfileIntA(kSection, "ApplyGeometry", 1, g_iniPath) != 0;
   g_config.hideUnverifiedDraw =
       GetPrivateProfileIntA(kSection, "HideUnverifiedDraw", 1, g_iniPath) != 0;
-  g_config.nativeBindSubstitution =
-      GetPrivateProfileIntA(kSection, "NativeBindSubstitution", 1, g_iniPath) != 0;
   g_config.applyTextures = GetPrivateProfileIntA(kSection, "ApplyTextures", 1, g_iniPath) != 0;
   g_config.textureTileWrite =
       GetPrivateProfileIntA(kSection, "TextureTileWrite", 0, g_iniPath) != 0;
@@ -91,11 +89,11 @@ void LoadConfig(const char* pluginsDirectory) {
 
   // Print the switches that change behaviour: an unparsed ini (for example one saved with a BOM)
   // silently falls back to the defaults, which is impossible to see otherwise.
-  _MESSAGE("%s: config flags geometry=%d hideUnverified=%d nativeBind=%d textures=%d tileWrite=%d srvSubstitute=%d formatAdapt=%d prefetch=%d",
+  _MESSAGE("%s: config flags geometry=%d hideUnverified=%d textures=%d tileWrite=%d srvSubstitute=%d formatAdapt=%d prefetch=%d",
            kPluginName, g_config.applyGeometry ? 1 : 0, g_config.hideUnverifiedDraw ? 1 : 0,
-           g_config.nativeBindSubstitution ? 1 : 0, g_config.applyTextures ? 1 : 0,
-           g_config.textureTileWrite ? 1 : 0, g_config.textureSrvSubstitute ? 1 : 0,
-           g_config.textureFormatAdapt ? 1 : 0, g_config.texturePrefetch ? 1 : 0);
+           g_config.applyTextures ? 1 : 0, g_config.textureTileWrite ? 1 : 0,
+           g_config.textureSrvSubstitute ? 1 : 0, g_config.textureFormatAdapt ? 1 : 0,
+           g_config.texturePrefetch ? 1 : 0);
   _MESSAGE("%s: config %s | F9=%d F12=%d F7=%d F8=%d F5=%d F6=%d F10=%d", kPluginName, g_iniPath,
            g_config.hotkey, g_config.exportHotkey, g_config.selectPreviousHotkey,
            g_config.selectNextHotkey, g_config.cycleBatchHotkey, g_config.toggleSelectedHotkey,

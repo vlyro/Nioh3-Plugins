@@ -632,10 +632,6 @@ void SetDiagnosticTextureResource(uintptr_t resource) {
            static_cast<unsigned long long>(resource));
 }
 
-uintptr_t DiagnosticTextureResource() {
-  return g_diagnosticResource.load(std::memory_order_relaxed);
-}
-
 void RecordTiledResourceMapping(uintptr_t resource, uint32_t subresource, uint32_t x, uint32_t y,
                                 uint32_t width, uint32_t height, bool map) {
   if (resource == 0 || width == 0 || height == 0 || width * height > 4096) return;

@@ -7,7 +7,6 @@ struct SelectedDraw {
   uint32_t kind = 1;
   uint32_t count = 0;
   uint32_t start = 0;
-  uint32_t topology = 0;
   uint32_t stride = 0;
   uintptr_t ib = 0;
   uintptr_t vb[kStreamSlots] = {};

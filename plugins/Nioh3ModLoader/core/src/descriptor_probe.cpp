@@ -87,11 +87,6 @@ std::atomic<bool> g_captureCompleted{false};
 std::mutex g_captureMutex;
 std::vector<PendingCapture> g_captureRequests;
 std::vector<DrawBoundTexture> g_captured;
-std::vector<std::string> g_captureSummaries;
-std::atomic<uint64_t> g_drawCalls{0};
-std::atomic<uint64_t> g_tableCalls{0};
-std::atomic<uint64_t> g_heapCalls{0};
-std::atomic<uint64_t> g_pipelineCalls{0};
 
 CommandListState& StateFor(void* list) {
   for (auto& state : g_states) {
@@ -231,13 +226,6 @@ void CaptureDraw(void* list) {
     complete = false;
     captured.clear();
   }
-  char summary[384] = {};
-  std::snprintf(summary, sizeof(summary),
-                "draw=%u:%u part=%u filter=pixel_shader_reflection pso=0x%llX known=%d complete=%d "
-                "reflected=%u mapped=%zu captured=%zu missing=%u",
-                g_armedRequest.count, g_armedRequest.start, g_armedRequest.modelPart,
-                static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(pipeline)), known ? 1 : 0,
-                complete ? 1 : 0, reflected, mapped, captured.size(), missing);
   {
     std::lock_guard lock(g_captureMutex);
     PendingCapture* matched = nullptr;
@@ -275,7 +263,6 @@ void CaptureDraw(void* list) {
         });
         if (found == g_captured.end()) g_captured.push_back(texture);
       }
-      g_captureSummaries.push_back(summary);
     }
     bool allComplete = true;
     for (auto& pending : g_captureRequests) {
@@ -378,7 +365,6 @@ void ApplyDrawTextureOverrides(void* list) {
 }
 
 void HookSetPipelineState(void* self, void* pipeline) {
-  g_pipelineCalls.fetch_add(1, std::memory_order_relaxed);
   try {
     CommandListState& state = StateFor(self);
     if (state.pipeline != pipeline) {
@@ -396,7 +382,6 @@ void HookSetPipelineState(void* self, void* pipeline) {
 
 void HookDrawIndexed(void* self, uint32_t count, uint32_t instances, uint32_t start,
                      int32_t baseVertex, uint32_t startInstance) {
-  g_drawCalls.fetch_add(1, std::memory_order_relaxed);
   const bool capturing = g_captureArmed;
   if (capturing) {
     g_captureArmed = false;
@@ -409,7 +394,6 @@ void HookDrawIndexed(void* self, uint32_t count, uint32_t instances, uint32_t st
 }
 
 void HookSetDescriptorHeaps(void* self, uint32_t count, void** heaps) {
-  g_heapCalls.fetch_add(1, std::memory_order_relaxed);
   try {
     CommandListState& state = StateFor(self);
     state.heapCount = std::min<uint32_t>(count, 4);
@@ -424,7 +408,6 @@ void HookSetDescriptorHeaps(void* self, uint32_t count, void** heaps) {
 
 void HookSetGraphicsRootDescriptorTable(void* self, uint32_t rootParameterIndex,
                                         uint64_t baseDescriptor) {
-  g_tableCalls.fetch_add(1, std::memory_order_relaxed);
   try {
     if (rootParameterIndex < kMaxRootParameters) {
       CommandListState& state = StateFor(self);
@@ -517,7 +500,6 @@ void RequestDrawTextureCaptures(const std::vector<DrawTextureCaptureRequest>& re
   std::lock_guard lock(g_captureMutex);
   g_captureRequests.clear();
   g_captured.clear();
-  g_captureSummaries.clear();
   for (const DrawTextureCaptureRequest& request : requests) {
     if (request.count == 0) continue;
     const auto duplicate = std::find_if(g_captureRequests.begin(), g_captureRequests.end(),
@@ -530,10 +512,6 @@ void RequestDrawTextureCaptures(const std::vector<DrawTextureCaptureRequest>& re
   const bool empty = g_captureRequests.empty();
   g_capturePending.store(!empty, std::memory_order_release);
   g_captureCompleted.store(empty, std::memory_order_release);
-}
-
-void RequestDrawTextureCapture(uint32_t count, uint32_t start, uintptr_t vb, uintptr_t ib) {
-  RequestDrawTextureCaptures({{count, start, vb, ib, UINT32_MAX}});
 }
 
 void ArmDrawTextureCapture(const DrawSample& sample, uint32_t count, uint32_t start) {
@@ -567,25 +545,4 @@ bool WaitDrawTextureCapture(uint32_t timeoutMs) {
 std::vector<DrawBoundTexture> CapturedDrawTextures() {
   std::lock_guard lock(g_captureMutex);
   return g_captured;
-}
-
-std::string DrawTextureCaptureSummary() {
-  std::lock_guard lock(g_captureMutex);
-  std::string result;
-  for (const std::string& summary : g_captureSummaries) {
-    if (!result.empty()) result += " | ";
-    result += summary;
-  }
-  return result;
-}
-
-void PatchDescriptorProbe(void**, uintptr_t, uintptr_t) {}
-
-void LogDescriptorProbe() {
-  _MESSAGE("%s: draw texture capture: %llu draws, %llu PSO binds, %llu tables, %llu heap binds",
-           kPluginName, static_cast<unsigned long long>(g_drawCalls.load(std::memory_order_relaxed)),
-           static_cast<unsigned long long>(g_pipelineCalls.load(std::memory_order_relaxed)),
-           static_cast<unsigned long long>(g_tableCalls.load(std::memory_order_relaxed)),
-           static_cast<unsigned long long>(g_heapCalls.load(std::memory_order_relaxed)));
-  LogRootSignatureCapture();
 }

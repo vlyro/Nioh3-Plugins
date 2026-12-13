@@ -19,14 +19,6 @@ inline uint32_t TileBlockColumns(uint32_t blockBytes) {
   return blockBytes == 0 ? 0 : 1024 / blockBytes;
 }
 
-inline uint32_t BlockColumnsFor(uint64_t width) {
-  return static_cast<uint32_t>((width + 3) / 4);
-}
-
-inline uint32_t BlockRowsFor(uint64_t height) {
-  return static_cast<uint32_t>((height + 3) / 4);
-}
-
 // True when mip 0 can be described as whole 64KB tiles: a whole number of tiles across and down.
 inline bool IsTileAligned(uint32_t columns, uint32_t rows, uint32_t blockBytes,
                           uint32_t& tilesX, uint32_t& tilesY) {

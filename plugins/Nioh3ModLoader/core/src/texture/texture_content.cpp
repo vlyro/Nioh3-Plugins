@@ -98,43 +98,7 @@ struct ContentEntry {
 constexpr uint32_t kMaxEntries = 2048;
 ContentEntry g_entries[kMaxEntries];
 std::atomic<uint32_t> g_count{0};
-std::atomic<uint32_t> g_copies{0};
-// Where the destination that IS in our texture set gets filtered out. Without these the log
-// only said '0 hashed' and there was no way to tell which condition rejected the copies.
-std::atomic<uint32_t> g_inSet{0};
-std::atomic<uint32_t> g_inSetType1{0};
-std::atomic<uint32_t> g_inSetSub0{0};
-std::atomic<uint32_t> g_inSetBc{0};
-std::atomic<uint32_t> g_srcType0{0};
-
-// Resource-to-resource copies: dst <- src. The data chain for a texture is
-// buffer -> staging texture -> the texture the shader samples, so knowing who copied from
-// whom is what turns a hashed staging texture into the final resource.
-struct Derivation {
-  uintptr_t dst;
-  uintptr_t src;
-};
-constexpr uint32_t kMaxDerivations = 32768;  // one level's copies alone filled 8192
-Derivation g_derivations[kMaxDerivations];
-std::atomic<uint32_t> g_derivationCount{0};
-
-void RecordDerivation(uintptr_t dst, uintptr_t src) {
-  if (dst == 0 || src == 0 || dst == src) return;
-  const uint32_t index = g_derivationCount.load(std::memory_order_relaxed);
-  if (index >= kMaxDerivations) return;
-  g_derivations[index].dst = dst;
-  g_derivations[index].src = src;
-  g_derivationCount.store(index + 1, std::memory_order_release);
-}
-std::atomic<uint32_t> g_srcNull{0};
-std::atomic<uint32_t> g_partial{0};
-std::atomic<uint32_t> g_notKnown{0};
-std::atomic<uint32_t> g_hashZero{0};
-std::atomic<uint32_t> g_ok{0};
 std::atomic<uint32_t> g_geometryLogged{0};
-std::atomic<uint32_t> g_inSetTooBig{0};
-std::atomic<uint32_t> g_alreadyDone{0};
-std::atomic<uint64_t> g_hashedBytes{0};
 
 // Hashing megabytes on the copy thread must not happen for every copy, only for the few
 // hundred texture uploads. This caps the damage if a driver ever re-uploads a texture: the
@@ -265,9 +229,6 @@ void HookCapture(void* self, const void* dst, uint32_t dstX, uint32_t dstY, uint
         ::EnsureTextureContentSet();
         inSet = InTextureSet(dstResource);
       }
-      if (inSet) g_inSet.fetch_add(1, std::memory_order_relaxed);
-      if (inSet && dstLocation->type != 0) g_inSetType1.fetch_add(1, std::memory_order_relaxed);
-
       if (inSet && dstLocation->type == 0) {
         const auto* srcLocation = static_cast<const CopyLocation*>(src);
         const uint32_t subresource =
@@ -329,39 +290,29 @@ void HookCapture(void* self, const void* dst, uint32_t dstX, uint32_t dstY, uint
             }
           }
         }
-        if (subresource != 0) {
-          g_inSetSub0.fetch_add(1, std::memory_order_relaxed);
-        } else if (srcLocation->type != 1) {
-          g_srcType0.fetch_add(1, std::memory_order_relaxed);  // copy from another resource
-          RecordDerivation(dstResource, reinterpret_cast<uintptr_t>(srcLocation->resource));
-        } else if (srcLocation->resource == nullptr) {
-          g_srcNull.fetch_add(1, std::memory_order_relaxed);
-        } else if (AlreadyRecorded(dstResource)) {
-          g_alreadyDone.fetch_add(1, std::memory_order_relaxed);
-        } else {
+        // Content is only worth hashing when this is mip 0 of a BC texture we know, the copy comes
+        // from a mappable buffer rather than another resource, and the destination was not hashed
+        // already. The conditions used to be counted instead of documented, which is what these
+        // read as now.
+        if (subresource == 0 && srcLocation->type == 1 && srcLocation->resource != nullptr &&
+            !AlreadyRecorded(dstResource)) {
           uint32_t width = 0, height = 0, mips = 0, format = 0;
-          if (!IsKnownTexture(dstResource, &width, &height, &mips, &format)) {
-            g_notKnown.fetch_add(1, std::memory_order_relaxed);
-          } else if (BlockBytesForFormat(format) == 0) {
-            g_inSetBc.fetch_add(1, std::memory_order_relaxed);
-          } else if (g_geometryLogged.fetch_add(1, std::memory_order_relaxed) < 24) {
+          const bool known = IsKnownTexture(dstResource, &width, &height, &mips, &format);
+          if (known && BlockBytesForFormat(format) != 0 &&
+              g_geometryLogged.fetch_add(1, std::memory_order_relaxed) < 24) {
             _MESSAGE("%s: copy dst=0x%llX %ux%u fmt %u mips %u | src %ux%u off=0x%llX pitch=%u sub=%u",
                      kPluginName, static_cast<unsigned long long>(dstResource), width, height,
                      format, mips, srcLocation->width, srcLocation->height,
                      static_cast<unsigned long long>(srcLocation->offset), srcLocation->rowPitch,
                      subresource);
           }
-          if (srcLocation->width != width || srcLocation->height != height) {
+          if (known && srcLocation->width == width && srcLocation->height == height) {
             // The engine splits a large upload into several copies (row bands or blocks).
             // Hashing the first one would hash a fragment, so only a footprint that covers
             // the whole mip 0 is accepted.
-            g_partial.fetch_add(1, std::memory_order_relaxed);
-          } else {
             const uint64_t rowPitch = srcLocation->rowPitch;
             const uint64_t span = rowPitch * srcLocation->height;
-            if (span == 0 || span > kMaxHashBytes) {
-              g_inSetTooBig.fetch_add(1, std::memory_order_relaxed);
-            } else {
+            if (span != 0 && span <= kMaxHashBytes) {
               void* vtable = nullptr;
               std::memcpy(&vtable, srcLocation->resource, sizeof(vtable));
               FnMap map = nullptr;
@@ -397,10 +348,6 @@ void HookCapture(void* self, const void* dst, uint32_t dstX, uint32_t dstY, uint
                     entry.tick = GetTickCount64();
                     entry.resource.store(dstResource, std::memory_order_release);
                     g_count.store(index + 1, std::memory_order_release);
-                    g_hashedBytes.fetch_add(span, std::memory_order_relaxed);
-                    g_ok.fetch_add(1, std::memory_order_relaxed);
-                  } else {
-                    g_hashZero.fetch_add(1, std::memory_order_relaxed);
                   }
                 }
               }
@@ -408,7 +355,6 @@ void HookCapture(void* self, const void* dst, uint32_t dstX, uint32_t dstY, uint
           }
         }
       }
-      g_copies.fetch_add(1, std::memory_order_relaxed);
     }
   } catch (...) {
   }
@@ -433,7 +379,6 @@ void HookCopyResource(void* self, void* dst, void* src) {
       inSet = InTextureSet(dstResource);
     }
     if (inSet) {
-      RecordDerivation(dstResource, reinterpret_cast<uintptr_t>(src));
       TextureInfo info{};
       if (GetTextureInfoForResource(dstResource, &info)) {
         CaptureTextureResourceCopy(dstResource, static_cast<ID3D12Resource*>(src), info);
@@ -456,7 +401,6 @@ void HookCopyBufferRegion(void* self, void* dst, uint64_t dstOffset, void* src, 
   try {
     const uintptr_t dstResource = reinterpret_cast<uintptr_t>(dst);
     if (InTextureSet(dstResource)) {
-      RecordDerivation(dstResource, reinterpret_cast<uintptr_t>(src));
       g_copyResourceEdges.fetch_add(1, std::memory_order_relaxed);
     }
   } catch (...) {
@@ -487,17 +431,6 @@ uint64_t HashTextureContent(const void* data, uint32_t width, uint32_t height, u
     MixBytes(hash, bytes + static_cast<size_t>(row) * rowPitch, rowBytes);
   }
   return hash;
-}
-
-void ObserveCommandListForTextures(void* commandList) {
-  // Only remembers the pointer: the patch is applied by the worker, never from the replay
-  // thread in the middle of recording. Kept up to date rather than latched, so a field that
-  // was still empty on the first token is not remembered as the answer.
-  if (commandList == nullptr) return;
-  void* vtable = nullptr;
-  std::memcpy(&vtable, commandList, sizeof(vtable));
-  if (vtable == nullptr) return;
-  g_commandList.store(commandList, std::memory_order_release);
 }
 
 void EnsureTextureContentSet() {
@@ -671,9 +604,6 @@ void PatchCommandListCopy(void* list) {
             reinterpret_cast<void**>(&g_origCopyResource));
   patchSlot(kVtableCopyBufferRegion, reinterpret_cast<void*>(&HookCopyBufferRegion),
             reinterpret_cast<void**>(&g_origCopyBufferRegion));
-  // The renderer binds descriptors per draw on this same list; the probe watches that.
-  PatchDescriptorProbe(vtable, d3d12.start, d3d12.end);
-
   if (!g_listHooked.exchange(true, std::memory_order_acq_rel)) {
     _MESSAGE("%s: texture content - command list 0x%llX hooked at creation (CopyTextureRegion=%p)",
              kPluginName, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(list)),
@@ -1093,14 +1023,6 @@ void SetSrvSubstitutionCallback(SrvSubstitutionCallback callback) {
   g_srvSubstitution = callback;
 }
 
-void SetDescriptorCopyObserver(DescriptorCopyObserver observer) {
-  g_descriptorCopyObserver = observer;
-}
-
-void SetDescriptorCopySuppressed(bool suppressed) {
-  g_copySuppressed = suppressed;
-}
-
 void SetTextureCopySuppressed(bool suppressed) {
   g_textureCopySuppressed = suppressed;
 }
@@ -1288,104 +1210,6 @@ void InstallTextureContentAtDeviceCreation() {
   }
 }
 
-void InstallTextureContentHook() {
-  if (g_origCopyTextureRegion != nullptr) return;  // already live
-  void* commandList = g_commandList.load(std::memory_order_acquire);
-  if (commandList == nullptr) return;  // the token hook has not run yet
-  if (g_attempts.fetch_add(1, std::memory_order_acq_rel) >= kMaxAttempts) return;
-  try {
-    // Verified against the engine's own bind handler (rva 0x116260):
-    //   mov rcx,[rbx+0x580] / mov rax,[rcx] / call qword ptr [rax+0x160]
-    // so the replay context really does hold the command list at +0x580.
-    void** vtable = nullptr;
-    std::memcpy(&vtable, commandList, sizeof(vtable));
-    if (vtable == nullptr) {
-      _MESSAGE("%s: texture content - command list 0x%llX has no vtable", kPluginName,
-               static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(commandList)));
-      return;
-    }
-    // Only patch when this really is a D3D12 command list: slot 0x160 (IASetVertexBuffers)
-    // must be code inside D3D12Core. Patching a wrapper's table would redirect a method
-    // that is not CopyTextureRegion.
-    const ModuleRange d3d12 = FindD3D12Range();
-    void* setVertexBuffers = vtable[0x160 / sizeof(void*)];
-    if (d3d12.start == 0 || reinterpret_cast<uintptr_t>(setVertexBuffers) < d3d12.start ||
-        reinterpret_cast<uintptr_t>(setVertexBuffers) >= d3d12.end) {
-      _MESSAGE("%s: texture content - command list 0x%llX is not a D3D12 object (slot 0x160=%p)",
-               kPluginName, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(commandList)),
-               setVertexBuffers);
-      return;
-    }
-
-    const uintptr_t slot = kVtableCopyTextureRegion / sizeof(void*);
-    void* original = vtable[slot];
-    if (original == nullptr) {
-      _MESSAGE("%s: texture content - CommandList vtable slot 0x80 is empty", kPluginName);
-      return;
-    }
-    _MESSAGE("%s: texture content - commandList=0x%llX vtable=0x%llX slot160=%p slot80=%p",
-             kPluginName, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(commandList)),
-             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(vtable)), setVertexBuffers,
-             original);
-
-    // The original is published before the slot is overwritten: the store below is what
-    // makes the hook reachable, so it must never be reachable with a null original.
-    g_origCopyTextureRegion = reinterpret_cast<FnCopyTextureRegion>(original);
-
-    DWORD previous = 0;
-    if (VirtualProtect(&vtable[slot], sizeof(void*), PAGE_READWRITE, &previous) == 0) {
-      _MESSAGE("%s: texture content - vtable not writable (%lu)", kPluginName, GetLastError());
-      g_origCopyTextureRegion = nullptr;
-      return;
-    }
-    vtable[slot] = reinterpret_cast<void*>(&HookCapture);
-    VirtualProtect(&vtable[slot], sizeof(void*), previous, &previous);
-    _MESSAGE("%s: texture content - hook live via command list vtable (original %p)", kPluginName,
-             original);
-
-    // The list in the replay context is only one of the classes the engine uses; a texture
-    // upload may run on a copy-queue list, whose vtable is a different one. Every vtable
-    // that holds the same CopyTextureRegion implementation at slot 0x80 is patched too -
-    // the shape (QI/AddRef/Release at 0,0x8,0x10 and IASetVertexBuffers at 0x160 all inside
-    // D3D12Core) is what makes a candidate a command list table and not some random array
-    // of function pointers.
-    uint32_t candidates = 0;
-    uint32_t patched = 0;
-    const auto* bytes = reinterpret_cast<const uint8_t*>(d3d12.start);
-    const size_t size = d3d12.end - d3d12.start;
-    for (size_t offset = 0; offset + sizeof(void*) <= size; offset += sizeof(void*)) {
-      uintptr_t value = 0;
-      std::memcpy(&value, bytes + offset, sizeof(value));
-      if (value != reinterpret_cast<uintptr_t>(original)) continue;
-      ++candidates;
-      const uintptr_t slotAddress = d3d12.start + offset;
-      if (slotAddress < kVtableCopyTextureRegion) continue;
-      const uintptr_t table = slotAddress - kVtableCopyTextureRegion;
-      bool plausible = true;
-      for (const uintptr_t check : {uintptr_t{0x00}, uintptr_t{0x08}, uintptr_t{0x10},
-                                    uintptr_t{0x160}}) {
-        if (!CanReadKernel(table + check, sizeof(void*))) { plausible = false; break; }
-        uintptr_t fn = 0;
-        std::memcpy(&fn, reinterpret_cast<const void*>(table + check), sizeof(fn));
-        if (fn < d3d12.start || fn >= d3d12.end) { plausible = false; break; }
-      }
-      if (!plausible) continue;
-      DWORD old = 0;
-      if (VirtualProtect(reinterpret_cast<void*>(slotAddress), sizeof(void*), PAGE_READWRITE,
-                         &old) == 0) {
-        continue;
-      }
-      *reinterpret_cast<void**>(slotAddress) = reinterpret_cast<void*>(&HookCapture);
-      VirtualProtect(reinterpret_cast<void*>(slotAddress), sizeof(void*), old, &old);
-      ++patched;
-    }
-    _MESSAGE("%s: texture content - CopyTextureRegion tables: %u candidates, %u patched",
-             kPluginName, candidates, patched);
-  } catch (...) {
-    _MESSAGE("%s: texture content - install raised", kPluginName);
-  }
-}
-
 namespace {
 
 // A UPLOAD-heap texture is written by the CPU, so CopyTextureRegion never runs for it and
@@ -1513,78 +1337,6 @@ bool D3D12DeviceHookLive() {
   return g_deviceHooked.load(std::memory_order_acquire) && g_origCreateDevice != nullptr;
 }
 
-void RetryDeviceHook() {
-  if (D3D12DeviceHookLive()) return;
-  HMODULE d3d12 = GetModuleHandleW(L"d3d12.dll");
-  if (d3d12 != nullptr) HookD3D12Module(d3d12);
-}
-
-void LogTextureContentTable() {
-  HashUploadHeapTextures();
-  const uint32_t count = g_count.load(std::memory_order_acquire);
-  _MESSAGE("%s: texture content - %u textures hashed (%llu bytes, %u copies seen)", kPluginName,
-           count, static_cast<unsigned long long>(g_hashedBytes.load(std::memory_order_relaxed)),
-           g_copies.load(std::memory_order_relaxed));
-  _MESSAGE("%s: texture content - dst in set=%u (type1=%u) mip0=%u srcType0=%u srcNull=%u partial=%u already=%u notKnown=%u nonBC=%u tooBig=%u hashZero=%u ok=%u",
-           kPluginName, g_inSet.load(std::memory_order_relaxed),
-           g_inSetType1.load(std::memory_order_relaxed),
-           g_inSetSub0.load(std::memory_order_relaxed),
-           g_srcType0.load(std::memory_order_relaxed), g_srcNull.load(std::memory_order_relaxed),
-           g_partial.load(std::memory_order_relaxed),
-           g_alreadyDone.load(std::memory_order_relaxed), g_notKnown.load(std::memory_order_relaxed),
-           g_inSetBc.load(std::memory_order_relaxed), g_inSetTooBig.load(std::memory_order_relaxed),
-           g_hashZero.load(std::memory_order_relaxed), g_ok.load(std::memory_order_relaxed));
-  // Follow each hashed resource forward through the copy graph (up to three steps): the hash
-  // identifies whatever the bytes were uploaded into, and the texture the shader samples is
-  // the end of the chain that was copied from it.
-  uint32_t linked = 0;
-  const uint32_t derivations = g_derivationCount.load(std::memory_order_acquire);
-  for (uint32_t i = 0; i < count; ++i) {
-    const uintptr_t seed = g_entries[i].resource.load(std::memory_order_relaxed);
-    uintptr_t frontier[16] = {seed};
-    uint32_t frontierSize = 1;
-    for (uint32_t depth = 1; depth <= 3 && frontierSize != 0; ++depth) {
-      uintptr_t next[16] = {};
-      uint32_t nextSize = 0;
-      for (uint32_t f = 0; f < frontierSize; ++f) {
-        for (uint32_t d = 0; d < derivations; ++d) {
-          if (g_derivations[d].src != frontier[f]) continue;
-          const uintptr_t target = g_derivations[d].dst;
-          uint32_t width = 0, height = 0, mips = 0, format = 0;
-          if (!IsKnownTexture(target, &width, &height, &mips, &format)) continue;
-          _MESSAGE("%s: derived 0x%016llX -> res 0x%llX | %ux%u fmt %u mips %u | step %u",
-                   kPluginName, static_cast<unsigned long long>(g_entries[i].hash),
-                   static_cast<unsigned long long>(target), width, height, format, mips, depth);
-          ++linked;
-          if (nextSize < 16) next[nextSize++] = target;
-        }
-      }
-      for (uint32_t n = 0; n < nextSize; ++n) frontier[n] = next[n];
-      frontierSize = nextSize;
-    }
-  }
-  _MESSAGE("%s: texture content - %u derivations recorded, %u links from hashed textures, %u copy-resource edges",
-           kPluginName, derivations, linked, g_copyResourceEdges.load(std::memory_order_relaxed));
-
-  for (uint32_t i = 0; i < count; ++i) {
-    const ContentEntry& entry = g_entries[i];
-    _MESSAGE("%s: content 0x%016llX | res 0x%llX | %ux%u fmt %u mips %u | t=%llu", kPluginName,
-             static_cast<unsigned long long>(entry.hash),
-             static_cast<unsigned long long>(entry.resource.load(std::memory_order_relaxed)),
-             entry.width, entry.height, entry.format, entry.mips,
-             static_cast<unsigned long long>(entry.tick));
-  }
-}
-
-uintptr_t FindResourceByContentHash(uint64_t hash) {
-  const uint32_t count = g_count.load(std::memory_order_acquire);
-  for (uint32_t i = 0; i < count; ++i) {
-    if (g_entries[i].hash == hash) return g_entries[i].resource.load(std::memory_order_relaxed);
-  }
-  return 0;
-}
-
-
 bool FindShaderResourceViewDesc(uintptr_t handle, D3D12_SHADER_RESOURCE_VIEW_DESC* desc) {
   return FindOriginalShaderResourceView(handle, desc, nullptr) ||
          FindCachedShaderResourceView(handle, desc, nullptr);
@@ -1598,10 +1350,6 @@ uintptr_t FindShaderResourceViewResource(uintptr_t handle) {
   return resource;
 }
 
-
-void FreezeShaderResourceView(uintptr_t handle) {
-  FreezeCachedShaderResourceView(handle);
-}
 
 namespace {
 

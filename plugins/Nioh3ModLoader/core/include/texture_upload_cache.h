@@ -33,7 +33,6 @@ uint32_t MergeTextureTiles(const D3D12_RESOURCE_DESC& desc, uint32_t format, boo
 // whether the destination's tiles were ever mapped. Set the resource that is being exported;
 // every capture decision for it is then logged without the usual per-message rate limits.
 void SetDiagnosticTextureResource(uintptr_t resource);
-uintptr_t DiagnosticTextureResource();
 
 // Residency accounting: ID3D12CommandQueue::UpdateTileMappings tells us how many 64KB tiles of a
 // tiled (reserved) resource the engine has actually mapped. A tile that was never mapped cannot

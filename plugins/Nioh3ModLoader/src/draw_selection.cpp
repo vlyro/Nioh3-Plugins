@@ -208,7 +208,6 @@ bool GetSelectedDraw(SelectedDraw& draw) {
   draw.kind = row.kind;
   draw.count = row.count;
   draw.start = row.start;
-  draw.topology = row.topology;
   draw.stride = row.stride;
   draw.ib = row.ib;
   for (int i = 0; i < kStreamSlots; ++i) draw.vb[i] = row.vb[i];

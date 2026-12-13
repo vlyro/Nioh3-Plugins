@@ -36,7 +36,6 @@ void RunDrawSelectionTests() {
   row.count = 456;
   row.start = 12;
   row.stride = 56;
-  row.topology = 3;
   row.ib = 0x1000;
   row.vb[0] = 0x2000;
   row.hits = 100;

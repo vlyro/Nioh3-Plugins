@@ -17,6 +17,6 @@
 
 #include "plugin.h"
 
-// Hooks 3C/3D/69/6A (and the marker tokens when LogMarkers is on). Returns false when no
-// draw token could be hooked - the probe would report nothing in that case.
+// Hooks 3C/3D/69/6A. Returns false when no draw token could be hooked - the probe would report
+// nothing in that case.
 bool InstallTokenHooks();

@@ -35,26 +35,14 @@ struct MeshView {
   std::atomic<uint32_t> slot{0};
 };
 
-// `size` (and `format` for the index view) describe our own buffer. Passing 0 falls back to the
-// legacy g_ownVbBytes / g_ownIbBytes / g_ownIbFormat globals, which only make sense for a single
-// package - pass the slot's own values when more than one package can be loaded.
-uintptr_t EnsureMeshView(MeshView& state, uintptr_t buffer, uintptr_t reference, uint64_t size = 0,
-                         bool forceRebuild = false);
-uintptr_t EnsureMeshIbView(MeshView& state, uintptr_t buffer, uintptr_t reference, uint64_t size = 0,
-                           uint32_t format = 0);
+// `size` (and `format` for the index view) describe our own buffer and are required. The view is
+// cached per slot: it is rebuilt only when the engine's reference view object changes (a resource
+// reload) or when our buffer was rebuilt.
+uintptr_t EnsureMeshView(MeshView& state, uintptr_t buffer, uintptr_t reference, uint64_t size);
+uintptr_t EnsureMeshIbView(MeshView& state, uintptr_t buffer, uintptr_t reference, uint64_t size,
+                           uint32_t format);
 
-extern std::atomic<uint64_t> g_ownVbBytes;   // byte size of our vertex buffer
-extern std::atomic<uint64_t> g_ownIbBytes;   // byte size of our index buffer
-extern std::atomic<uint32_t> g_ownIbFormat;  // DXGI_FORMAT_R16_UINT / R32_UINT
-
-// Resolves the engine's vertex view constructor. Called once at initialize.
+// Resolves the engine's vertex view constructor. Called once at initialize. Optional: when the
+// rva does not resolve, EnsureMeshView builds the vertex view by copying the engine's own
+// reference view (the way the index view is always built) and logs the downgrade once.
 void InstallKtglViews();
-
-// Returns the view to bind in place of `buffer`, rebuilding it when the engine swapped
-// its own view object (`reference`) or when our buffer changed (a mesh reload).
-uintptr_t EnsureOwnView(uintptr_t buffer, uintptr_t reference);
-uintptr_t EnsureOwnIbView(uintptr_t buffer, uintptr_t reference);
-
-// The vertex view currently in use, or 0. Lets the replacement code ignore the views it
-// created itself when it samples the bound buffer.
-uintptr_t CurrentOwnView();

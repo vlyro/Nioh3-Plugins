@@ -39,13 +39,8 @@ struct DrawBoundTexture {
 
 void ObserveDrawBindingCommandList(void* commandList);
 void InstallDrawBindingHooks();
-void RequestDrawTextureCapture(uint32_t count, uint32_t start, uintptr_t vb = 0, uintptr_t ib = 0);
 void RequestDrawTextureCaptures(const std::vector<DrawTextureCaptureRequest>& requests);
 void ArmDrawTextureCapture(const DrawSample& sample, uint32_t count, uint32_t start);
 void DisarmDrawTextureCapture();
 bool WaitDrawTextureCapture(uint32_t timeoutMs);
 std::vector<DrawBoundTexture> CapturedDrawTextures();
-std::string DrawTextureCaptureSummary();
-
-void PatchDescriptorProbe(void** vtable, uintptr_t d3d12Start, uintptr_t d3d12End);
-void LogDescriptorProbe();

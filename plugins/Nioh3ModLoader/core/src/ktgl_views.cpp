@@ -54,52 +54,104 @@ uintptr_t ReadResource(uintptr_t buffer) {
   return resource;
 }
 
-}  // namespace
+uint64_t ResourceGpuAddress(uintptr_t resource) {
+  if (resource == 0) return 0;
+  // Slot 11 of the object's *vtable*, not of the object: read the vtable pointer first.
+  // Getting this wrong calls whatever sits at object+0x58 and faults.
+  void* vtable = nullptr;
+  std::memcpy(&vtable, reinterpret_cast<const void*>(resource), sizeof(vtable));
+  if (vtable == nullptr) return 0;
+  FnGetGpuAddress getAddress = nullptr;
+  std::memcpy(&getAddress, static_cast<const uint8_t*>(vtable) + 0x58, sizeof(getAddress));
+  return getAddress != nullptr ? getAddress(reinterpret_cast<void*>(resource)) : 0;
+}
 
-std::atomic<uint64_t> g_ownVbBytes{0};
-std::atomic<uint64_t> g_ownIbBytes{0};
-std::atomic<uint32_t> g_ownIbFormat{0};
+}  // namespace
 
 void InstallKtglViews() {
   // Fills a KTGL view from a GpuBuffer's ID3D12Resource. Resolved by rva only: it is
   // called from the 3C token, never hooked.
+  //
+  // This is the one address the geometry replacement needs that has no signature, so a moved
+  // rva used to disable the whole plugin without saying anything: every EnsureMeshView call
+  // returned 0 and the bind substitution silently never happened. CopyEngineVertexView now
+  // builds the same view from the engine's own reference view, so a missing constructor is a
+  // logged downgrade instead of a silent failure.
   const uintptr_t viewInit = Resolve(kRvaKtglViewInit, "KtglViewInit");
-  if (viewInit != 0) g_ktglViewInit = reinterpret_cast<FnKtglViewInit>(viewInit);
+  if (viewInit != 0) {
+    g_ktglViewInit = reinterpret_cast<FnKtglViewInit>(viewInit);
+    _MESSAGE("%s: view constructor at 0x%llX - own views are built by the engine",
+             kPluginName, static_cast<unsigned long long>(viewInit));
+  } else {
+    _MESSAGE("%s: view constructor not resolved - own views will be copied from the engine's "
+             "reference view (geometry replacement keeps working, one log line per view)",
+             kPluginName);
+  }
 }
 
-uintptr_t CurrentOwnView() {
-  return g_ownView.view.load(std::memory_order_acquire);
+// Builds a vertex view without the engine's constructor: a byte copy of the engine's own view
+// with the pointer fields replaced, exactly how the index view is built. The 3C handler reads
+// +0x40/+0x50/+0x58 itself, so a copy carrying a real GPU address and a zero offset is enough.
+// Only reached when KtglViewInit could not be resolved; the constructor stays preferred because
+// it also produces the flag words at +0x88/+0x8C from the engine's own descriptor.
+static bool CopyEngineVertexView(uint8_t* view, uintptr_t resource, uintptr_t reference,
+                                 uint64_t size) {
+  if (reference == 0) return false;
+  const uint64_t address = ResourceGpuAddress(resource);
+  if (address == 0) return false;
+  std::memcpy(view, reinterpret_cast<const void*>(reference), 0xC0);
+  const uintptr_t self = reinterpret_cast<uintptr_t>(view);
+  const uintptr_t flags = self + 0x88;
+  const uintptr_t shadow = self + 0x8C;
+  const uint32_t offset = 0;
+  std::memcpy(view + 0x10, &resource, sizeof(resource));
+  std::memcpy(view + 0x20, &flags, sizeof(flags));
+  std::memcpy(view + 0x28, &shadow, sizeof(shadow));
+  std::memcpy(view + 0x40, &address, sizeof(address));
+  std::memcpy(view + 0x50, &offset, sizeof(offset));
+  std::memcpy(view + 0x58, &size, sizeof(size));
+  return true;
 }
 
-uintptr_t EnsureMeshView(MeshView& state, uintptr_t buffer, uintptr_t reference, uint64_t size,
-                         bool forceRebuild) {
+uintptr_t EnsureMeshView(MeshView& state, uintptr_t buffer, uintptr_t reference, uint64_t size) {
   MeshView& g_ownView = state;
   const uintptr_t existing = g_ownView.view.load(std::memory_order_acquire);
-  if (!forceRebuild && existing != 0 &&
+  if (existing != 0 &&
       g_ownView.reference.load(std::memory_order_acquire) == reference &&
       g_ownView.buffer.load(std::memory_order_acquire) == buffer) {
     return existing;
   }
   if (buffer == 0) return 0;
-  if (g_ktglViewInit == nullptr) return 0;
 
   const uint32_t slot = g_ownView.slot.fetch_add(1, std::memory_order_relaxed) & 1u;
   uint8_t* const view = g_ownView.storage[slot];
   std::memset(view, 0, sizeof(g_ownView.storage[0]));
 
   try {
-    (void)reference;
-
     const uintptr_t resource = ReadResource(buffer);
-    if (size == 0) size = g_ownVbBytes.load(std::memory_order_acquire);
     if (resource == 0 || size == 0) return 0;
 
-    ViewDesc desc{};
-    desc.offset = 0;
-    desc.size = size;
-    desc.type = 0;
-    desc.flag = 0;
-    g_ktglViewInit(view, reinterpret_cast<void*>(resource), view + 0x88, view + 0x8C, &desc, 0);
+    const bool viaConstructor = g_ktglViewInit != nullptr;
+    if (viaConstructor) {
+      ViewDesc desc{};
+      desc.offset = 0;
+      desc.size = size;
+      desc.type = 0;
+      desc.flag = 0;
+      g_ktglViewInit(view, reinterpret_cast<void*>(resource), view + 0x88, view + 0x8C, &desc, 0);
+    } else if (!CopyEngineVertexView(view, resource, reference, size)) {
+      // Neither route can produce a view: say so instead of returning a silent 0.
+      static std::atomic<uint64_t> copyFailures{0};
+      if (copyFailures.fetch_add(1, std::memory_order_relaxed) < 4) {
+        _MESSAGE("%s: own VB view cannot be built - no constructor and nothing to copy from "
+                 "(buffer=0x%llX res=0x%llX ref=0x%llX size=%llu)",
+                 kPluginName, static_cast<unsigned long long>(buffer),
+                 static_cast<unsigned long long>(resource),
+                 static_cast<unsigned long long>(reference),
+                 static_cast<unsigned long long>(size));
+      }
+      return 0;
+    }
 
     if (reference != 0) {
       for (const uintptr_t offset : kViewCopiedFields) {
@@ -125,9 +177,10 @@ uintptr_t EnsureMeshView(MeshView& state, uintptr_t buffer, uintptr_t reference,
                     sizeof(uint64_t));
       }
     }
-    _MESSAGE("%s: own view built #%u - view=0x%llX res=0x%llX size=%llu | "
+    _MESSAGE("%s: own view built #%u (%s) - view=0x%llX res=0x%llX size=%llu | "
              "ours +40=%llX +48=%llX +50=%llX +58=%llX | ref +40=%llX +48=%llX +50=%llX +58=%llX",
-             kPluginName, builds, static_cast<unsigned long long>(address),
+             kPluginName, builds, viaConstructor ? "constructor" : "copied",
+             static_cast<unsigned long long>(address),
              static_cast<unsigned long long>(resource), static_cast<unsigned long long>(size),
              static_cast<unsigned long long>(ours[0]), static_cast<unsigned long long>(ours[1]),
              static_cast<unsigned long long>(ours[2]), static_cast<unsigned long long>(ours[3]),
@@ -146,7 +199,8 @@ uintptr_t EnsureMeshView(MeshView& state, uintptr_t buffer, uintptr_t reference,
         std::memcpy(&engine, reinterpret_cast<const uint8_t*>(reference) + offset, sizeof(engine));
         if (mine == engine) continue;
         const int written = std::snprintf(diff + used, sizeof(diff) - used, " +%02X:%llX/%llX",
-                                          offset, static_cast<unsigned long long>(mine),
+                                          static_cast<unsigned>(offset),
+                                          static_cast<unsigned long long>(mine),
                                           static_cast<unsigned long long>(engine));
         if (written <= 0 || used + static_cast<size_t>(written) >= sizeof(diff)) break;
         used += static_cast<size_t>(written);
@@ -171,27 +225,16 @@ uintptr_t EnsureMeshIbView(MeshView& state, uintptr_t buffer, uintptr_t referenc
 
   try {
     const uintptr_t resource = ReadResource(buffer);
-    if (size == 0) size = g_ownIbBytes.load(std::memory_order_acquire);
     if (resource == 0 || size == 0) {
       _MESSAGE("%s: own IB view skipped - res=0x%llX size=%llu", kPluginName,
                static_cast<unsigned long long>(resource), static_cast<unsigned long long>(size));
       return 0;
     }
 
-    // Slot 11 of the object's *vtable*, not of the object: read the vtable pointer
-    // first. Getting this wrong calls whatever sits at object+0x58 and faults.
-    void* vtable = nullptr;
-    std::memcpy(&vtable, reinterpret_cast<const void*>(resource), sizeof(vtable));
-    FnGetGpuAddress getAddress = nullptr;
-    if (vtable != nullptr) {
-      std::memcpy(&getAddress, static_cast<const uint8_t*>(vtable) + 0x58, sizeof(getAddress));
-    }
-    const uint64_t address =
-        getAddress != nullptr ? getAddress(reinterpret_cast<void*>(resource)) : 0;
+    const uint64_t address = ResourceGpuAddress(resource);
     if (address == 0) {
-      _MESSAGE("%s: own IB view skipped - no GPU address (res=0x%llX vtable=0x%llX)", kPluginName,
-               static_cast<unsigned long long>(resource),
-               static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(vtable)));
+      _MESSAGE("%s: own IB view skipped - no GPU address (res=0x%llX)", kPluginName,
+               static_cast<unsigned long long>(resource));
       return 0;
     }
 
@@ -201,7 +244,6 @@ uintptr_t EnsureMeshIbView(MeshView& state, uintptr_t buffer, uintptr_t referenc
     std::memcpy(view, reinterpret_cast<const void*>(reference), 0xC0);
 
     const uint32_t bytes = static_cast<uint32_t>(size);
-    if (format == 0) format = g_ownIbFormat.load(std::memory_order_acquire);
     const uintptr_t self = reinterpret_cast<uintptr_t>(view);
     const uintptr_t flags = self + 0x88;
     const uintptr_t shadow = self + 0x8C;
@@ -230,12 +272,4 @@ uintptr_t EnsureMeshIbView(MeshView& state, uintptr_t buffer, uintptr_t referenc
   } catch (...) {
     return 0;
   }
-}
-
-uintptr_t EnsureOwnView(uintptr_t buffer, uintptr_t reference) {
-  return EnsureMeshView(g_ownView, buffer, reference);
-}
-
-uintptr_t EnsureOwnIbView(uintptr_t buffer, uintptr_t reference) {
-  return EnsureMeshIbView(g_ownIbView, buffer, reference);
 }

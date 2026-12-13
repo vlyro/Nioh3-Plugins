@@ -173,7 +173,6 @@ struct ModSlot {
   std::atomic<uint64_t> ibBytes{0};
   std::atomic<uint32_t> indexCount{0};
   std::atomic<bool> index32{false};
-  uint32_t builtStride = 0;  // vertex stride used to build the buffers (from the .fmt when present)
   uint64_t stamp = 0;
   bool buildFailed = false;
   MeshView vbView;
@@ -183,8 +182,6 @@ struct ModSlot {
   // the GPU could still be reading (visible as frame-to-frame flicker).
   uintptr_t vbViewRef = 0;
   uintptr_t ibViewRef = 0;
-  std::atomic<bool> forceVbRebuild{false};
-  std::atomic<bool> forceIbRebuild{false};
   // A reload replaces the engine's buffers but not their content. Re-adopting the pair keeps the
   // views alive without rebuilding them from scratch: the old view object is still valid.
   // deque, not vector: HideSpec holds atomics (no copy/move), and the set is only ever appended to
@@ -197,9 +194,6 @@ struct ModSlot {
   std::atomic<uint32_t> probeSeq{0};
   std::atomic<uintptr_t> probeVb{0};
   std::atomic<uintptr_t> probeIb{0};
-  std::atomic<uint32_t> probeCount{0};
-  std::atomic<uint32_t> probeStride{0};
-  std::atomic<uint32_t> probeStart{0};
   uint32_t probeSeen = 0;
   uint64_t probeNotBefore = 0;
   uint32_t probeLogs = 0;
@@ -213,7 +207,6 @@ struct ModSlot {
   uint32_t rejectionNext = 0;
   ProbeRejection rejections[8];
   uint32_t mismatchLogs = 0;
-  uint32_t bindFailLogs = 0;
   // Last time this slot actually replaced a draw. The unverified-pair hide only runs while this is
   // recent, so a pair the worker never accepts cannot keep the mesh invisible indefinitely.
   std::atomic<uint64_t> lastAppliedTick{0};
@@ -229,12 +222,9 @@ bool g_initialized = false;
 thread_local TextureOverrideArm g_armed[kMaxArmedOverrides];
 thread_local uint32_t g_armedCount = 0;
 
-std::atomic<uint64_t> g_diagVbSwaps{0};
-std::atomic<uint64_t> g_diagIbSwaps{0};
 std::atomic<uint64_t> g_diagDrawApplied{0};
 std::atomic<uint64_t> g_diagDrawMissed{0};
 std::atomic<uint64_t> g_diagHideUnverified{0};
-std::atomic<uint64_t> g_diagBindFail{0};
 std::atomic<uint64_t> g_diagAdopted{0};
 std::atomic<uint64_t> g_diagProbes{0};
 std::atomic<uint64_t> g_diagProbeMisses{0};
@@ -253,6 +243,16 @@ std::atomic<uint64_t> g_diagPrefetchAttempts{0};
 std::atomic<uint64_t> g_diagPrefetchHits{0};
 std::atomic<uint64_t> g_diagPrefetchMisses{0};
 std::atomic<uint64_t> g_diagPrefetchFailures{0};
+// A bind token that matches a package but cannot be substituted safely (see VertexBindOffsetOk).
+// Counted because the result would otherwise be an invisible garbage draw: nothing else in the
+// pipeline notices that the pair was rejected.
+std::atomic<uint64_t> g_diagBindGuards{0};
+// A draw that matched a package before any own view existed for it. Only the frames between "the
+// package is ready" and "the first bind was substituted" can be in that state.
+std::atomic<uint64_t> g_diagNativeViewMissing{0};
+// A draw that arrives bound to our view but does not match the package: the engine reads our
+// vertices with this draw's own count/stride, which cannot be undone from the draw token.
+std::atomic<uint64_t> g_diagWrongBoundDraw{0};
 
 uint64_t NowMicros() {
   static const double scale = [] {
@@ -884,8 +884,6 @@ void AdoptSourcePair(ModSlot& slot, uintptr_t vb, uintptr_t ib) {
   slot.sources.store(SourceSetPtr(next), std::memory_order_release);
   const bool first = !slot.verified.exchange(true, std::memory_order_acq_rel);
   if (!first && !added) return;
-  slot.forceVbRebuild.store(true, std::memory_order_release);
-  slot.forceIbRebuild.store(true, std::memory_order_release);
   slot.lastAdoptTick = GetTickCount64();
   g_diagAdopted.fetch_add(1, std::memory_order_relaxed);
   if (first) {
@@ -985,8 +983,7 @@ void ProcessSourceProbes() {
 }
 
 // Replay thread: publish a pair for the worker to validate. Never blocks and never read-backs.
-void RequestSourceProbe(ModSlot& slot, const DrawSample& sample, uint32_t count, uint32_t stride,
-                        uint32_t start) {
+void RequestSourceProbe(ModSlot& slot, const DrawSample& sample) {
   const uint64_t now = GetTickCount64();
   for (const auto& recent : g_recentProbes) {
     if (recent.vb != sample.vb0 || recent.ib != sample.ib) continue;
@@ -995,9 +992,6 @@ void RequestSourceProbe(ModSlot& slot, const DrawSample& sample, uint32_t count,
   g_recentProbes[g_recentProbeNext++ & 7] = RecentProbe{sample.vb0, sample.ib, now};
   slot.probeVb.store(sample.vb0, std::memory_order_relaxed);
   slot.probeIb.store(sample.ib, std::memory_order_relaxed);
-  slot.probeCount.store(count, std::memory_order_relaxed);
-  slot.probeStride.store(stride, std::memory_order_relaxed);
-  slot.probeStart.store(start, std::memory_order_relaxed);
   slot.probeSeq.fetch_add(1, std::memory_order_release);
 }
 
@@ -1315,13 +1309,6 @@ void BuildPending() {
     slot->indexCount.store(static_cast<uint32_t>(ib.size() / indexBytes),
                            std::memory_order_release);
     slot->index32.store(index32, std::memory_order_release);
-    // The KTGL view builders size the view from these globals, and nothing ever wrote them: every
-    // view build bailed out with size=0, so the bind-token substitution could never produce one.
-    g_ownVbBytes.store(vb.size(), std::memory_order_release);
-    g_ownIbBytes.store(ib.size(), std::memory_order_release);
-    g_ownIbFormat.store(index32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT,
-                        std::memory_order_release);
-    slot->builtStride = stride;
     slot->ready.store(true, std::memory_order_release);
     _MESSAGE("%s: mod buffers ready: %s | stride=%u index32=%d indices=%u", kPluginName,
              slot->key.c_str(), stride, index32 ? 1 : 0, slot->indexCount.load());
@@ -1395,123 +1382,9 @@ bool MatchesDraw(const ModSlot& slot, const DrawSample& sample, uint32_t count, 
   return true;
 }
 
-ID3D12GraphicsCommandList* ContextCommandList(void* ctx) {
-  if (ctx == nullptr) return nullptr;
-  return *reinterpret_cast<ID3D12GraphicsCommandList**>(static_cast<uint8_t*>(ctx) +
-                                                        kCtxCommandList);
-}
-
-uint32_t ReadContextU32(void* ctx, uintptr_t offset) {
-  uint32_t value = 0;
-  if (ctx != nullptr) std::memcpy(&value, static_cast<uint8_t*>(ctx) + offset, sizeof(value));
-  return value;
-}
-
-void WriteContextU32(void* ctx, uintptr_t offset, uint32_t value) {
-  if (ctx == nullptr) return;
-  std::memcpy(static_cast<uint8_t*>(ctx) + offset, &value, sizeof(value));
-}
-
-void WriteContextPointer(void* ctx, uintptr_t offset, uintptr_t value) {
-  if (ctx == nullptr) return;
-  std::memcpy(static_cast<uint8_t*>(ctx) + offset, &value, sizeof(value));
-}
-
-// The last vertex/index bind the engine recorded, so the engine's own view can be put back after a
-// swapped draw.
-struct BoundVertexView {
-  uintptr_t object = 0;
-  uint32_t offset = 0;
-  uint32_t stride = 0;
-};
-thread_local BoundVertexView g_boundVb[3];
-thread_local uintptr_t g_boundIb = 0;
-thread_local uint32_t g_engineVbOffset = 0;
-thread_local bool g_engineVbOffsetValid = false;
-
-// Rebuilds the view the engine's 3C handler would have produced for `object`:
-//   +0x40: 64-bit GPU base of the heap the buffer lives in (measured: 0xF53E00000, 0xF4A400000, ...)
-//   +0x50: 32-bit offset into that base
-//   +0x58: SizeInBytes
-// The two fields were previously read the other way round - the base from +0x50, which only holds
-// 32 bits, and the offset from +0x40 truncated to a uint32_t. That dropped the base entirely: the
-// restore bound BufferLocation 0x548E4310 where the engine's own view said 0xF548E4310, 64 GB off
-// (captured live on the scabbard with CE). The engine's "already bound" fast path then skipped the
-// bind that would have repaired it, so the bad view stayed in effect.
-bool EngineVertexView(uintptr_t object, uint32_t offset, uint32_t stride,
-                      D3D12_VERTEX_BUFFER_VIEW& view) {
-  if (object == 0) return false;
-  uint64_t base = 0;
-  uint32_t bufferOffset = 0;
-  uint32_t size = 0;
-  std::memcpy(&base, reinterpret_cast<const void*>(object + 0x40), sizeof(base));
-  std::memcpy(&bufferOffset, reinterpret_cast<const void*>(object + 0x50), sizeof(bufferOffset));
-  // The 3C handler builds SizeInBytes from this field, and D3D12's SizeInBytes is 32 bit.
-  std::memcpy(&size, reinterpret_cast<const void*>(object + 0x58), sizeof(size));
-  if (base == 0) return false;
-  view.BufferLocation = base + bufferOffset + offset;
-  view.SizeInBytes = size > offset ? size - offset : 0;
-  view.StrideInBytes = stride;
-  return view.SizeInBytes != 0;
-}
-
-// Our own buffers are engine buffer objects; the resource sits at +0x18 (see ktgl_views.h).
-ID3D12Resource* OwnBufferResource(uintptr_t object) {
-  if (object == 0) return nullptr;
-  return *reinterpret_cast<ID3D12Resource**>(object + kGpuBufferResourceOffset);
-}
-
-uint32_t OurVertexStride(const ModSlot& slot) {
-  // Recorded when the buffers were built: this runs on the replay thread, so no file access here.
-  return slot.builtStride != 0 ? slot.builtStride : slot.stride;
-}
-
-// Swaps the geometry of one draw: the engine's views are replaced on the command list and the
-// replay context is pointed at our buffers so a later bind of the same mesh is not skipped.
-bool BindOwnGeometry(ModSlot& slot, void* ctx, uint32_t indexOffset, std::string& error) {
-  auto* list = ContextCommandList(ctx);
-  if (list == nullptr) {
-    error = "no command list";
-    return false;
-  }
-  const uintptr_t ownVb = slot.vb.load(std::memory_order_acquire);
-  const uintptr_t ownIb = slot.ib.load(std::memory_order_acquire);
-  auto* vbResource = OwnBufferResource(ownVb);
-  auto* ibResource = OwnBufferResource(ownIb);
-  if (vbResource == nullptr || ibResource == nullptr) {
-    error = "buffers not ready";
-    return false;
-  }
-  const uint64_t vbBytes = slot.vbBytes.load(std::memory_order_acquire);
-  const uint64_t ibBytes = slot.ibBytes.load(std::memory_order_acquire);
-  if (vbBytes == 0 || ibBytes == 0) {
-    error = "buffers are empty";
-    return false;
-  }
-  D3D12_VERTEX_BUFFER_VIEW vertex{};
-  vertex.BufferLocation = vbResource->GetGPUVirtualAddress();
-  vertex.SizeInBytes = static_cast<uint32_t>(vbBytes);
-  vertex.StrideInBytes = OurVertexStride(slot);
-  D3D12_INDEX_BUFFER_VIEW indices{};
-  indices.BufferLocation = ibResource->GetGPUVirtualAddress();
-  indices.SizeInBytes = static_cast<uint32_t>(ibBytes);
-  indices.Format =
-      slot.index32.load(std::memory_order_acquire) ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT;
-  list->IASetVertexBuffers(0, 1, &vertex);
-  list->IASetIndexBuffer(&indices);
-  WriteContextPointer(ctx, kCtxVertexBuffer, ownVb);
-  WriteContextPointer(ctx, kCtxBoundIb, ownIb);
-  WriteContextU32(ctx, kCtxVbOffset, 0);
-  slot.forceVbRebuild.store(false, std::memory_order_release);
-  slot.forceIbRebuild.store(false, std::memory_order_release);
-  g_diagVbSwaps.fetch_add(1, std::memory_order_relaxed);
-  g_diagIbSwaps.fetch_add(1, std::memory_order_relaxed);
-  (void)indexOffset;
-  return true;
-}
-
-
-
+// The index range is the only thing a draw token still has to change: the bind itself was already
+// replaced with our own view (see ApplyModVertexBinding), so the engine binds and draws the
+// replacement geometry itself.
 // Registered as the SRV substitution callback; defined below.
 bool SubstituteModTexture(uintptr_t resource, D3D12_SHADER_RESOURCE_VIEW_DESC& desc,
                           uintptr_t& replacement);
@@ -1554,13 +1427,10 @@ void PollMods(bool force) {
   const uint64_t now = GetTickCount64();
   if (now - g_lastDiagLog < 5000) return;
   g_lastDiagLog = now;
-  _MESSAGE("%s: mod diag: vbSwap=%llu ibSwap=%llu drawApplied=%llu drawMissed=%llu hideUnverified=%llu bindFail=%llu adopt=%llu probe=%llu probeMiss=%llu hide=%llu hideVerify=%llu texRewrite=%llu texUnknown=%llu descCopy=%llu tileWrite=%llu tileDirty=%llu tileFail=%llu texPathWrite=%llu texPathCopy=%llu texPathView=%llu gpuSubmit=%llu gpuWaitUs=%llu texWriteUs=%llu prefetch=%llu/%llu/%llu/%llu",
-           kPluginName, static_cast<unsigned long long>(g_diagVbSwaps.load(std::memory_order_relaxed)),
-           static_cast<unsigned long long>(g_diagIbSwaps.load(std::memory_order_relaxed)),
-           static_cast<unsigned long long>(g_diagDrawApplied.load(std::memory_order_relaxed)),
+  _MESSAGE("%s: mod diag: drawApplied=%llu drawMissed=%llu hideUnverified=%llu adopt=%llu probe=%llu probeMiss=%llu hide=%llu hideVerify=%llu texRewrite=%llu texUnknown=%llu descCopy=%llu tileWrite=%llu tileDirty=%llu tileFail=%llu texPathWrite=%llu texPathCopy=%llu texPathView=%llu gpuSubmit=%llu gpuWaitUs=%llu texWriteUs=%llu prefetch=%llu/%llu/%llu/%llu bindGuard=%llu nativeMiss=%llu wrongBind=%llu",
+           kPluginName, static_cast<unsigned long long>(g_diagDrawApplied.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagDrawMissed.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagHideUnverified.load(std::memory_order_relaxed)),
-           static_cast<unsigned long long>(g_diagBindFail.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagAdopted.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagProbes.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagProbeMisses.load(std::memory_order_relaxed)),
@@ -1579,9 +1449,12 @@ void PollMods(bool force) {
            static_cast<unsigned long long>(g_diagSubmitWaitUs.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagTiledWriteUs.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagPrefetchAttempts.load(std::memory_order_relaxed)),
-           static_cast<unsigned long long>(g_diagPrefetchMisses.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagPrefetchHits.load(std::memory_order_relaxed)),
-           static_cast<unsigned long long>(g_diagPrefetchFailures.load(std::memory_order_relaxed)));
+           static_cast<unsigned long long>(g_diagPrefetchMisses.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagPrefetchFailures.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagBindGuards.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagNativeViewMissing.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagWrongBoundDraw.load(std::memory_order_relaxed)));
 }
 
 void LogMods() {
@@ -1609,24 +1482,49 @@ void LogMods() {
 
 // Declared in core/include/ktgl_views.h; repeated here so this file does not have to pull the
 // header in for these symbols.
-uintptr_t EnsureMeshView(MeshView& state, uintptr_t buffer, uintptr_t reference, uint64_t size,
-                         bool forceRebuild);
+uintptr_t EnsureMeshView(MeshView& state, uintptr_t buffer, uintptr_t reference, uint64_t size);
 uintptr_t EnsureMeshIbView(MeshView& state, uintptr_t buffer, uintptr_t reference, uint64_t size,
                            uint32_t format);
-extern std::atomic<uint64_t> g_ownVbBytes;
-extern std::atomic<uint64_t> g_ownIbBytes;
-extern std::atomic<uint32_t> g_ownIbFormat;
+
+// The engine's 3C handler builds BufferLocation from the token, not from our view object:
+//   BufferLocation = [our view +40] + [our view +50] + token offset   (our +50 is 0)
+// so a non-zero token offset shifts the whole replacement mesh, and our view has no way to express
+// it. Keeping the engine's geometry for that frame is strictly better than drawing a shifted one.
+// It has been 0 in every measured bind.
+//
+// The header's top byte is *not* the stride: treating it as one was measured to drop 8-12 binds of
+// a working package on every resource reload (the byte read 116 while the package and every other
+// bind of the same package read 32), and the draw token - which sees the stride the engine actually
+// uses - never reported a mismatch. The stride is therefore validated where it is authoritative:
+// MatchesDraw compares sample.stride with the package's stride on every draw.
+bool VertexBindOffsetOk(const ModSlot& slot, uint32_t offset) {
+  if (offset == 0) return true;
+  g_diagBindGuards.fetch_add(1, std::memory_order_relaxed);
+  static std::atomic<uint64_t> logs{0};
+  if (logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+    _MESSAGE("%s: bind left on the engine view: %s | token offset=%u is not zero", kPluginName,
+             slot.key.c_str(), offset);
+  }
+  return false;
+}
 
 // Maps one of a slot's accepted source views to the KTGL view wrapping our buffer. The engine's own
 // constructor built that view, so its +40/+50/+58 layout is exactly what the 3C/3D handlers read.
-uintptr_t SubstituteBindView(uintptr_t object, bool indexBuffer) {
+// `offset` is the bind token's own offset, checked for a vertex bind only: the index token carries
+// none (the 3D handler passes &obj[0x40] to IASetIndexBuffer verbatim).
+uintptr_t SubstituteBindView(uintptr_t object, bool indexBuffer, uint32_t offset) {
   if (object == 0) return 0;
   const auto snapshot = GetSnapshot();
   for (ModSlot* slot : *snapshot) {
     if (!slot->enabled || !slot->ready.load(std::memory_order_acquire)) continue;
     const auto sources = slot->sources.load(std::memory_order_acquire);
     if (sources == nullptr) continue;
-    if (!(indexBuffer ? sources->ContainsIb(object) : sources->ContainsVb(object))) continue;
+    if (indexBuffer) {
+      if (!sources->ContainsIb(object)) continue;
+    } else {
+      if (!sources->ContainsVb(object)) continue;
+      if (!VertexBindOffsetOk(*slot, offset)) continue;
+    }
     const uintptr_t buffer = (indexBuffer ? slot->ib : slot->vb).load(std::memory_order_acquire);
     if (buffer == 0) continue;
     // Per-slot view storage, so two packages never share one view object.
@@ -1647,23 +1545,17 @@ bool ApplyModVertexBinding(uint32_t* payload) {
   if (payload == nullptr || (payload[0] & 0xFF) != 0x3C) return false;
   uint64_t object = 0;
   std::memcpy(&object, payload + 2, sizeof(object));
-  g_boundVb[0].object = static_cast<uintptr_t>(object);
-  g_boundVb[0].offset = payload[1];
-  g_boundVb[0].stride = 0;
-  g_engineVbOffset = payload[1];
-  g_engineVbOffsetValid = true;
   // Rewriting the payload only works when the replacement is a KTGL view: the engine's handler
   // reads +40/+50/+58 itself, so a GpuBuffer (0 at +40/+50, a pointer at +58) would bind a garbage
-  // address. Off by default because the engine's "payload equals context, skip the bind" fast path
-  // has to stay consistent with whatever is really bound.
-  if (g_config.nativeBindSubstitution) {
-    const uintptr_t replacement = SubstituteBindView(static_cast<uintptr_t>(object), false);
-    if (replacement != 0) {
-      object = replacement;
-      std::memcpy(payload + 2, &object, sizeof(object));
-      g_boundVb[0].object = replacement;
-      return true;
-    }
+  // address. The rewrite is kept rather than restored because the engine's "payload equals
+  // context, skip the bind" fast path compares the two: they stay consistent only while the
+  // payload keeps pointing at the view that is actually bound.
+  const uintptr_t replacement =
+      SubstituteBindView(static_cast<uintptr_t>(object), false, payload[1]);
+  if (replacement != 0) {
+    object = replacement;
+    std::memcpy(payload + 2, &object, sizeof(object));
+    return true;
   }
   return false;
 }
@@ -1672,15 +1564,11 @@ bool ApplyModIndexBinding(uint32_t* payload) {
   if (payload == nullptr || (payload[0] & 0xFF) != 0x3D) return false;
   uint64_t object = 0;
   std::memcpy(&object, payload + 1, sizeof(object));
-  g_boundIb = static_cast<uintptr_t>(object);
-  if (g_config.nativeBindSubstitution) {
-    const uintptr_t replacement = SubstituteBindView(static_cast<uintptr_t>(object), true);
-    if (replacement != 0) {
-      object = replacement;
-      std::memcpy(payload + 1, &object, sizeof(object));
-      g_boundIb = replacement;
-      return true;
-    }
+  const uintptr_t replacement = SubstituteBindView(static_cast<uintptr_t>(object), true, 0);
+  if (replacement != 0) {
+    object = replacement;
+    std::memcpy(payload + 1, &object, sizeof(object));
+    return true;
   }
   return false;
 }
@@ -1698,23 +1586,49 @@ bool ApplyModDraw(const DrawSample& sample, uint32_t count, uint32_t start, uint
   const auto snapshot = GetSnapshot();
   for (ModSlot* slot : *snapshot) {
     if (!slot->enabled) continue;
-    if (!MatchesDraw(*slot, sample, count, start)) continue;
-    if (!slot->ready.load(std::memory_order_acquire)) continue;
-    // Bind substitution already put our view into the token, so this draw arrives bound to our
-    // geometry: only the index range is left to rewrite and nothing has to be restored.
-    if (g_config.nativeBindSubstitution) {
-      const uintptr_t ownView = slot->vbView.view.load(std::memory_order_acquire);
-      const uint32_t substituted = slot->indexCount.load(std::memory_order_acquire);
-      if (ownView != 0 && sample.vb0 == ownView && substituted != 0) {
-        payload[3] = 0;
-        payload[4] = substituted;
-        g_diagDrawApplied.fetch_add(1, std::memory_order_relaxed);
-        slot->lastAppliedTick.store(GetTickCount64(), std::memory_order_relaxed);
-        if (!slot->appliedLogged.exchange(true, std::memory_order_acq_rel)) {
-          _MESSAGE("%s: mod applied (native bind): %s | view=0x%llX indices=%u", kPluginName,
-                   slot->key.c_str(), static_cast<unsigned long long>(ownView), substituted);
+    if (!MatchesDraw(*slot, sample, count, start)) {
+      // The one state this path cannot back out of: the bind token was substituted, so the draw is
+      // about to read our vertices, but the draw's own count/start/stride disagree with the package.
+      // Nothing is restorable (the payload is the engine's recorded data), so name it - this is the
+      // only way a wrong bind shows up as anything but silent garbage.
+      const uintptr_t boundView = slot->vbView.view.load(std::memory_order_acquire);
+      if (boundView != 0 && sample.vb0 == boundView && sample.ok) {
+        g_diagWrongBoundDraw.fetch_add(1, std::memory_order_relaxed);
+        static std::atomic<uint64_t> logs{0};
+        if (logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+          _MESSAGE("%s: draw is bound to our view but does not match the package: %s | draw "
+                   "count=%u stride=%u start=%u, package count=%u stride=%u start=%u",
+                   kPluginName, slot->key.c_str(), count, sample.stride, start, slot->count,
+                   slot->stride, slot->start);
         }
-        return false;
+      }
+      continue;
+    }
+    if (!slot->ready.load(std::memory_order_acquire)) continue;
+    // The bind token already points at our view, so this draw arrives bound to the replacement
+    // geometry: the index range is all that is left to rewrite.
+    const uintptr_t ownView = slot->vbView.view.load(std::memory_order_acquire);
+    const uint32_t substituted = slot->indexCount.load(std::memory_order_acquire);
+    if (ownView != 0 && sample.vb0 == ownView && substituted != 0) {
+      payload[3] = 0;
+      payload[4] = substituted;
+      g_diagDrawApplied.fetch_add(1, std::memory_order_relaxed);
+      slot->lastAppliedTick.store(GetTickCount64(), std::memory_order_relaxed);
+      if (!slot->appliedLogged.exchange(true, std::memory_order_acq_rel)) {
+        _MESSAGE("%s: mod applied: %s | view=0x%llX indices=%u", kPluginName, slot->key.c_str(),
+                 static_cast<unsigned long long>(ownView), substituted);
+      }
+      return false;
+    }
+    // No view has ever been built for this slot. Only the first frames after the package finished
+    // loading can be in that state (the bind was recorded before a source pair was accepted), and
+    // the pair is not accepted yet either, so nothing further is done for this draw.
+    if (ownView == 0) {
+      g_diagNativeViewMissing.fetch_add(1, std::memory_order_relaxed);
+      static std::atomic<uint64_t> logs{0};
+      if (logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+        _MESSAGE("%s: no own view yet for %s - the token replacement has not run once",
+                 kPluginName, slot->key.c_str());
       }
     }
     const auto sources = slot->sources.load(std::memory_order_acquire);
@@ -1722,7 +1636,7 @@ bool ApplyModDraw(const DrawSample& sample, uint32_t count, uint32_t start, uint
     if (!known) {
       // A pair that was never hashed may be this package after a resource reload; only a readback
       // can tell, so ask the worker for one.
-      RequestSourceProbe(*slot, sample, count, sample.stride, start);
+      RequestSourceProbe(*slot, sample);
       g_diagDrawMissed.fetch_add(1, std::memory_order_relaxed);
       // Meanwhile the engine would draw the un-modded mesh for exactly these frames, which is the
       // flicker. Hide the draw instead, but only while this slot is demonstrably live: the window
@@ -1749,60 +1663,11 @@ bool ApplyModDraw(const DrawSample& sample, uint32_t count, uint32_t start, uint
       }
       continue;
     }
-    const uint32_t indexCount = slot->indexCount.load(std::memory_order_acquire);
-    if (indexCount == 0) continue;
-    std::string error;
-    // A bind that fails here falls through to the engine's own draw, which is the same visible
-    // result as an unverified pair: one frame of the un-modded mesh. Count it, or the flicker has
-    // no metric at all (drawMissed only covers the !known branch).
-    if (!BindOwnGeometry(*slot, ctx, 0, error)) {
-      g_diagBindFail.fetch_add(1, std::memory_order_relaxed);
-      if (slot->bindFailLogs < 4) {
-        ++slot->bindFailLogs;
-        _MESSAGE("%s: mod bind failed: %s | %s", kPluginName, slot->key.c_str(), error.c_str());
-      }
-      continue;
-    }
-    // Index range of the draw: from the first index, the whole replacement mesh.
-    payload[3] = 0;
-    payload[4] = indexCount;
-    g_diagDrawApplied.fetch_add(1, std::memory_order_relaxed);
-    slot->lastAppliedTick.store(GetTickCount64(), std::memory_order_relaxed);
-    if (!slot->appliedLogged.exchange(true, std::memory_order_acq_rel)) {
-      _MESSAGE("%s: mod applied: %s | vb=0x%llX view=0x%llX", kPluginName, slot->key.c_str(),
-               static_cast<unsigned long long>(slot->vb.load(std::memory_order_acquire)),
-               static_cast<unsigned long long>(sample.vb0));
-    }
-    return true;
+    // The pair is accepted but this draw still carries the engine's view: the bind token was
+    // recorded before the source pair was adopted, so the next frame picks it up. Nothing to do.
+    continue;
   }
   return false;
-}
-
-void RestoreModDrawBinding(void* ctx, const DrawSample& sample) {
-  if (ctx == nullptr) return;
-  auto* list = ContextCommandList(ctx);
-  if (list == nullptr) return;
-  D3D12_VERTEX_BUFFER_VIEW vertex{};
-  uint32_t offset = 0;
-  uint32_t stride = sample.stride;
-  if (g_boundVb[0].object == sample.vb0) {
-    offset = g_boundVb[0].offset;
-    if (g_boundVb[0].stride != 0) stride = g_boundVb[0].stride;
-  }
-  if (EngineVertexView(sample.vb0, offset, stride, vertex)) {
-    list->IASetVertexBuffers(0, 1, &vertex);
-  }
-  if (sample.ib != 0) {
-    // The engine's 3D handler hands &object[0x40] to IASetIndexBuffer, so the view is stored inline
-    // at that offset.
-    list->IASetIndexBuffer(reinterpret_cast<const D3D12_INDEX_BUFFER_VIEW*>(sample.ib + 0x40));
-  }
-  WriteContextPointer(ctx, kCtxVertexBuffer, sample.vb0);
-  WriteContextPointer(ctx, kCtxBoundIb, sample.ib);
-  if (g_engineVbOffsetValid) {
-    WriteContextU32(ctx, kCtxVbOffset, g_engineVbOffset);
-    g_engineVbOffsetValid = false;
-  }
 }
 
 // Replay thread. Never reads geometry back: that is a GPU round trip, and doing it here put a full

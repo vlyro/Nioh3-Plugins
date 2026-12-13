@@ -62,3 +62,19 @@ std::filesystem::path PluginDirectory();
 bool InsideText(uintptr_t address);
 uintptr_t Resolve(uintptr_t rva, const char* name);
 uintptr_t ResolveFn(const char* name, const char* pattern, uintptr_t rva);
+
+// The signature half of ResolveFn, on its own: 0 when the pattern is missing or does not match
+// exactly once. Callers that have another way in (the token table) try this first and fall back.
+uintptr_t ResolveBySignature(const char* name, const char* pattern);
+
+// True when the pattern matches at exactly this address (used to check a function did not move).
+bool PatternMatchesAt(uintptr_t address, const char* pattern);
+
+// Resolve by rva and keep the result only if the function still starts with the pattern's bytes.
+// A moved rva almost always lands inside .text, pointing at whatever took that spot.
+uintptr_t ResolveGuarded(uintptr_t rva, const char* name, const char* pattern);
+
+// Logs the first bytes at a resolved function, before it is hooked. Called only when the signature
+// stopped matching, so a game update prints exactly what a new pattern is built from - the exe's
+// .text is encrypted on disk, so the bytes can only come from the live process.
+void LogEntryBytes(const char* name, uintptr_t address);

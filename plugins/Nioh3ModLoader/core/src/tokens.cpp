@@ -26,6 +26,24 @@ constexpr uintptr_t kRvaTokDrawIndexed = 0x1167D4;    // tok 6A  indexed draw
 constexpr uintptr_t kRvaTokSetVb = 0x116260;          // tok 3C  vertex buffer bind
 constexpr uintptr_t kRvaTokSetIb = 0x114A20;          // tok 3D  index buffer bind
 
+// Signatures come first because they survive a rebuild that moves the handler; the token table
+// and the rvas above are the fallbacks. Taken from the live process: the exe ships .text
+// encrypted, so these bytes can not be read from the file. The two draw handlers differ by one
+// byte (add rax, 0Ch versus 04h - 6A skips the topology word in the stream), which is what keeps
+// their patterns apart.
+constexpr const char* kSigTokDrawIndexed =
+    "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 30 48 8B 02 4C 8B C2 48 8B D9 8B 10 "
+    "48 83 C0 0C 49 89 00 C1 EA 10 8B 38 48 83 C0 04 49 89 00 8B 30";
+constexpr const char* kSigTokDraw =
+    "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 30 48 8B 02 4C 8B C2 48 8B D9 8B 10 "
+    "48 83 C0 04 49 89 00 C1 EA 10 8B 38 48 83 C0 04 49 89 00 8B 30";
+constexpr const char* kSigTokSetVb =
+    "48 89 5C 24 18 55 56 57 41 56 41 57 48 83 EC 50 48 8B 05 ? ? ? ? 48 33 C4 "
+    "48 89 44 24 40 48 8B 02 48 8B D9 8B 28 4C 8D 40 04 4C 89 02";
+constexpr const char* kSigTokSetIb =
+    "48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 41 56 48 83 EC 40 48 83 02 04 48 8B F9 "
+    "48 8B 02 8B 58 04 44 8B 00 48 83 C0 08 48 C1 E3 20 49 0B D8 48 89 02 48 39 59 30";
+
 // Opcode bytes as observed in the stream; a wrong function fails this test.
 constexpr uint32_t kOpDraw = 0x69;
 constexpr uint32_t kOpDrawIndexed = 0x6A;
@@ -126,6 +144,7 @@ void HookDrawIndexed(void* ctx, void** stream) {
 
 struct TokenTarget {
   const char* name;
+  const char* pattern;
   uint32_t opcode;
   uintptr_t fallbackRva;
   FnTok detour;
@@ -134,13 +153,13 @@ struct TokenTarget {
 };
 
 TokenTarget g_targets[] = {
-    {"SynTokDrawIndexed (tok 6A)", kOpDrawIndexed, kRvaTokDrawIndexed, &HookDrawIndexed,
-     &g_origDrawIndexed, &g_hookDrawIndexed},
-    {"SynTokDraw (tok 69)", kOpDraw, kRvaTokDraw, &HookDraw, &g_origDraw, &g_hookDraw},
-    {"SynTokSetVertexBufferTracked (tok 3C)", kOpSetVb, kRvaTokSetVb, &HookSetVertexBuffer,
-     &g_origSetVb, &g_hookSetVb},
-    {"SynTokSetIndexBuffer (tok 3D)", kOpSetIb, kRvaTokSetIb, &HookSetIndexBuffer, &g_origSetIb,
-     &g_hookSetIb},
+    {"SynTokDrawIndexed (tok 6A)", kSigTokDrawIndexed, kOpDrawIndexed, kRvaTokDrawIndexed,
+     &HookDrawIndexed, &g_origDrawIndexed, &g_hookDrawIndexed},
+    {"SynTokDraw (tok 69)", kSigTokDraw, kOpDraw, kRvaTokDraw, &HookDraw, &g_origDraw, &g_hookDraw},
+    {"SynTokSetVertexBufferTracked (tok 3C)", kSigTokSetVb, kOpSetVb, kRvaTokSetVb,
+     &HookSetVertexBuffer, &g_origSetVb, &g_hookSetVb},
+    {"SynTokSetIndexBuffer (tok 3D)", kSigTokSetIb, kOpSetIb, kRvaTokSetIb, &HookSetIndexBuffer,
+     &g_origSetIb, &g_hookSetIb},
 };
 
 uintptr_t FromTokenTable(const TokenTarget& t) {
@@ -157,14 +176,21 @@ uintptr_t FromTokenTable(const TokenTarget& t) {
   return entry;
 }
 
-uintptr_t ResolveToken(const TokenTarget& t, const char*& how) {
+uintptr_t ResolveToken(const TokenTarget& t, const char*& how, bool& usedSignature) {
+  usedSignature = false;
+  const uintptr_t bySignature = ResolveBySignature(t.name, t.pattern);
+  if (bySignature != 0) {
+    how = "signature";
+    usedSignature = true;
+    return bySignature;
+  }
   const uintptr_t address = FromTokenTable(t);
   if (address != 0) {
     how = "token table";
     return address;
   }
   how = "rva";
-  return Resolve(t.fallbackRva, t.name);
+  return ResolveGuarded(t.fallbackRva, t.name, t.pattern);
 }
 
 }  // namespace
@@ -174,7 +200,8 @@ bool InstallTokenHooks() {
     int hooked = 0;
     for (const TokenTarget& t : g_targets) {
       const char* how = "?";
-      const uintptr_t address = ResolveToken(t, how);
+      bool usedSignature = false;
+      const uintptr_t address = ResolveToken(t, how, usedSignature);
       if (address == 0) {
         _MESSAGE("%s: %s not found (%s) - not hooked", kPluginName, t.name, how);
         continue;
@@ -183,6 +210,8 @@ bool InstallTokenHooks() {
       _MESSAGE("%s: %s via %s at 0x%llX (rva 0x%llX)", kPluginName, t.name, how,
                static_cast<unsigned long long>(address),
                static_cast<unsigned long long>(address - base));
+      // Only when the pattern stopped matching: these are the bytes a new pattern is built from.
+      if (!usedSignature) LogEntryBytes(t.name, address);
 
       *t.hook =
           safetyhook::create_inline(reinterpret_cast<void*>(address), reinterpret_cast<void*>(t.detour));

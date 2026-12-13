@@ -69,19 +69,36 @@ uint64_t ResourceGpuAddress(uintptr_t resource) {
 }  // namespace
 
 void InstallKtglViews() {
-  // Fills a KTGL view from a GpuBuffer's ID3D12Resource. Resolved by rva only: it is
-  // called from the 3C token, never hooked.
+  // Fills a KTGL view from a GpuBuffer's ID3D12Resource. It is called from the 3C token, never
+  // hooked, so the token table does not know it either.
   //
-  // This is the one address the geometry replacement needs that has no signature, so a moved
-  // rva used to disable the whole plugin without saying anything: every EnsureMeshView call
-  // returned 0 and the bind substitution silently never happened. CopyEngineVertexView now
-  // builds the same view from the engine's own reference view, so a missing constructor is a
-  // logged downgrade instead of a silent failure.
-  const uintptr_t viewInit = Resolve(kRvaKtglViewInit, "KtglViewInit");
+  // The image holds a second function that is byte-identical for its first 82 bytes - a different
+  // view type, same prologue, same two vtable calls, only the offset constants differ after that.
+  // So the pattern has to run past the divergence to be unique, and it must not pin the vtable
+  // displacement (that is a module offset and moves with the code).
+  //
+  // The prologue on its own is the fallback guard, not a search key: it matches both copies, but
+  // at the rva it only has to prove this is still that function and not whatever took the slot.
+  // A moved rva then ends up on CopyEngineVertexView instead of being called with our view as the
+  // output buffer.
+  constexpr const char* kSigKtglViewInit =
+      "48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 41 56 48 83 EC 20 83 61 08 00 "
+      "48 8D 05 ? ? ? ? 48 89 01 4C 8B F1 48 89 51 10 49 8B F9 48 8B 02 48 8B CA "
+      "49 8B D8 48 8B F2 FF 50 08 49 83 66 18 00 48 8B CE 49 83 66 30 00 49 83 66 38 00 "
+      "49 89 5E 20 49 89 7E 28 48 8B 06 FF 50 58";
+  constexpr const char* kSigKtglViewInitPrologue =
+      "48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 41 56 48 83 EC 20 83 61 08 00";
+  uintptr_t viewInit = ResolveBySignature("KtglViewInit", kSigKtglViewInit);
+  const bool bySignature = viewInit != 0;
+  if (!bySignature) {
+    viewInit = ResolveGuarded(kRvaKtglViewInit, "KtglViewInit", kSigKtglViewInitPrologue);
+    if (viewInit != 0) LogEntryBytes("KtglViewInit", viewInit);
+  }
   if (viewInit != 0) {
     g_ktglViewInit = reinterpret_cast<FnKtglViewInit>(viewInit);
-    _MESSAGE("%s: view constructor at 0x%llX - own views are built by the engine",
-             kPluginName, static_cast<unsigned long long>(viewInit));
+    _MESSAGE("%s: view constructor at 0x%llX via %s - own views are built by the engine",
+             kPluginName, static_cast<unsigned long long>(viewInit),
+             bySignature ? "signature" : "rva");
   } else {
     _MESSAGE("%s: view constructor not resolved - own views will be copied from the engine's "
              "reference view (geometry replacement keeps working, one log line per view)",

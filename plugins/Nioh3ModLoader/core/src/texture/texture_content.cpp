@@ -1376,7 +1376,18 @@ void InstallEngineViewHooks() {
   static bool attempted = false;
   if (attempted) return;
   attempted = true;
-  const uintptr_t target = Resolve(0x2F03FA8, "GfxCreateShaderResourceView");
+  // The wrapper that forwards a view creation to the D3D12 vtable. Its body is duplicated once in
+  // the image with identical bytes, so the pattern runs past the ret into the next function to
+  // stay unique - a copy that nothing calls would look like a hook that never fires.
+  constexpr const char* kSigEngineCreateSrv =
+      "48 83 EC 28 48 8B 02 4C 8D 42 50 48 8B 52 08 4C 8B C9 48 8B C8 4C 8B 10 "
+      "41 FF 92 90 00 00 00 33 C0 48 83 C4 28 C3 CC CC 48 83 EC 38 48 8B 02 4C";
+  uintptr_t target = ResolveBySignature("GfxCreateShaderResourceView", kSigEngineCreateSrv);
+  if (target == 0) {
+    target = ResolveGuarded(0x2F03FA8, "GfxCreateShaderResourceView", kSigEngineCreateSrv);
+    // Only when the pattern stopped matching: these are the bytes a new pattern is built from.
+    if (target != 0) LogEntryBytes("GfxCreateShaderResourceView", target);
+  }
   if (target == 0) return;
   g_engineCreateShaderResourceViewHook = safetyhook::create_inline(
       reinterpret_cast<void*>(target), reinterpret_cast<void*>(&HookEngineCreateShaderResourceView));

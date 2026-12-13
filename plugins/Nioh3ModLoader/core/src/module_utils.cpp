@@ -113,7 +113,9 @@ uintptr_t ResolveFn(const char* name, const char* pattern, uintptr_t rva) {
     return bySignature;
   }
   if (rva == 0) return 0;  // no fallback: base+0 points at the headers, not at code
-  return ResolveGuarded(rva, name, pattern);
+  const uintptr_t guarded = ResolveGuarded(rva, name, pattern);
+  if (guarded != 0) LogEntryBytes(name, guarded);
+  return guarded;
 }
 
 // Logs the first bytes of a resolved function. Called only when the signature stopped matching, so

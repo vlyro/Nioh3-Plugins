@@ -1382,12 +1382,8 @@ void InstallEngineViewHooks() {
   constexpr const char* kSigEngineCreateSrv =
       "48 83 EC 28 48 8B 02 4C 8D 42 50 48 8B 52 08 4C 8B C9 48 8B C8 4C 8B 10 "
       "41 FF 92 90 00 00 00 33 C0 48 83 C4 28 C3 CC CC 48 83 EC 38 48 8B 02 4C";
-  uintptr_t target = ResolveBySignature("GfxCreateShaderResourceView", kSigEngineCreateSrv);
-  if (target == 0) {
-    target = ResolveGuarded(0x2F03FA8, "GfxCreateShaderResourceView", kSigEngineCreateSrv);
-    // Only when the pattern stopped matching: these are the bytes a new pattern is built from.
-    if (target != 0) LogEntryBytes("GfxCreateShaderResourceView", target);
-  }
+  const uintptr_t target =
+      ResolveFn("GfxCreateShaderResourceView", kSigEngineCreateSrv, 0x2F03FA8);
   if (target == 0) return;
   g_engineCreateShaderResourceViewHook = safetyhook::create_inline(
       reinterpret_cast<void*>(target), reinterpret_cast<void*>(&HookEngineCreateShaderResourceView));

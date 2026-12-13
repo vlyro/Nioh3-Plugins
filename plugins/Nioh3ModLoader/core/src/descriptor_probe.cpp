@@ -346,8 +346,11 @@ void ApplyDrawTextureOverrides(void* list) {
       std::string error;
       if (!ApplyTextureOverride(arms[i], descriptor, original, error)) {
         g_overrideSkipped[slotIndex].fetch_add(1, std::memory_order_relaxed);
-        static uint64_t reported = 0;
-        if (reported++ < 8) {
+        // Per slot, not one shared budget: when one slot fails first (t0 did, 716 times, during a
+        // glamour round trip) it used to consume every message, so the slot that kept failing for
+        // the rest of the session (t1, 15000 times) never appeared in the log at all.
+        static std::atomic<uint64_t> reported[16];
+        if (reported[slotIndex].fetch_add(1, std::memory_order_relaxed) < 4) {
           _MESSAGE("%s: texture override skipped ps=t%u: %s", kPluginName,
                    arms[i].shaderRegister, error.c_str());
         }

@@ -615,6 +615,20 @@ bool EnsureTiledWrite(uintptr_t original, const TextureOverrideArm& arm,
     } else if (target->generation != generation) {
       target->Reset(generation);
     }
+    // A recycled address can carry a different texture now. Without this the entry would either
+    // claim "our pixels are already there" for a texture the mod never wrote, or write the mod's
+    // chain into an unrelated one - the "the replacement landed on another model" report. The shape
+    // is what identifies the texture behind the address (the copy path tracks the same fields).
+    if (target->width != desc.Width || target->height != desc.Height ||
+        target->format != static_cast<uint32_t>(desc.Format) ||
+        target->mips != desc.MipLevels || target->arraySize != desc.DepthOrArraySize) {
+      target->Reset(generation);
+      target->width = desc.Width;
+      target->height = desc.Height;
+      target->format = static_cast<uint32_t>(desc.Format);
+      target->mips = desc.MipLevels;
+      target->arraySize = desc.DepthOrArraySize;
+    }
     // After Reset(), which clears it.
     target->blockBytes = CompressedBlockBytes(static_cast<uint32_t>(desc.Format));
   }

@@ -127,7 +127,7 @@ struct HideSpec {
     auto previous = sources.load(std::memory_order_acquire);
     auto next = std::make_shared<SourceSet>();
     if (previous != nullptr) *next = *previous;
-    const bool added = next->Add(vb, ib);
+    const bool added = next->Add(SourceSet::Capture(vb, ib));
     if (!added) return false;
     sources.store(SourceSetPtr(next), std::memory_order_release);
     verified.store(true, std::memory_order_release);
@@ -253,6 +253,10 @@ std::atomic<uint64_t> g_diagNativeViewMissing{0};
 // A draw that arrives bound to our view but does not match the package: the engine reads our
 // vertices with this draw's own count/stride, which cannot be undone from the draw token.
 std::atomic<uint64_t> g_diagWrongBoundDraw{0};
+// A draw bound to one of our views that belongs to another package (or to a pair that has since
+// stopped being live). Hashing such a pair can only fail - the range the package wants is larger
+// than the other slot's buffer - so the probe is skipped and this counts how often it mattered.
+std::atomic<uint64_t> g_diagForeignView{0};
 
 uint64_t NowMicros() {
   static const double scale = [] {
@@ -265,9 +269,6 @@ uint64_t NowMicros() {
   return static_cast<uint64_t>(static_cast<double>(counter.QuadPart) * scale);
 }
 uint64_t g_lastDiagLog = 0;
-// Set when a resource reload is detected; the worker then runs the same rescan the F9 hotkey does.
-std::atomic<bool> g_rescanRequested{false};
-uint64_t g_lastRescan = 0;
 
 ID3D12CommandQueue* g_uploadQueue = nullptr;
 
@@ -876,11 +877,17 @@ uint64_t HashSourcePair(const ModSlot& slot, uintptr_t vb, uintptr_t ib, uint64_
   return vbHash ^ ibHash;
 }
 
+// Drops the per-engine-resource texture bookkeeping (defined with the texture state below). Called
+// when a reload replaces the engine's resources; the mesh buffers and uploaded replacements survive.
+void InvalidateTextureState();
+
 void AdoptSourcePair(ModSlot& slot, uintptr_t vb, uintptr_t ib) {
   auto previous = slot.sources.load(std::memory_order_acquire);
   auto next = std::make_shared<SourceSet>();
   if (previous != nullptr) *next = *previous;
-  const bool added = next->Add(vb, ib);
+  // The pair is captured, not just its addresses: the engine reuses view objects across a resource
+  // reload, so the pointer that hashed to this package's bytes can later describe another mesh.
+  const bool added = next->Add(SourceSet::Capture(vb, ib));
   slot.sources.store(SourceSetPtr(next), std::memory_order_release);
   const bool first = !slot.verified.exchange(true, std::memory_order_acq_rel);
   if (!first && !added) return;
@@ -893,11 +900,20 @@ void AdoptSourcePair(ModSlot& slot, uintptr_t vb, uintptr_t ib) {
   } else {
     _MESSAGE("%s: mod source re-adopted: %s | vb=0x%llX ib=0x%llX", kPluginName, slot.key.c_str(),
              static_cast<unsigned long long>(vb), static_cast<unsigned long long>(ib));
-    // A re-adoption means the game reloaded this mesh's resources. Measured in game: pressing F9 after
-    // a reload restores geometry *and* textures, because the rescan drops the stale per-resource state
-    // (copied/written texture bookkeeping, verified view pairs) and re-uploads the replacements. Do the
-    // same automatically instead of asking the player to press F9.
-    g_rescanRequested.store(true, std::memory_order_release);
+    // A re-adoption means the game reloaded this mesh's resources, so the per-resource texture
+    // bookkeeping still points at the engine's old resources and has to be dropped. It does *not*
+    // mean the package has to be re-parsed: a full rescan rebuilt every mesh buffer and view and
+    // reused no uploaded texture, and during one glamour round trip the engine replaced the views
+    // often enough to run thirteen of them in eighty seconds. Only the texture state is stale.
+    InvalidateTextureState();
+    static std::atomic<uint64_t> reloadLogTick{0};
+    const uint64_t now = GetTickCount64();
+    uint64_t previous = reloadLogTick.load(std::memory_order_relaxed);
+    if (now - previous >= 2000 && reloadLogTick.compare_exchange_strong(previous, now)) {
+      _MESSAGE("%s: resource reload - stale texture state dropped (mesh buffers and uploaded "
+               "replacements are kept, no rescan)",
+               kPluginName);
+    }
   }
 }
 
@@ -1077,6 +1093,30 @@ std::atomic<uint64_t> g_diagTiledWrites{0};
 std::atomic<uint64_t> g_diagTiledDirty{0};
 std::atomic<uint64_t> g_diagTiledFailures{0};
 
+// The state a resource reload really invalidates: everything keyed by one of the engine's resources.
+// The uploaded replacements, the mip-chain cache and our own mesh buffers are keyed by our data and
+// stay valid, so they are deliberately not touched here.
+void InvalidateTextureState() {
+  {
+    std::lock_guard lock(g_textureMutex);
+    g_copiedTextures.clear();
+    g_copiedTextureCount.store(0, std::memory_order_release);
+    g_replacementTextures.clear();
+    g_textureTargets.clear();
+    g_overriddenDescriptors.clear();
+    g_overriddenCount.store(0, std::memory_order_release);
+    g_overriddenLow.store(0, std::memory_order_relaxed);
+    g_overriddenHigh.store(0, std::memory_order_relaxed);
+  }
+  {
+    std::lock_guard lock(g_tiledMutex);
+    // Not a clear(): the replay thread holds TiledTarget* across a GPU submission, and clearing the
+    // map underneath it was a use-after-free. Bumping the generation makes the entry reset on the
+    // next replay-thread visit instead, and keeps the bookkeeping that survives a reload.
+    g_tiledGeneration.fetch_add(1, std::memory_order_release);
+  }
+}
+
 
 // Called from the engine's CopyTiles hook for every tile upload; the engine streams constantly, so
 // this has to be free until a resource of ours is involved.
@@ -1120,28 +1160,9 @@ void ObserveTextureUpload(uintptr_t destination, uintptr_t source, uint32_t subr
 // --- scanning / building ----------------------------------------------------
 
 void ScanMods() {
-  // Any scan satisfies a pending reload rescan, whoever asked for it (the automatic path or the
-  // reload hotkey): otherwise pressing the hotkey right after a detected reload left the request
-  // set and the worker ran one more redundant scan two seconds later.
-  g_rescanRequested.store(false, std::memory_order_release);
-  {
-    std::lock_guard lock(g_textureMutex);
-    g_copiedTextures.clear();
-    g_copiedTextureCount.store(0, std::memory_order_release);
-    g_replacementTextures.clear();
-    g_textureTargets.clear();
-    g_overriddenDescriptors.clear();
-    g_overriddenCount.store(0, std::memory_order_release);
-    g_overriddenLow.store(0, std::memory_order_relaxed);
-    g_overriddenHigh.store(0, std::memory_order_relaxed);
-  }
-  {
-    std::lock_guard lock(g_tiledMutex);
-    // Not a clear(): the replay thread holds TiledTarget* across a GPU submission, and clearing the
-    // map underneath it was a use-after-free. Bumping the generation makes the entry reset on the
-    // next replay-thread visit instead, and keeps the bookkeeping that survives a reload.
-    g_tiledGeneration.fetch_add(1, std::memory_order_release);
-  }
+  // Parses the ini files and rebuilds every package, so it is a hotkey (F9) action: a resource
+  // reload only invalidates the per-resource texture state (see AdoptSourcePair).
+  InvalidateTextureState();
   const std::filesystem::path root = PluginDirectory().parent_path() / kModsDirectory;
   std::vector<std::unique_ptr<ModSlot>> parsed;
   if (IsModsRoot(root)) {
@@ -1408,18 +1429,6 @@ void PollMods(bool force) {
     g_initialized = true;
     ScanMods();
   }
-  // A detected resource reload runs the F9 path (measured in game: F9 after a reload restores both
-  // geometry and textures). Throttled so a burst of re-adoptions does not re-upload every texture.
-  if (g_rescanRequested.load(std::memory_order_acquire)) {
-    const uint64_t now = GetTickCount64();
-    if (now - g_lastRescan >= 2000) {
-      g_rescanRequested.store(false, std::memory_order_release);
-      g_lastRescan = now;
-      _MESSAGE("%s: resource reload detected - rescanning the mods (same as pressing the reload hotkey)",
-               kPluginName);
-      ScanMods();
-    }
-  }
   ProcessSourceProbes();
   ProcessHideProbes();
   VerifyPending();
@@ -1427,7 +1436,7 @@ void PollMods(bool force) {
   const uint64_t now = GetTickCount64();
   if (now - g_lastDiagLog < 5000) return;
   g_lastDiagLog = now;
-  _MESSAGE("%s: mod diag: drawApplied=%llu drawMissed=%llu hideUnverified=%llu adopt=%llu probe=%llu probeMiss=%llu hide=%llu hideVerify=%llu texRewrite=%llu texUnknown=%llu descCopy=%llu tileWrite=%llu tileDirty=%llu tileFail=%llu texPathWrite=%llu texPathCopy=%llu texPathView=%llu gpuSubmit=%llu gpuWaitUs=%llu texWriteUs=%llu prefetch=%llu/%llu/%llu/%llu bindGuard=%llu nativeMiss=%llu wrongBind=%llu",
+  _MESSAGE("%s: mod diag: drawApplied=%llu drawMissed=%llu hideUnverified=%llu adopt=%llu probe=%llu probeMiss=%llu hide=%llu hideVerify=%llu texRewrite=%llu texUnknown=%llu descCopy=%llu tileWrite=%llu tileDirty=%llu tileFail=%llu texPathWrite=%llu texPathCopy=%llu texPathView=%llu gpuSubmit=%llu gpuWaitUs=%llu texWriteUs=%llu prefetch=%llu/%llu/%llu/%llu bindGuard=%llu nativeMiss=%llu wrongBind=%llu foreignView=%llu",
            kPluginName, static_cast<unsigned long long>(g_diagDrawApplied.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagDrawMissed.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagHideUnverified.load(std::memory_order_relaxed)),
@@ -1454,7 +1463,8 @@ void PollMods(bool force) {
            static_cast<unsigned long long>(g_diagPrefetchFailures.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagBindGuards.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagNativeViewMissing.load(std::memory_order_relaxed)),
-           static_cast<unsigned long long>(g_diagWrongBoundDraw.load(std::memory_order_relaxed)));
+           static_cast<unsigned long long>(g_diagWrongBoundDraw.load(std::memory_order_relaxed)),
+           static_cast<unsigned long long>(g_diagForeignView.load(std::memory_order_relaxed)));
 }
 
 void LogMods() {
@@ -1578,6 +1588,22 @@ bool ApplyModIndexBinding(uint32_t* payload) {
 // stops matching altogether cannot hide its range forever.
 constexpr uint64_t kHideUnverifiedWindowMs = 3000;
 
+// True for either of the two build slots of either view of any package. A draw carrying one of these
+// is already bound to a replacement, so the pair cannot be an engine source: the range a package
+// wants is measured in its own mesh's vertices, and hashing another slot's buffer can only fail with
+// "geometry range is outside its view" - a failed probe per second, per package, forever.
+bool IsOwnViewPointer(uintptr_t pointer) {
+  if (pointer == 0) return false;
+  const auto snapshot = GetSnapshot();
+  for (ModSlot* slot : *snapshot) {
+    for (uint32_t i = 0; i < 2; ++i) {
+      if (reinterpret_cast<uintptr_t>(slot->vbView.storage[i]) == pointer) return true;
+      if (reinterpret_cast<uintptr_t>(slot->ibView.storage[i]) == pointer) return true;
+    }
+  }
+  return false;
+}
+
 bool ApplyModDraw(const DrawSample& sample, uint32_t count, uint32_t start, uint32_t* payload,
                   void* ctx) {
   if (!g_config.applyGeometry) return false;
@@ -1634,6 +1660,19 @@ bool ApplyModDraw(const DrawSample& sample, uint32_t count, uint32_t start, uint
     const auto sources = slot->sources.load(std::memory_order_acquire);
     const bool known = sources != nullptr && sources->Contains(sample.vb0, sample.ib);
     if (!known) {
+      // Bound to another package's view (or to a pair whose object no longer holds the hashed
+      // buffer): this draw is not this package's source, and a readback of it cannot succeed. Skip
+      // the probe so the failure does not keep re-arming the worker every second.
+      if (IsOwnViewPointer(sample.vb0) || IsOwnViewPointer(sample.ib)) {
+        g_diagForeignView.fetch_add(1, std::memory_order_relaxed);
+        static std::atomic<uint64_t> foreignLog{0};
+        if (foreignLog.fetch_add(1, std::memory_order_relaxed) < 8) {
+          _MESSAGE("%s: draw bound to another package's view, not probing it: %s | vb=0x%llX ib=0x%llX",
+                   kPluginName, slot->key.c_str(), static_cast<unsigned long long>(sample.vb0),
+                   static_cast<unsigned long long>(sample.ib));
+        }
+        continue;
+      }
       // A pair that was never hashed may be this package after a resource reload; only a readback
       // can tell, so ask the worker for one.
       RequestSourceProbe(*slot, sample);

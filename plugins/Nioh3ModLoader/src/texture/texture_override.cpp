@@ -60,15 +60,18 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
       }
     }
   }
-  if (haveOriginal && arm.resource != 0) {
-    // Remember original -> replacement so SRVs the engine builds from now on start out pointing at
-    // the replacement instead of being rewritten at every draw.
+  // The resource -> replacement map is what makes the engine build its own SRVs from the mod's
+  // texture, and it is keyed by a raw resource address. It must therefore only ever hold a resource
+  // that could *not* be written in place: registering a written one is both pointless (the engine's
+  // own resource already holds the mod's pixels) and dangerous, because the address outlives the
+  // resource - the engine frees a weapon texture, hands the same address to a level texture, and
+  // then every SRV created for that level texture is silently pointed at the weapon's replacement.
+  // That is the "the mod's texture appeared on a wall" report. The write paths clear the entry.
+  const auto forgetSubstitution = [&]() {
+    if (!haveOriginal) return;
     std::lock_guard lock(g_textureMutex);
-    const auto found = g_textureTargets.find(original);
-    if (found == g_textureTargets.end() || found->second.resource != arm.resource) {
-      g_textureTargets[original] = arm;
-    }
-  }
+    g_textureTargets.erase(original);
+  };
   if (haveOriginal && arm.shaderRegister == 3) {
     static std::atomic<uint64_t> copyCheckLog{0};
     if (copyCheckLog.fetch_add(1, std::memory_order_relaxed) < 8) {
@@ -128,7 +131,8 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
       // "did not land" falls back to the per-draw SRV override, which is what flickers. Measured in
       // game: the buffer write does put the mod's pixels on screen, while the readback disagrees.
       g_diagTextureWrites.fetch_add(1, std::memory_order_relaxed);
-          return true;
+      forgetSubstitution();
+      return true;
     }
     static std::atomic<uint64_t> writeFailLog{0};
     if (writeFailLog.fetch_add(1, std::memory_order_relaxed) < 8) {
@@ -186,6 +190,7 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
                kPluginName, arm.shaderRegister, static_cast<unsigned long long>(boundResource),
                uploads, static_cast<uint32_t>(originalDesc.Layout));
       g_diagTextureCopies.fetch_add(1, std::memory_order_relaxed);
+      forgetSubstitution();
       return true;
     }
     error = "in-place copy failed: " + copyError;
@@ -195,31 +200,50 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
                copyError.c_str());
     }
   }
-  // The override replaces the view the engine built for its own resource, so it has to describe the
-  // same shape and format family. Binding a 9-layer view where the shader indexes 12 reads past the
-  // end of the array, which shows up as a garbage texture, and because the engine rewrites that
-  // descriptor every frame it also flickers. Measured on the sheath's t17 (export BC6H array 9,
-  // runtime BC7 array 12).
+  // The view override has to describe a shape the engine's material can sample: the layer count and
+  // the dimension. Binding a 9-layer view where the shader indexes 12 reads past the end of the
+  // array (measured on the sheath's t17: export BC6H array 9, runtime BC7 array 12) and shows up as
+  // garbage, and a non-2D slot cannot take a 2D view at all.
+  //
+  // The format family is *not* part of that: the view describes our own texture, so a BC7
+  // replacement on a BC1 slot is a legal SRV (the shader decodes both to float). Refusing it dropped
+  // the slot whenever a glamour round trip handed the same material another appearance's textures -
+  // measured as "runtime fmt=71 (BC1) array=1, export fmt=97 (BC7) array=1" for 716 draws, and the
+  // reason part of the weapon went back to vanilla after switching appearances and back.
   if (haveOriginal &&
       (originalDesc.DepthOrArraySize != std::max(1u, arm.replaceArraySize) ||
-       (familyOf(static_cast<uint32_t>(originalDesc.Format)) != familyOf(arm.replaceFormat) &&
-        !convertible))) {
+       originalDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D)) {
     static std::atomic<uint64_t> mismatchLog{0};
     if (mismatchLog.fetch_add(1, std::memory_order_relaxed) < 16) {
-      _MESSAGE("%s: leaving the engine's texture for ps=t%u: array/format differs from the export (runtime fmt=%u array=%u, export fmt=%u array=%u)",
+      _MESSAGE("%s: leaving the engine's texture for ps=t%u: layer count or dimension differs from the export (runtime fmt=%u array=%u dim=%u, export fmt=%u array=%u)",
                kPluginName, arm.shaderRegister, static_cast<uint32_t>(originalDesc.Format),
-               originalDesc.DepthOrArraySize, arm.replaceFormat, arm.replaceArraySize);
+               originalDesc.DepthOrArraySize, static_cast<uint32_t>(originalDesc.Dimension),
+               arm.replaceFormat, arm.replaceArraySize);
     }
+    // The caller logs this, so it has to name the reason: an empty string made a skipped slot
+    // indistinguishable from a slot that was never reached.
+    error = "layer count or dimension differs from the export";
     return false;
   }
   // The engine creates the SRV for this resource itself (measured: hundreds of creations within
   // seconds), and the substitution callback hands it the mod's texture when it does. Writing the
   // descriptor here as well is what raced with the engine, so leave the descriptor to the engine.
   if (g_config.textureSrvSubstitute && haveOriginal) {
+    // The one case the map exists for: the pixels could not be written, so the engine's next SRV
+    // for this resource has to be built from ours. Registered here, not on entry, so only slots that
+    // really need it are remembered (see the note at the top of this function).
+    {
+      std::lock_guard lock(g_textureMutex);
+      g_textureTargets[original] = arm;
+    }
     static std::atomic<uint64_t> substituteOnlyLog{0};
     if (substituteOnlyLog.fetch_add(1, std::memory_order_relaxed) < 8) {
-      _MESSAGE("%s: texture ps=t%u left to the engine's own SRV creation (resource=0x%llX)",
-               kPluginName, arm.shaderRegister, static_cast<unsigned long long>(original));
+      _MESSAGE("%s: texture ps=t%u left to the engine's own SRV creation (resource=0x%llX fmt=%u %llux%llu mips=%u array=%u)",
+               kPluginName, arm.shaderRegister, static_cast<unsigned long long>(original),
+               static_cast<uint32_t>(originalDesc.Format),
+               static_cast<unsigned long long>(originalDesc.Width),
+               static_cast<unsigned long long>(originalDesc.Height), originalDesc.MipLevels,
+               originalDesc.DepthOrArraySize);
     }
     return true;
   }

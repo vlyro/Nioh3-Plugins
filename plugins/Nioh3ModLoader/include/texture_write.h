@@ -79,6 +79,15 @@ struct TiledTarget {
   std::atomic<bool> dirty{true};
   uint32_t dirtyMips = 0;
   uint64_t nextWrite = 0;
+  // The shape of the resource this entry was written for. A raw resource address is not an identity:
+  // the engine frees a streamed texture and hands the same address to the next one, and the entry
+  // would then either claim our pixels are already in a texture we never touched, or write the mod's
+  // chain into an unrelated one. The copy path tracks the same thing (`CopiedTexture`).
+  uint64_t width = 0;
+  uint32_t height = 0;
+  uint32_t format = 0;
+  uint32_t mips = 0;
+  uint32_t arraySize = 0;
   // A package rescan (glamour switch, load, scene change) bumps the generation instead of clearing
   // the table. Clearing it from the worker while the replay thread held a pointer into the map was
   // a use-after-free, and it also threw away state that survives the reload.
@@ -94,6 +103,11 @@ struct TiledTarget {
     dirty.store(true, std::memory_order_relaxed);
     dirtyMips = 0;
     nextWrite = 0;
+    width = 0;
+    height = 0;
+    format = 0;
+    mips = 0;
+    arraySize = 0;
     generation = nextGeneration;
   }
 };

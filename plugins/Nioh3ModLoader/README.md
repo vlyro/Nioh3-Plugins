@@ -61,10 +61,25 @@ TexturePrefetch=0
 1. 每个 draw 先看 replay context 里这一帧实际绑的 VB/IB，用 `mod.ini` 的 `match` 里那两个
    内容签名回读校验这一对；
 2. 两个 hash 都匹配 → 成对记成新的来源（`SourceSet`），下一次 bind token 就换成 mod 的
-   view（按指针集合匹配，不再回读）；
+   view（按指针 + 身份字段匹配，不再回读）；
 3. 这一对还没校验过（包括重载后只有 IB 换了、VB 还是已知来源的情况）→ 异步回读校验；
    hash 不对就拒绝，避免把别的 mesh 的 bind 换成 mod 的几何；
 4. 同一个候选对不会连续重试，失败按 1s→15s 退避，不做每秒全量扫描。
+
+**只比指针不够**：引擎在重载时会回收 view 对象，把同一个地址交给另一个 mesh。实测一次幻化里
+刀鞘的顶点绑定对象地址被交给了刀柄，于是那条还带着"已采纳指针"的 bind 被换成了刀鞘的替换
+view，而它后面的 draw 是刀柄的 —— 引擎拿刀柄的 count 读我们的顶点，画出来是乱几何
+（`wrongBind` 从 0 涨到 152，日志 `draw is bound to our view but does not match the package`）。
+所以每个来源对还记录了 view 对象里**对缓冲区有身份意义、且生命周期内不变**的字段：
+顶点 view `+10` 资源、`+58` 大小；索引 view `+10` 资源、`+48` 大小、`+4C` 格式。每次匹配都
+复核这几个字段，被回收的对象直接判为不是来源（宁可这一帧用原版几何，也不绑错）。
+`+40` GPU 地址和 `+50` 偏移**不入指纹**：流式更新可能就地改它们，而缓冲区重建本身已经换了
+资源指针。
+
+另一个由此派生的死循环也一并修掉：当一条 draw 绑的是**另一个包的 view** 时，它会去请求回读
+"这一对是不是我的来源"。那对指针指向别人的缓冲区，回读必然报
+`geometry range is outside its view`，然后每秒重试、还顺带触发一次重扫（实测每 3.5 秒一条）。
+现在这类指针在发请求前就被识别并跳过（诊断计数 `foreignView`）。
 
 注意：`3C`/`3D` 的改写是**刻意保留**的，不还原。引擎靠“payload 等于 context 就跳过 bind”的
 快路径工作，两者必须始终一致 —— 把 payload 改回去而 context 还指向我们的 view，反而会让
@@ -79,18 +94,20 @@ mod source re-adopted: <包> | vb=0x... ib=0x...
 
 当前几何能在资源重载/幻化后自动恢复，不需要按 F9。
 
-**重载会被自动接管**：幻化/读档/切场景都会换掉 draw 用的 view 对象，插件在重新采纳来源时会检测到
-"这是一次重载"，然后在工作线程执行与 F9 完全相同的重扫（`ScanMods`：重新解析 mods、清掉过期的
-贴图/写入/校验缓存、复用已上传的替换贴图），节流 2 秒一次。日志：
+**重载会被自动接管，但不再重扫包**：幻化/读档/切场景都会换掉 draw 用的 view 对象，插件在重新采纳
+来源时会检测到"这是一次重载"，然后只丢掉**按引擎资源索引**的贴图状态（原地拷贝/写入记录、SRV
+替换表、tile 目标 generation），自己的 mesh buffer、view、已上传的替换贴图、mip 链缓存全部保留。
+日志：
 
 ```text
 mod source re-adopted: <包> | vb=0x... ib=0x...
-resource reload detected - rescanning the mods (same as pressing the reload hotkey)
-mod scan found 3 package(s)
-mod verified: ...
+resource reload - stale texture state dropped (mesh buffers and uploaded replacements are kept, no rescan)
 ```
 
-所以幻化来回不需要按任何键；F9 仍然可用于手动强制重扫。
+以前这里跑的是与 F9 完全相同的 `ScanMods`，代价是每次重载重新解析 ini、重建全部 VB/IB buffer 和
+view，而且不省掉任何一次贴图上传。实测一次幻化来回期间引擎会连续换 view，于是 80 秒里跑了 **13 次**
+重扫（`mod buffers ready` ×39、`own IB view built` 205 次），每次还把 `g_textureTargets` 清空，
+让正在用的 SRV 替换短暂失效。现在重扫只保留给 F9（改 ini 后手动生效）。
 
 贴图也能恢复，而且**不闪**：重载后这些贴图是 64KB swizzled 资源，原地（纹理→纹理）拷贝对
 它们无效（实测 `landed=0`），所以改成和引擎自己一样的写法——把替换贴图的 mip0 读回 CPU，
@@ -104,8 +121,9 @@ mod verified: ...
   资源标脏，下一次绘制时补写，窗口约一帧；
 - 读回 64KB swizzled 资源是未定义操作，所以**不用读回结果做判据**（早期版本用读回比对，
   误判成"没写进去"，回退到每帧描述符改写，这正是之前闪烁的原因）；
-- 只有无法按 mip0 写入的形状（尺寸/格式族不同、非 2D）才退回 SRV 覆盖，日志里会写明原因：
-  `SRV override ps=tN (reason) ...`。
+- 写不进资源时统一退回 SRV 替换（`纹理→纹理`可写的走拷贝，写不进去的交给引擎重建 SRV），
+  日志写明属于哪一种：`texture copied into original resource` /
+  `texture ps=tN left to the engine's own SRV creation` / `SRV override ps=tN (reason)`。
 
 实测（23:07 会话，连续多次幻化）：`texRewrite=0`、`texPathView=0`（没有任何每帧描述符改写），
 `texPathWrite` 每次重载后继续增长，几何 `adopt`/`hide` 同步恢复，无闪退。
@@ -126,9 +144,31 @@ ApplyTextures=1
    `子资源 = mip + slice * mipLevels` 写满**每一个 slice**（`TextureSubresourceIndex`，有单元测试）。
    只写 mip0 会让远景用原图，只写 slice 0 会让部分部位是原图，两者都已修掉。
 2. **线性资源**：原地纹理→纹理拷贝。
-3. **格式/形状与导出不一致的槽位**：不写（写进去只会花屏），也不改写描述符，按槽位计数
-   `texture slots left to the engine (format/shape mismatch)` 报告——这个数大于 0 就说明该槽位
-   的导出格式和运行时要求不同，属于导出内容问题，不是插件没做事。
+3. **层数 / 维度与导出不一致的槽位**：不写（写进去只会花屏），日志
+   `leaving the engine's texture for ps=tN: layer count or dimension differs from the export ...`，
+   跳过原因也会进 `texture override skipped ps=tN: <原因>`。
+4. **只差格式族**（例如运行时 BC1、导出 BC7）**不再丢弃**：原地写不进去（块大小不同），但走下面
+   的 SRV 替换——SRV 描述的是我们自己的纹理，格式不必和引擎那张一样。这一条是"幻化切走再切回
+   之后部分部位变回原版"的直接原因：实测 716 次 `runtime fmt=71(BC1) / export fmt=97(BC7)` 被
+   判成不匹配而丢弃，之后 `t1` 每 10 秒稳定丢 286 次（每次幻化后一直持续）。
+
+### 「替换贴图跑到别的模型上」（墙体那次）
+
+`g_textureTargets`（原资源 → 替换贴图）是**用裸资源地址做键**的，而它在引擎创建 SRV 时被全局查询。
+以前它对**每一个**生效的槽位都登记，包括原地写入成功的那些——写入成功的槽位根本不需要它（引擎那张
+资源里已经是 mod 的像素），但登记项会一直留着。引擎释放一把武器的贴图、把同一个地址交给一张关卡的
+贴图之后，那张关卡贴图的所有 SRV 都会被悄悄指向武器的替换贴图：**武器贴图出现在墙上**。
+
+修法：
+
+- 只有**写不进资源**（格式族/形状/线性且没开 `TextureTileWrite`）的槽位才登记；
+- 原地写入或拷贝成功的槽位会**清除**该资源的登记（自愈）；
+- `TiledTarget` 现在记录写入时的形状（宽高/格式/mip/层数），地址被复用成另一张纹理时条目作废重写，
+  不再出现"以为已经写了、其实是另一张纹理"或"把 mod 的 mip 写进无关纹理"。
+
+日志上如何确认：写不进的那条现在带资源描述
+`texture ps=tN left to the engine's own SRV creation (resource=0x.. fmt=.. WxH mips=.. array=..)`；
+正常会话里这一行应当**一条都没有**（所有槽位都走原地写入/拷贝）。
 
 引擎有两条把原图放回去的路：流式上传（CopyTextureRegion）和**保留资源（reserved/tiled）的 UpdateTileMappings 重映射**——后者不产生任何拷贝，只是把区域映射回原图所在的 tile。两条路都被钩住并标记为脏，写回在下一次绘制发生，因此不需要手动 F9，也不需要定时重刷。
 实测稳态：约 99.8% 的绘制发现“我们的像素还在”直接跳过，引擎每批 tile 上传后补写一次即收敛。
@@ -212,7 +252,7 @@ gpuSubmit=<次数>  gpuWaitUs=<累计微秒>  texWriteUs=<累计微秒>
   两者之比就是“每次阻塞多久”。掉帧时这个值会明显上涨；修好后应当很小且不再增长。
 - `texWriteUs`：`EnsureTiledWrite` 在渲染线程上花掉的总微秒（含读回、写回、等待）。
 
-同一行末尾还有三个几何相关的计数：
+同一行末尾还有四个几何相关的计数：
 
 - `bindGuard`：`3C` bind 因为 **token offset 非 0** 而被拒绝的次数（见「bind 阶段的守卫」）。
   大于 0 说明有 draw 仍在用引擎的几何。
@@ -220,7 +260,11 @@ gpuSubmit=<次数>  gpuWaitUs=<累计微秒>  texWriteUs=<累计微秒>
   「第一次 bind 被替换」之间的几帧（实测 76 ms 内一次性出现，之后为 0）。持续增长说明 token
   替换没在跑，日志里会有 `own VB view cannot be built`。
 - `wrongBind`：bind 已经是我们的 view、但这条 draw 的 count/stride/start 和包不符的次数 ——
-  引擎会拿我们的顶点按错误的跨度读，而 draw token 无法恢复。正常恒为 0。
+  引擎会拿我们的顶点按错误的跨度读，而 draw token 无法恢复。正常恒为 0；非 0 就是 view 对象
+  被引擎回收后错认（见「资源重载 / 幻化」）。幻化来回后它应当保持 0。
+- `foreignView`：一条 draw 绑的是**别的包**的 view，因此跳过了对它的回读校验的次数。这些回读
+  必然失败（`geometry range is outside its view`），以前每个包每秒重试一次并顺带触发重扫。
+  偶尔出现是正常的（引擎复用 view 的那几帧），持续高速增长说明来源对没被采纳。
 
 日志：`logs/Nioh3ModLoader.log`，搜索 `mod diag:`。
 
@@ -272,7 +316,10 @@ cube = 0
 ## 修改 DDS
 
 - 直接覆盖 `textures/*.dds`，保持文件名；F9 会重新上传。
-- 格式族要兼容（BC7 槽位仍用 BC7）；尺寸、mip、array 可以不同，加载时按 DDS 自己的属性建资源和 SRV。
+- 想走"原地写进引擎资源"就保持格式族一致（BC7 槽位仍用 BC7）；只差格式族时会自动改走 SRV 替换，
+  画面一样能用，但少了一层"像素写进原资源"的稳定性。
+- 尺寸、mip 可以不同，加载时按 DDS 自己的属性建资源和 SRV；**层数（array）必须和运行时一致**，
+  否则该槽位会被跳过（着色器按原层数索引，视图层数少了会读到数组外）。
 - typeless 的 DDS 会用 `mod.ini` 里的具体 `format` 建 SRV。
 - 换了文件名就要同步改 `mod.ini` 的 `filename`。
 

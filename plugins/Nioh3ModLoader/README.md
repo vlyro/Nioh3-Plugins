@@ -14,7 +14,7 @@
 E:\SteamLibrary\steamapps\common\Nioh3\plugins\Nioh3ModLoader.dll
 ```
 
-`plugins/Nioh3ModLoader.ini` 只保留入口配置：
+`plugins/Nioh3ModLoader.ini` 的全部配置项与默认值：
 
 ```ini
 [Nioh3ModLoader]
@@ -25,19 +25,31 @@ SelectPreviousHotkey=F7
 SelectNextHotkey=F8
 CycleBatchHotkey=F5
 ToggleSelectedHotkey=F6
+CopyMatchHotkey=F10
 ProbeIndexed=1
 ProbeNonIndexed=0
 MinCount=64
 ApplyGeometry=1
+HideUnverifiedDraw=1
 ApplyTextures=1
+TextureSrvSubstitute=1
+TextureFormatAdapt=1
+TextureTileWrite=0
+TexturePrefetch=0
 ```
+
+这几行**不要加行内注释**：`GetPrivateProfileStringA` 会把 `;` 之后的内容一起当成热键名，
+热键随即失效（数值键能容忍，字符串键不行）。改这个文件也别用会写 BOM 的编辑器 —— BOM 会让
+第一节整体读不出来，所有键静默退回默认值；启动日志的 `config flags ...` 那一行就是用来发现
+这种情况的。
 
 热键：
 
-- **F5**：切换批量 1 / 10 / 25 个候选 draw；批量表示这次选中连续几个一起闪烁/隐藏/导出参考。
+- **F5**：切换批量 1 / 10 / 25 个候选 draw；批量只决定这一次闪烁/隐藏覆盖连续几个，F12 导出始终只针对当前那一个。
 - **F6**：停止闪烁，并隐藏/恢复当前批量（隐藏时 draw 的索引数被置 0，只影响当前帧）。
-- **F7 / F8**：每次向前 / 向后移动一个候选 draw；按住每秒切换一次。
+- **F7 / F8**：每次向前 / 向后移动一个候选 draw；按住时先等 450ms，之后每 150ms 走一个。
 - **F9**：重新扫描 `mods`，上传 VB/IB 和 DDS，并清除当前点选。
+- **F10**：把当前点选 draw 的 `match` 串复制到剪贴板，直接粘进 `mod.ini`，不用手抄七个字段。
 - **F12**：导出当前点选的 draw。没有点选时不会导出。mip0 出现全零 tile 时，HUD 显示 `ZERO TILES (unverified)`，只提示全零事实，不据此断定原始像素缺失；普通 2D 贴图读回失败或 DDS 写入失败才显示 `INCOMPLETE`。非 2D buffer 和持续变化的小辅助纹理会跳过，不计为导出失败。几何签名稳定时包内 `mod.ini` 保持 `Enabled = 1`，由 modder 判断是否使用；只有几何签名不稳定才设为 `0`。文件会保留用于检查，需要完整贴图时可换到近景、等待流式加载完成后重新导出。`stable texture readback` 只表示读回稳定，不代表内容完整。
 
 日志：`logs/Nioh3ModLoader.log`。
@@ -46,8 +58,8 @@ ApplyTextures=1
 
 游戏重新加载模型资源（例如幻化切走再切回）会换掉 draw 用的 view 对象。插件的处理：
 
-1. 每个 draw 先看 replay context 里这一帧实际绑的 VB/IB，用 `mod.ini` 的 `vbHash` / `ibHash`
-   回读校验这一对；
+1. 每个 draw 先看 replay context 里这一帧实际绑的 VB/IB，用 `mod.ini` 的 `match` 里那两个
+   内容签名回读校验这一对；
 2. 两个 hash 都匹配 → 成对记成新的来源（`SourceSet`），下一次 bind token 就换成 mod 的
    view（按指针集合匹配，不再回读）；
 3. 这一对还没校验过（包括重载后只有 IB 换了、VB 还是已知来源的情况）→ 异步回读校验；
@@ -486,6 +498,10 @@ view 对象（资源重载）或我们的 buffer 重建时才会重建，缓存�
 | ini | 默认 | 作用 |
 |---|---|---|
 | `HideUnverifiedDraw` | 1 | 匹配到包但 VB/IB 对还没被 worker 接受时，把这次 draw 的 count 置 0（空一帧），而不是让引擎把原模型画出来。只在「上次成功替换后 3 秒内」生效，避免永久隐身。 |
+| `TextureSrvSubstitute` | 1 | 写不进资源时，改在引擎创建 SRV 的那一刻把资源指针换掉。两条路都失败才放弃这次贴图。 |
+| `TextureFormatAdapt` | 1 | 包的 DDS 与运行时资源格式不一致时允许在 BC1 与 BC4 之间重编码；关掉则只接受格式完全一致的替换图。 |
+| `TextureTileWrite` | 0 | 对**线性**（非 swizzled）资源也强制走 64KB tile 写入，而不是 texture-to-texture 拷贝。swizzled 资源无论如何都走 tile 写入（拷贝对它们无效），这个开关只影响线性资源。 |
+| `TexturePrefetch` | 0 | 见上面「加载毛刺」一节。 |
 
 ## 构建
 
@@ -496,16 +512,25 @@ cmake --build build --config Release --target Nioh3ModLoader
 ## 代码结构
 
 ```text
-main.cpp                       导出 DLL 入口
-src\mod_loader.cpp             包扫描 / 构建 / 重载检测 / 绘制期几何替换
-src	exture	exture_write.cpp  贴图写入：读回替换图、整条 mip 链写入、BC1<->BC4 重编码
-src	exture	exture_override.cpp 绘制期的贴图覆盖应用（SRV 替换回调）
-src\geometry\                  几何签名
-src\gpu_readback.cpp           从 GPU 读回贴图
-core\src\config.cpp            ini 解析
-core\src\descriptor_probe.cpp  根签名 / 描述符表定位
-core\src	exture\              D3D12 贴图钩子、上传缓存、内容散列、BC 转换
+main.cpp                           DLL 入口、worker 线程、热键轮询
+src\draw_selection.cpp             候选表排序、批量切换、隐藏
+src\mod_loader.cpp                 包扫描 / 构建 / 重载检测 / 绘制期几何替换
+src\resource_export.cpp            F12：读回 VB/IB/贴图并落盘
+src\dds_export.cpp                 BC 块布局、DDS 头
+src\gpu_readback.cpp               从 GPU 读回贴图
+src\selection_overlay.cpp          左上角 HUD 与 F10 复制
+src\geometry\geometry_signature.cpp 几何签名
+src\texture\texture_write.cpp      贴图写入：读回替换图、整条 mip 链、BC1<->BC4 重编码
+src\texture\texture_override.cpp   绘制期的贴图覆盖（SRV 替换回调）
+core\src\config.cpp                ini 解析
+core\src\module_utils.cpp          地址解析（特征码 / token 表 / rva + 字节校验）
+core\src\tokens.cpp                3C/3D/69/6A 四个 token handler 的钩子
+core\src\ktgl_views.cpp            用引擎构造函数或复制参照 view 造自己的 VB/IB view
+core\src\descriptor_probe.cpp      根签名 / 描述符表定位
+core\src\root_signature_capture.cpp PSO 的 PS 反射与输入布局
+core\src\texture\                  D3D12 贴图钩子、上传缓存、内容散列、BC 转换
+include\texture_write.h            贴图写入共享状态（目标表、mip 缓存、计数器）
 ```
 
-`include	exture_write.h` 持有贴图写入这一段共享的状态（目标表、mip 缓存、计数器），
+`include\texture_write.h` 持有贴图写入这一段共享的状态（目标表、mip 缓存、计数器），
 两个贴图模块和 `mod_loader.cpp` 都通过它访问。

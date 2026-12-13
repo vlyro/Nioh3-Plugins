@@ -17,6 +17,17 @@ struct Config {
   uint32_t minCount = 64;  // ignore UI quads and other tiny draws
 
   bool applyGeometry = true;
+  // While a draw that matches a slot is still waiting for its vertex/index pair to be accepted
+  // (a resource reload hands the engine new view objects), hide that draw instead of letting the
+  // engine draw the original mesh: one empty frame beats one frame of the un-modded model, which is
+  // the flicker. Bounded to a few seconds after the slot last replaced a draw, so a pair that is
+  // never accepted cannot erase the geometry for good.
+  bool hideUnverifiedDraw = true;
+  // Bind the mod's own KTGL view inside the 3C/3D bind token instead of swapping the command list
+  // around every draw: the engine binds and draws our geometry itself, so a draw only rewrites its
+  // index range - no per-draw bind/restore and no "already bound" fast path to fight. Verified in
+  // game: vbSwap/ibSwap stay at 0 and the engine's own views never reach the stream.
+  bool nativeBindSubstitution = true;
   bool applyTextures = true;
   // Force the buffer write for linear textures too. Swizzled textures are always written that way;
   // this only exists to compare the two paths on a linear resource.

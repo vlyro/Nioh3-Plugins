@@ -71,7 +71,7 @@ uintptr_t CurrentOwnView() {
   return g_ownView.view.load(std::memory_order_acquire);
 }
 
-uintptr_t EnsureMeshView(MeshView& state, uintptr_t buffer, uintptr_t reference,
+uintptr_t EnsureMeshView(MeshView& state, uintptr_t buffer, uintptr_t reference, uint64_t size,
                          bool forceRebuild) {
   MeshView& g_ownView = state;
   const uintptr_t existing = g_ownView.view.load(std::memory_order_acquire);
@@ -91,7 +91,7 @@ uintptr_t EnsureMeshView(MeshView& state, uintptr_t buffer, uintptr_t reference,
     (void)reference;
 
     const uintptr_t resource = ReadResource(buffer);
-    const uint64_t size = g_ownVbBytes.load(std::memory_order_acquire);
+    if (size == 0) size = g_ownVbBytes.load(std::memory_order_acquire);
     if (resource == 0 || size == 0) return 0;
 
     ViewDesc desc{};
@@ -159,7 +159,8 @@ uintptr_t EnsureMeshView(MeshView& state, uintptr_t buffer, uintptr_t reference,
   }
 }
 
-uintptr_t EnsureMeshIbView(MeshView& state, uintptr_t buffer, uintptr_t reference) {
+uintptr_t EnsureMeshIbView(MeshView& state, uintptr_t buffer, uintptr_t reference, uint64_t size,
+                           uint32_t format) {
   MeshView& g_ownIbView = state;
   const uintptr_t existing = g_ownIbView.view.load(std::memory_order_acquire);
   if (existing != 0 && g_ownIbView.reference.load(std::memory_order_acquire) == reference &&
@@ -170,7 +171,7 @@ uintptr_t EnsureMeshIbView(MeshView& state, uintptr_t buffer, uintptr_t referenc
 
   try {
     const uintptr_t resource = ReadResource(buffer);
-    const uint64_t size = g_ownIbBytes.load(std::memory_order_acquire);
+    if (size == 0) size = g_ownIbBytes.load(std::memory_order_acquire);
     if (resource == 0 || size == 0) {
       _MESSAGE("%s: own IB view skipped - res=0x%llX size=%llu", kPluginName,
                static_cast<unsigned long long>(resource), static_cast<unsigned long long>(size));
@@ -200,7 +201,7 @@ uintptr_t EnsureMeshIbView(MeshView& state, uintptr_t buffer, uintptr_t referenc
     std::memcpy(view, reinterpret_cast<const void*>(reference), 0xC0);
 
     const uint32_t bytes = static_cast<uint32_t>(size);
-    const uint32_t format = g_ownIbFormat.load(std::memory_order_acquire);
+    if (format == 0) format = g_ownIbFormat.load(std::memory_order_acquire);
     const uintptr_t self = reinterpret_cast<uintptr_t>(view);
     const uintptr_t flags = self + 0x88;
     const uintptr_t shadow = self + 0x8C;

@@ -35,9 +35,13 @@ struct MeshView {
   std::atomic<uint32_t> slot{0};
 };
 
-uintptr_t EnsureMeshView(MeshView& state, uintptr_t buffer, uintptr_t reference,
+// `size` (and `format` for the index view) describe our own buffer. Passing 0 falls back to the
+// legacy g_ownVbBytes / g_ownIbBytes / g_ownIbFormat globals, which only make sense for a single
+// package - pass the slot's own values when more than one package can be loaded.
+uintptr_t EnsureMeshView(MeshView& state, uintptr_t buffer, uintptr_t reference, uint64_t size = 0,
                          bool forceRebuild = false);
-uintptr_t EnsureMeshIbView(MeshView& state, uintptr_t buffer, uintptr_t reference);
+uintptr_t EnsureMeshIbView(MeshView& state, uintptr_t buffer, uintptr_t reference, uint64_t size = 0,
+                           uint32_t format = 0);
 
 extern std::atomic<uint64_t> g_ownVbBytes;   // byte size of our vertex buffer
 extern std::atomic<uint64_t> g_ownIbBytes;   // byte size of our index buffer

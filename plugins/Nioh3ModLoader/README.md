@@ -1,10 +1,19 @@
 # Nioh3ModLoader
 
-单 draw 的 KTGL 模型/贴图替换插件。不再依赖 `MeshTokenProbe`，也不再使用 ModelData、RDB、G1M/G1T 或资产 hash。整个流程只有三步：
+单 draw 的 KTGL 模型/贴图替换插件。不再依赖 `MeshTokenProbe`，也不再使用 ModelData、RDB、G1M/G1T 或资产 hash。整个流程四步：
 
-1. **点选**：F7/F8 在当前场景最近绘制的 draw 之间切换。
-2. **导出**：F12 把选中的 draw 导出成自包含的 mod 包（VB/IB/FMT + DDS + `mod.ini`）。
-3. **加载**：把导出目录放进 `<游戏>/mods`，按 F9 重载；插件按 draw 签名匹配后替换 VB/IB，并按 `ps-tN` 覆盖该 draw 的贴图。
+1. **点选**：F7/F8 在当前场景最近绘制的 draw 之间切换；F5 决定批量（1 / 10 / 25 个连续 draw），
+   闪烁、隐藏（F6）和导出（F12）都按这个批量走。
+2. **导出**：F12 把当前批量导出到 `<游戏>/Nioh3ModLoader_exports/Export_<时间戳>/`。每个 draw 一套
+   `0.vb` / `0.ib` / `0.fmt` / `0.ini` / `0_textures/`（`1.*`、`2.*` … 依次编号），贴图是原始的
+   DDS，`.ini` 里带 draw 签名和每个 `ps-tN` 的贴图属性。
+3. **改模型**：把 `Export_<时间戳>` 目录用 Blender 的
+   `tool/blender_3dmigoto_nioh3.py` 导入（`3DMigoto raw buffers (.vb + .ib)`，选中目录里的 `*.vb`
+   可一次批量导入），编辑网格/UV 后，用同一插件的 `Nioh 3 Mod Geometry (.vb/.ib/.fmt)` 导出回
+   同一个包（它会写 `meshes/<编号>.vb` 并就地更新对应 `<编号>.ini`）；需要替换贴图时用
+   `Encode Object Textures (NVTT)` 或直接替换 `<编号>_textures/` 里的 DDS。
+4. **加载**：把 `Export_<时间戳>` 目录（或改好的整个包）放进 `<游戏>/mods`，按 F9 重载；插件按
+   draw 签名匹配后替换 VB/IB，并按 `ps-tN` 覆盖该 draw 的贴图。
 
 ## 安装
 
@@ -52,8 +61,8 @@ TexturePrefetch=0
 - **F9**：重新扫描 `mods`，上传 VB/IB 和 DDS，并清除当前点选。
 - **F10**：把当前点选 draw 的 `match` 串复制到剪贴板，直接粘进 `mod.ini`，不用手抄七个字段。
 - **F12**：导出当前批量（`F5` 设的 1 / 10 / 25 个连续 draw）：
-  - `batch=1`：和以前一样，包就是 `Export_*` 目录本身，可直接放进 `mods`；
-  - `batch>1`：`Export_*` 下每个 draw 一个子目录 `draw_01_row<行号>/`、`draw_02_row<行号>/` …，每个子目录都是一个完整 mod 包，`Export_*` 整体放进 `mods` 即按顺序加载；
+  - 所有 draw 平铺在 `Export_*` 下，按 0 起编号：`0.vb` `0.ib` `0.fmt` `0.ini` `0_textures/`，然后是 `1.*`、`2.*` … —— 这是 `tool/blender_3dmigoto_nioh3.py` 能一次批量导入的布局（它按 `*.fmt` 找同名的 `.vb`/`.ib`）；
+  - 每个 `<n>.ini` 都是一个独立的包，`Export_*` 整体放进 `mods` 即按编号加载；
   - 整批只请求一次贴图捕获（探针逐个插队，几帧内完成），再各自读回、落盘；任一 draw 失败只跳过它，日志里带 `draw i/n (row …)` 前缀。
 
   没有点选时不会导出。mip0 出现全零 tile 时，HUD 显示 `ZERO TILES (unverified)`，只提示全零事实，不据此断定原始像素缺失；普通 2D 贴图读回失败或 DDS 写入失败才显示 `INCOMPLETE`。非 2D buffer 和持续变化的小辅助纹理会跳过，不计为导出失败。几何签名稳定时包内 `mod.ini` 保持 `Enabled = 1`，由 modder 判断是否使用；只有几何签名不稳定才设为 `0`。文件会保留用于检查，需要完整贴图时可换到近景、等待流式加载完成后重新导出。`stable texture readback` 只表示读回稳定，不代表内容完整。
@@ -307,48 +316,47 @@ gpuSubmit=<次数>  gpuWaitUs=<累计微秒>  texWriteUs=<累计微秒>
 
 ## 导出包格式
 
-F12 生成的目录（`Nioh3ModLoader_exports/Export_*`）可以直接放进 `mods`。`batch=1` 时包就是
-`Export_*` 本身；`batch>1` 时每个 draw 一个子目录，`Export_*` 整体放进去即可：
+F12 生成的目录（`Nioh3ModLoader_exports/Export_*`）可以直接放进 `mods`，也可以直接丢给
+`tool/blender_3dmigoto_nioh3.py` 批量导入。每个 draw 一套文件，平铺、按 0 起编号：
 
 ```text
 Export_.../
-  mod.ini
-  selected.vb
-  selected.ib
-  selected.fmt
-  textures/
+  0.vb
+  0.ib
+  0.fmt
+  0.ini
+  0_textures/
     draw_ps_t0_space0_....dds
-    ...
-```
-
-```text
-Export_.../                 ← batch > 1
-  draw_01_row1234/
-    mod.ini
-    selected.vb
-    selected.ib
-    selected.fmt
-    textures/…
-  draw_02_row1235/
+    …
+  1.vb
+  1.ib
+  1.fmt
+  1.ini
+  1_textures/
     …
 ```
 
-`mod.ini`：
+Blender 导出回来后，改好的文件在 `meshes/` 下，对应的 `<n>.ini` 会被就地改成
+`vb = meshes/<n>.vb`（原来的 `0.vb` 还在，但已经不参与了）；`<n>_textures/` 不受影响。所以
+"F12 导出 → Blender 导入修改 → 导出回包 → 整个 `Export_*` 丢进 `mods`" 是一条连续的操作，
+中间不需要手工改 ini。
+
+每个 `<n>.ini` 是一个独立的包（加载器按 `*.ini` 递归扫描），内容：
 
 ```ini
 [Mod]
 Enabled = 1
 match = 13584:32:0:0xVB...:0xIB...:0:6032
 ps_hash = 0x3235A3E183BC0C3A
-vb = selected.vb
-ib = selected.ib
-fmt = selected.fmt
+vb = 0.vb
+ib = 0.ib
+fmt = 0.fmt
 
 [Texture0]
 ps = t0
 space = 0
 ps_hash = 0x...
-filename = textures/draw_ps_t0_space0_....dds
+filename = 0_textures/draw_ps_t0_space0_....dds
 format = 99
 width = 1024
 height = 1024

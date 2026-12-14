@@ -82,7 +82,7 @@ std::filesystem::path CreateExportDirectory() {
   std::strftime(name, sizeof(name), "Export_%Y%m%d_%H%M%S", &local);
   const std::filesystem::path root = PluginDirectory().parent_path() / (std::string(kPluginName) + "_exports");
   const std::filesystem::path directory = root / name;
-  std::filesystem::create_directories(directory / "textures", error);
+  std::filesystem::create_directories(directory, error);
   if (error) return {};
   return directory;
 }
@@ -125,6 +125,7 @@ bool ReadViewBuffer(GpuReadback& reader, uintptr_t view, bool vertex, uint64_t r
 }
 
 uint32_t ExportBoundTextures(const std::filesystem::path& directory,
+                             const std::string& textureFolder,
                              const std::vector<DrawBoundTexture>& textures,
                              std::vector<ExportedTextureBinding>& bindings) {
   ResetTextureCoverageReport();
@@ -144,8 +145,8 @@ uint32_t ExportBoundTextures(const std::filesystem::path& directory,
     std::string filename;
     if (named == nameByResource.end()) {
       char name[128] = {};
-      std::snprintf(name, sizeof(name), "textures/draw_ps_t%u_space%u_%llX.dds",
-                    texture.shaderRegister, texture.registerSpace,
+      std::snprintf(name, sizeof(name), "%s/draw_ps_t%u_space%u_%llX.dds",
+                    textureFolder.c_str(), texture.shaderRegister, texture.registerSpace,
                     static_cast<unsigned long long>(texture.resource));
       filename = name;
       auto* resource = reinterpret_cast<ID3D12Resource*>(texture.resource);
@@ -269,11 +270,16 @@ bool BuildSelectedDrawMatch(std::string& out) {
 
 namespace {
 
-// One draw -> one self-contained package (selected.vb / selected.ib / selected.fmt, textures/*.dds
-// and mod.ini) inside `directory`, which the caller has already created. `label` prefixes the log
-// lines so a batch export says which draw a message belongs to.
+// One draw -> one mesh set inside `directory`, which the caller has already created:
+// <prefix>.vb / <prefix>.ib / <prefix>.fmt, <prefix>.ini and <prefix>_textures/*.dds.
+//
+// The flat, index-prefixed layout is what tool/blender_3dmigoto_nioh3.py imports in one go: it walks
+// the directory's *.fmt files and pairs each one with the .vb/.ib of the same base name, so every
+// draw of a batch has to sit side by side rather than in a directory of its own. `label` prefixes the
+// log lines so a batch export says which draw a message belongs to.
 bool ExportOneDraw(const SelectedDraw& draw, const std::vector<DrawBoundTexture>& textures,
-                   const std::string& label, const std::filesystem::path& directory) {
+                   const std::string& label, const std::filesystem::path& directory,
+                   const std::string& prefix) {
   const uint32_t indexBytes = ReadValue<uint32_t>(draw.ib + 0x4C) == 42 ? 4 : 2;
   const bool index32 = indexBytes == 4;
   const uint64_t vbSize = ReadValue<uint64_t>(draw.vb[0] + 0x58);
@@ -333,7 +339,8 @@ bool ExportOneDraw(const SelectedDraw& draw, const std::vector<DrawBoundTexture>
                                              currentIbHash, stabilityError);
 
   std::vector<ExportedTextureBinding> bindings;
-  const uint32_t textureIssues = ExportBoundTextures(directory, textures, bindings);
+  const uint32_t textureIssues =
+      ExportBoundTextures(directory, prefix + "_textures", textures, bindings);
 
   // The same geometry row is drawn by the depth, shadow and main passes; keep the pass that
   // bound the most textures and record its pixel shader hash so F9 can tell them apart.
@@ -374,9 +381,9 @@ bool ExportOneDraw(const SelectedDraw& draw, const std::vector<DrawBoundTexture>
   std::ostringstream config;
   config << "[Mod]\nEnabled = " << (identified ? 1 : 0) << "\n"
          << "match = " << match << "\n"
-         << "vb = selected.vb\n"
-         << "ib = selected.ib\n"
-         << "fmt = selected.fmt\n"
+         << "vb = " << prefix << ".vb\n"
+         << "ib = " << prefix << ".ib\n"
+         << "fmt = " << prefix << ".fmt\n"
          << "; hide = <count:stride:start:VBhash:IBhash:firstVertex:vertexCount>  (optional; F10 in game copies a draw's match)\n";
   if (chosenPsHash != 0) {
     char hash[32] = {};
@@ -403,10 +410,10 @@ bool ExportOneDraw(const SelectedDraw& draw, const std::vector<DrawBoundTexture>
            << "array = " << binding.arraySize << "\n"
            << "cube = " << (binding.cube ? 1 : 0) << "\n";
   }
-  if (!WriteBytes(directory / "selected.vb", vb.data(), vb.size(), error) ||
-      !WriteBytes(directory / "selected.ib", ib.data(), ib.size(), error) ||
-      !WriteText(directory / "selected.fmt", fmt.str(), error) ||
-      !WriteText(directory / "mod.ini", config.str(), error)) {
+  if (!WriteBytes(directory / (prefix + ".vb"), vb.data(), vb.size(), error) ||
+      !WriteBytes(directory / (prefix + ".ib"), ib.data(), ib.size(), error) ||
+      !WriteText(directory / (prefix + ".fmt"), fmt.str(), error) ||
+      !WriteText(directory / (prefix + ".ini"), config.str(), error)) {
     _MESSAGE("%s: export %s: write failed: %s", kPluginName, label.c_str(), error.c_str());
     return false;
   }
@@ -493,30 +500,24 @@ void ExportSelectedDraw() {
     char label[64] = {};
     std::snprintf(label, sizeof(label), "draw %zu/%zu (row %u)", n + 1, exportable.size(),
                   draw.rowIndex);
-    // A single draw keeps the old layout - the package is the export directory itself, so it can go
-    // straight into mods. A batch gets one directory per draw under a shared root.
-    std::filesystem::path directory = root;
-    if (exportable.size() > 1) {
-      char name[64] = {};
-      std::snprintf(name, sizeof(name), "draw_%02zu_row%u", n + 1, draw.rowIndex);
-      directory = root / name;
-    }
+    // Every draw of the batch sits in the same directory, numbered from 0: 0.vb / 0.ib / 0.fmt /
+    // 0.ini / 0_textures/. That is the layout tool/blender_3dmigoto_nioh3.py walks (one *.fmt per
+    // mesh, paired with the .vb/.ib of the same base name), so a whole batch imports in one go.
+    const std::string prefix = std::to_string(n);
     std::error_code directoryError;
-    std::filesystem::create_directories(directory / "textures", directoryError);
+    std::filesystem::create_directories(root / (prefix + "_textures"), directoryError);
     if (directoryError) {
       _MESSAGE("%s: export %s: cannot create %s: %s", kPluginName, label,
-               directory.string().c_str(), directoryError.message().c_str());
+               (root / (prefix + "_textures")).string().c_str(), directoryError.message().c_str());
       ++failed;
       continue;
     }
-    if (ExportOneDraw(draw, textures, label, directory)) {
+    if (ExportOneDraw(draw, textures, label, root, prefix)) {
       ++written;
     } else {
       ++failed;
     }
   }
-  if (exportable.size() > 1) {
-    _MESSAGE("%s: batch export finished: %u of %zu draw(s) written, %u failed (batch=%u) -> %s",
-             kPluginName, written, exportable.size(), failed, selected, root.string().c_str());
-  }
+  _MESSAGE("%s: batch export finished: %u of %zu draw(s) written, %u failed (batch=%u) -> %s",
+           kPluginName, written, exportable.size(), failed, selected, root.string().c_str());
 }

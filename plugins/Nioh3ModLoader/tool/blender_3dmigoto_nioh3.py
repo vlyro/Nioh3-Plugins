@@ -913,6 +913,15 @@ def load_3dmigoto_mesh_bin(operator, vb_paths, ib_paths, pose_path):
         use_drawcall_range = operator.load_buf_limit_range
 
     vb = VertexBufferGroup()
+    # A Nioh3 F12 package can ship a .fmt with no elements at all (the exporter could not resolve the
+    # draw's pipeline). Decoding with an empty layout would yield no vertices, so fall back to a
+    # sibling .fmt at the same stride; anything else parses its own layout as usual.
+    try:
+        mend = nioh3_import_layout(vb_paths[0][0][1])
+    except Exception:
+        mend = None
+    if mend is not None:
+        vb.layout = mend
     vb.parse_vb_bin(vb_paths[0], use_drawcall_range)
 
     ib = None
@@ -1340,25 +1349,81 @@ def assert_pointlist_ib_is_pointless(ib, vb):
     assert(all([(i,) == j for i,j in enumerate(ib.faces)])) # FIXME: Properly implement point list index buffers
 
 
+def nioh3_parse_fmt_elements(text):
+    """Parse a 3DMigoto .fmt file into the layout element dicts the importer stores on the object."""
+    elements = []
+    for block in re.findall(r'element\[\d+\]:\s*(.*?)(?=\nelement\[|\Z)', text, re.S):
+        sem = re.search(r'SemanticName:\s*(\w+)', block)
+        fmt = re.search(r'Format:\s*(\w+)', block)
+        off = re.search(r'AlignedByteOffset:\s*(\d+)', block)
+        if not (sem and fmt and off):
+            continue
+        idx = re.search(r'SemanticIndex:\s*(\d+)', block)
+        slot = re.search(r'InputSlot:\s*(\d+)', block)
+        slot_class = re.search(r'InputSlotClass:\s*(\S+)', block)
+        step_rate = re.search(r'InstanceDataStepRate:\s*(\d+)', block)
+        elements.append({
+            'SemanticName': sem.group(1).upper(),
+            'SemanticIndex': int(idx.group(1)) if idx else 0,
+            'Format': fmt.group(1),
+            'InputSlot': int(slot.group(1)) if slot else 0,
+            'AlignedByteOffset': int(off.group(1)),
+            'InputSlotClass': slot_class.group(1) if slot_class else 'per-vertex',
+            'InstanceDataStepRate': int(step_rate.group(1)) if step_rate else 0,
+        })
+    return elements
+
+
+def nioh3_import_layout(fmt_path):
+    """Layout to *decode* a Nioh3 F12 mesh with, or None to use the .fmt as-is.
+
+    The F12 exporter writes an .fmt with nothing but a stride when it could not resolve the draw's
+    pipeline, and an empty layout decodes every vertex to nothing. A sibling .fmt with the same
+    stride still describes the same vertex layout, so it is used as the starting point; the file's
+    own elements (when it has any) are parsed on top as usual."""
+    try:
+        text = io.open(fmt_path, encoding='utf-8', errors='ignore').read()
+    except OSError:
+        return None
+    if nioh3_parse_fmt_elements(text):
+        return None
+    header = re.search(r'vb\d+\s+stride:\s*(\d+)', text) or re.search(r'stride:\s*(\d+)', text)
+    if not header:
+        return None
+    stride = int(header.group(1))
+    directory = os.path.dirname(os.path.abspath(fmt_path))
+    for name in sorted(os.listdir(directory)):
+        if not name.lower().endswith('.fmt'):
+            continue
+        path = os.path.join(directory, name)
+        if os.path.abspath(path) == os.path.abspath(fmt_path):
+            continue
+        try:
+            other = io.open(path, encoding='utf-8', errors='ignore').read()
+        except OSError:
+            continue
+        other_header = (re.search(r'vb\d+\s+stride:\s*(\d+)', other)
+                        or re.search(r'stride:\s*(\d+)', other))
+        if not other_header or int(other_header.group(1)) != stride:
+            continue
+        elements = nioh3_parse_fmt_elements(other)
+        if elements:
+            return InputLayout(elements)
+    return None
+
+
 def nioh3_mend_layout_from_siblings(obj, vb_path):
-    """Nioh3 F12 packages: selected.fmt may only declare POSITION+TEXCOORD while 0.fmt
-    declares NORMAL/TANGENT at the same stride. Import the missing semantics so the
-    exporter does not leave those bytes zeroed."""
+    """Nioh3 F12 packages keep one .fmt per draw side by side, and a draw's pipeline may declare
+    fewer semantics than a sibling at the same stride - or none at all, when the F12 pipeline lookup
+    came back empty. Fill the gaps from a sibling so the exporter does not zero those bytes and
+    Blender gets the UVs/normals it needs."""
     try:
         layout = [dict(x) for x in obj.get('3DMigoto:VBLayout', [])]
         stride = int(obj.get('3DMigoto:VB0Stride', obj.get('3DMigoto:VBStride', 0)) or 0)
-        if not layout or stride <= 0:
-            return
-        covered = set()
-        for elem in layout:
-            start = int(elem.get('AlignedByteOffset', 0))
-            size = format_size(elem.get('Format', ''))
-            covered.update(range(start, start + size))
-        missing = set(range(stride)) - covered
-        if not missing:
+        if stride <= 0:
             return
         directory = os.path.dirname(os.path.abspath(vb_path))
-        known = {elem.get('SemanticName', '').upper() for elem in layout}
+        siblings = []
         for name in sorted(os.listdir(directory)):
             if not name.lower().endswith('.fmt'):
                 continue
@@ -1369,37 +1434,41 @@ def nioh3_mend_layout_from_siblings(obj, vb_path):
             header = re.search(r'vb\d+\s+stride:\s*(\d+)', text)
             if not header or int(header.group(1)) != stride:
                 continue
-            for block in re.findall(r'element\[\d+\]:\s*(.*?)(?=\nelement\[|\Z)', text, re.S):
-                sem = re.search(r'SemanticName:\s*(\w+)', block)
-                fmt = re.search(r'Format:\s*(\w+)', block)
-                off = re.search(r'AlignedByteOffset:\s*(\d+)', block)
-                if not (sem and fmt and off):
+            elements = nioh3_parse_fmt_elements(text)
+            if elements:
+                siblings.append(elements)
+        if not siblings:
+            return
+        if not layout:
+            # This draw declared nothing at all. A sibling at the same stride is the only source of
+            # truth available, and it is what the modder sees when importing that sibling.
+            layout = [dict(x) for x in siblings[0]]
+        covered = set()
+        for elem in layout:
+            start = int(elem.get('AlignedByteOffset', 0))
+            covered.update(range(start, start + format_size(elem.get('Format', ''))))
+        missing = set(range(stride)) - covered
+        if not missing:
+            obj['3DMigoto:VBLayout'] = layout
+            return
+        known = {(elem.get('SemanticName', '').upper(), int(elem.get('SemanticIndex', 0) or 0))
+                 for elem in layout}
+        for elements in siblings:
+            for element in elements:
+                if element['SemanticName'] not in ('NORMAL', 'TANGENT', 'TEXCOORD'):
                     continue
-                sem_name = sem.group(1).upper()
-                if sem_name not in ('NORMAL', 'TANGENT') or sem_name in known:
+                key = (element['SemanticName'], element['SemanticIndex'])
+                if key in known:
                     continue
-                start = int(off.group(1))
-                size = format_size(fmt.group(1))
-                if start + size > stride or any(i not in missing for i in range(start, start + size)):
+                start = element['AlignedByteOffset']
+                size = format_size(element.get('Format', ''))
+                if size <= 0 or start + size > stride:
                     continue
-                element = None
-                for candidate in re.findall(r'element\[\d+\]:\s*(.*?)(?=\nelement\[|\Z)', text, re.S):
-                    if re.search(r'SemanticName:\s*' + sem_name + r'\b', candidate, re.I) and re.search(r'AlignedByteOffset:\s*' + str(start) + r'\b', candidate):
-                        element = candidate
-                        break
-                if not element:
+                if any(i not in missing for i in range(start, start + size)):
                     continue
-                layout.append({
-                    'SemanticName': sem_name,
-                    'SemanticIndex': 0,
-                    'Format': fmt.group(1),
-                    'InputSlot': 0,
-                    'AlignedByteOffset': start,
-                    'InputSlotClass': 'per-vertex',
-                    'InstanceDataStepRate': 0,
-                })
-                known.add(sem_name)
-                covered.update(range(start, start + size))
+                layout.append(dict(element))
+                known.add(key)
+                missing.difference_update(range(start, start + size))
         obj['3DMigoto:VBLayout'] = layout
     except Exception:
         pass
@@ -3120,9 +3189,58 @@ register_classes = (
 NIOH3_TYPELESS_FORMATS = {1, 10, 27, 35, 40, 44, 48, 52, 70, 79, 94, 97}
 
 
+def nioh3_package_paths(vb_path):
+    """Resolve (package_dir, ini_path, texture_dir) for an F12 mesh file.
+
+    Nioh3ModLoader writes one numbered mesh set per draw into a single directory:
+    0.vb / 0.ib / 0.fmt / 0.ini / 0_textures/, then 1.*, 2.* ... So the package is identified by the
+    mesh's base name, not by a fixed mod.ini. Older exports (selected.vb with a single mod.ini and a
+    textures/ folder) still resolve through the fallback.
+    """
+    directory = os.path.dirname(os.path.abspath(vb_path))
+    base = os.path.splitext(os.path.basename(vb_path))[0]
+    ini = os.path.join(directory, base + '.ini')
+    if os.path.isfile(ini):
+        textures = os.path.join(directory, base + '_textures')
+        if not os.path.isdir(textures):
+            textures = os.path.join(directory, 'textures')
+        return directory, ini, textures
+    ini = os.path.join(directory, 'mod.ini')
+    if os.path.isfile(ini):
+        return directory, ini, os.path.join(directory, 'textures')
+    return '', '', ''
+
+
+def nioh3_package_paths_in(directory, mesh_name=''):
+    """Resolve (ini_path, texture_dir) inside a package directory the user picked."""
+    directory = os.path.abspath(directory)
+    base = os.path.splitext(os.path.basename(mesh_name or ''))[0]
+    if base.endswith('_textures'):
+        base = base[:-len('_textures')]
+    if base:
+        ini = os.path.join(directory, base + '.ini')
+        if os.path.isfile(ini):
+            textures = os.path.join(directory, base + '_textures')
+            if not os.path.isdir(textures):
+                textures = os.path.join(directory, 'textures')
+            return ini, textures
+    ini = os.path.join(directory, 'mod.ini')
+    if os.path.isfile(ini):
+        return ini, os.path.join(directory, 'textures')
+    # Numbered F12 layout: the first *.ini is the package and its textures sit next to it.
+    try:
+        for name in sorted(os.listdir(directory)):
+            if name.lower().endswith('.ini'):
+                stem = os.path.splitext(name)[0]
+                return os.path.join(directory, name), os.path.join(directory, stem + '_textures')
+    except OSError:
+        pass
+    return os.path.join(directory, 'mod.ini'), os.path.join(directory, 'textures')
+
+
 def nioh3_normalize_texture_formats(package_dir):
     """For F12 packages, rewrite copied DDS headers to the exact resource_format."""
-    ini_path = os.path.join(package_dir, 'mod.ini')
+    ini_path, _ = nioh3_package_paths_in(package_dir)
     if not os.path.isfile(ini_path):
         return
     lines = io.open(ini_path, encoding='utf-8').readlines()
@@ -3372,7 +3490,7 @@ class MIGOTO_OT_Nioh3ReplaceDDS(bpy.types.Operator):
         resource_format = 0
         directory = os.path.dirname(dds_path)
         package = os.path.dirname(directory)
-        ini_path = os.path.join(package, 'mod.ini')
+        ini_path, _ = nioh3_package_paths_in(package, os.path.basename(directory))
         if os.path.isfile(ini_path):
             rel = os.path.relpath(dds_path, package).replace(os.sep, '/')
             sections = []
@@ -3412,7 +3530,7 @@ class MIGOTO_OT_Nioh3ReplaceDDS(bpy.types.Operator):
         if self.update_ini:
             directory = os.path.dirname(dds_path)
             package = os.path.dirname(directory)
-            ini_path = os.path.join(package, 'mod.ini')
+            ini_path, _ = nioh3_package_paths_in(package, os.path.basename(directory))
             if os.path.isfile(ini_path):
                 rel = os.path.relpath(dds_path, package).replace(os.sep, '/')
                 lines = io.open(ini_path, encoding='utf-8').readlines()
@@ -3529,9 +3647,20 @@ class MIGOTO_OT_Nioh3ExportTextures(bpy.types.Operator):
         if not images:
             self.report({'ERROR'}, 'No image textures in the object materials')
             return {'CANCELLED'}
-        texture_dir = os.path.join(package_dir, 'textures')
+        # Follow the package this mesh came from: a numbered F12 package keeps its images in
+        # <base>_textures/ next to <base>.ini, an older one in textures/ next to mod.ini.
+        source_vb = obj.get('3DMigoto:Nioh3SourceVB')
+        while isinstance(source_vb, (list, tuple)) and source_vb:
+            source_vb = source_vb[0]
+        source_dir, source_ini, source_textures = ('', '', '')
+        if source_vb:
+            source_dir, source_ini, source_textures = nioh3_package_paths(source_vb)
+        if source_dir and os.path.abspath(source_dir) == os.path.abspath(package_dir):
+            ini_path = source_ini
+            texture_dir = source_textures
+        else:
+            ini_path, texture_dir = nioh3_package_paths_in(package_dir)
         os.makedirs(texture_dir, exist_ok=True)
-        ini_path = os.path.join(package_dir, 'mod.ini')
         lines = io.open(ini_path, encoding='utf-8').readlines() if os.path.exists(ini_path) else ['[Mod]\n', 'Enabled = 1\n']
 
         def section_range(lines, slot):
@@ -3574,7 +3703,8 @@ class MIGOTO_OT_Nioh3ExportTextures(bpy.types.Operator):
                         break
             if not filename:
                 safe = re.sub(r'[^A-Za-z0-9_.-]+', '_', name)
-                filename = 'textures/%02d_%s.dds' % (slot, safe)
+                folder = os.path.basename(texture_dir.rstrip('/\\')) or 'textures'
+                filename = '%s/%02d_%s.dds' % (folder, slot, safe)
             out = os.path.join(package_dir, filename.replace('/', os.sep))
             try:
                 info = nioh3_encode_image(image, out, self.texture_format, self.srgb,
@@ -3675,17 +3805,17 @@ class MIGOTO_OT_Nioh3ExportMod(bpy.types.Operator):
             self.report({'ERROR'}, 'Package directory is empty')
             return {'CANCELLED'}
 
-        source_package = ''
+        # The source package is the one the imported mesh came from: a numbered F12 package keeps its
+        # ini and textures next to <base>.vb, so it is resolved by base name rather than mod.ini.
+        source_package, source_ini, source_textures = ('', '', '')
         source_vb = obj.get('3DMigoto:Nioh3SourceVB')
         while isinstance(source_vb, (list, tuple)) and source_vb:
             source_vb = source_vb[0]
         if source_vb:
-            candidate = os.path.dirname(os.path.abspath(source_vb))
-            if os.path.isfile(os.path.join(candidate, 'mod.ini')):
-                source_package = candidate
+            source_package, source_ini, source_textures = nioh3_package_paths(source_vb)
         if not source_package:
             self.report({'ERROR'},
-                        'Source F12 package not found; import the package\'s 0.vb first')
+                        'Source F12 package not found; import the mesh from its package first')
             return {'CANCELLED'}
 
         os.makedirs(package_dir, exist_ok=True)
@@ -3717,20 +3847,27 @@ class MIGOTO_OT_Nioh3ExportMod(bpy.types.Operator):
             return {'CANCELLED'}
 
         if os.path.abspath(source_package) != os.path.abspath(package_dir):
-            source_ini = os.path.join(source_package, 'mod.ini')
             if os.path.isfile(source_ini):
                 import shutil
-                ini_name = self.ini_name.strip() or 'mod.ini'
-                shutil.copy2(source_ini, os.path.join(package_dir, ini_name))
-            source_textures = os.path.join(source_package, 'textures')
+                # Keep the source's own names (0.ini / 0_textures) so its [TextureN] filename entries
+                # still resolve inside the new package.
+                shutil.copy2(source_ini, os.path.join(package_dir, os.path.basename(source_ini)))
             if os.path.isdir(source_textures):
                 import shutil
-                shutil.copytree(source_textures, os.path.join(package_dir, 'textures'),
+                shutil.copytree(source_textures,
+                                os.path.join(package_dir, os.path.basename(source_textures)),
                                 dirs_exist_ok=True)
 
         if self.update_ini:
-            ini_name = self.ini_name.strip() or 'mod.ini'
-            ini_path = os.path.join(package_dir, ini_name)
+            # In place: update the package's own ini (0.ini). New directory: write it under the name
+            # the source package uses, so the loader keeps seeing one package.
+            ini_name = self.ini_name.strip()
+            if not ini_name or ini_name == 'mod.ini':
+                ini_name = os.path.basename(source_ini) if source_ini else 'mod.ini'
+            if os.path.abspath(source_package) == os.path.abspath(package_dir) and source_ini:
+                ini_path = source_ini
+            else:
+                ini_path = os.path.join(package_dir, ini_name)
             if os.path.exists(ini_path):
                 lines = io.open(ini_path, encoding='utf-8').readlines()
             else:

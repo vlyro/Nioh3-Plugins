@@ -1079,7 +1079,8 @@ struct UploadedTexture {
 std::unordered_map<std::string, UploadedTexture> g_uploadedTextures;
 // Original texture resource -> the view the mod binds in its place, used by the SRV-creation hook.
 std::unordered_map<uintptr_t, TextureOverrideArm> g_textureTargets;
-// Descriptors the mod wrote an override into (only used by the opt-in descriptor-copy fix).
+// Descriptors the mod wrote an override into (the per-draw SRV override, the last resort for a slot
+// whose shape cannot be written in place).
 std::unordered_map<uintptr_t, TextureOverrideArm> g_overriddenDescriptors;
 std::atomic<uint32_t> g_overriddenCount{0};
 std::atomic<uintptr_t> g_overriddenLow{0};

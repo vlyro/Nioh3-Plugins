@@ -235,7 +235,6 @@ std::atomic<uint64_t> g_diagTextureUnknown{0};
 std::atomic<uint64_t> g_diagTextureWrites{0};
 std::atomic<uint64_t> g_diagTextureCopies{0};
 std::atomic<uint64_t> g_diagTextureViews{0};
-std::atomic<uint64_t> g_diagDescriptorCopies{0};
 std::atomic<uint64_t> g_diagSubmitCount{0};
 std::atomic<uint64_t> g_diagSubmitWaitUs{0};
 std::atomic<uint64_t> g_diagTiledWriteUs{0};
@@ -1437,7 +1436,7 @@ void PollMods(bool force) {
   const uint64_t now = GetTickCount64();
   if (now - g_lastDiagLog < 5000) return;
   g_lastDiagLog = now;
-  _MESSAGE("%s: mod diag: drawApplied=%llu drawMissed=%llu hideUnverified=%llu adopt=%llu probe=%llu probeMiss=%llu hide=%llu hideVerify=%llu texRewrite=%llu texUnknown=%llu descCopy=%llu tileWrite=%llu tileDirty=%llu tileFail=%llu texPathWrite=%llu texPathCopy=%llu texPathView=%llu gpuSubmit=%llu gpuWaitUs=%llu texWriteUs=%llu prefetch=%llu/%llu/%llu/%llu bindGuard=%llu nativeMiss=%llu wrongBind=%llu foreignView=%llu upDrop=%llu upPass=%llu",
+  _MESSAGE("%s: mod diag: drawApplied=%llu drawMissed=%llu hideUnverified=%llu adopt=%llu probe=%llu probeMiss=%llu hide=%llu hideVerify=%llu texRewrite=%llu texUnknown=%llu tileWrite=%llu tileDirty=%llu tileFail=%llu texPathWrite=%llu texPathCopy=%llu texPathView=%llu gpuSubmit=%llu gpuWaitUs=%llu texWriteUs=%llu prefetch=%llu/%llu/%llu/%llu bindGuard=%llu nativeMiss=%llu wrongBind=%llu foreignView=%llu upDrop=%llu upPass=%llu",
            kPluginName, static_cast<unsigned long long>(g_diagDrawApplied.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagDrawMissed.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagHideUnverified.load(std::memory_order_relaxed)),
@@ -1448,7 +1447,6 @@ void PollMods(bool force) {
            static_cast<unsigned long long>(g_diagHideReverified.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagTextureRewrites.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagTextureUnknown.load(std::memory_order_relaxed)),
-           static_cast<unsigned long long>(g_diagDescriptorCopies.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagTiledWrites.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagTiledDirty.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagTiledFailures.load(std::memory_order_relaxed)),

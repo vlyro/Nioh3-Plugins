@@ -72,6 +72,9 @@ thread_local DrawTextureCaptureRequest g_armedRequest;
 // overwritten), and this line separates them without a per-draw log.
 std::atomic<uint32_t> g_overrideApplied[16];
 std::atomic<uint32_t> g_overrideSkipped[16];
+// Refusals on a pass the slot was not exported from (the draw's pixel shader differs). Normal: those
+// passes often bind a buffer or another shape at the slot, so this must not read as a failure.
+std::atomic<uint32_t> g_overridePassRefused[16];
 std::atomic<uint32_t> g_overrideDraws{0};
 std::atomic<uint64_t> g_overrideDumpTick{0};
 
@@ -293,26 +296,47 @@ void ApplyDrawTextureOverrides(void* list) {
     g_overrideDumpTick.store(dumpNow, std::memory_order_relaxed);
     char text[512] = {};
     size_t used = 0;
+    uint64_t passRefused = 0;
     for (uint32_t slot = 0; slot < 16; ++slot) {
       const uint32_t applied = g_overrideApplied[slot].load(std::memory_order_relaxed);
       const uint32_t skipped = g_overrideSkipped[slot].load(std::memory_order_relaxed);
+      passRefused += g_overridePassRefused[slot].load(std::memory_order_relaxed);
       if (applied == 0 && skipped == 0) continue;
       const int written = std::snprintf(text + used, sizeof(text) - used, " t%u=%u/%u", slot,
                                         applied, skipped);
       if (written <= 0 || used + static_cast<size_t>(written) >= sizeof(text)) break;
       used += static_cast<size_t>(written);
     }
-    _MESSAGE("%s: texture override stats (applied/skipped):%s draws=%llu", kPluginName,
+    _MESSAGE("%s: texture override stats (applied/skipped):%s draws=%llu passRefused=%llu", kPluginName,
              used > 0 ? text : " none",
-             static_cast<unsigned long long>(g_overrideDraws.load(std::memory_order_relaxed)));
+             static_cast<unsigned long long>(g_overrideDraws.load(std::memory_order_relaxed)),
+             static_cast<unsigned long long>(passRefused));
   }
   try {
     CommandListState& state = StateFor(list);
     const auto layout = state.pixelLayout;
     if (layout == nullptr || !layout->known) return;
     for (uint32_t i = 0; i < armed; ++i) {
-      if (arms[i].psHash != 0 && layout->pixelShaderHash != arms[i].psHash) continue;
       const uint32_t slotIndex = arms[i].shaderRegister < 16 ? arms[i].shaderRegister : 15;
+      // A pass whose pixel shader differs from the one the slot was exported from is left alone.
+      //
+      // It was briefly relaxed (apply whenever the resolved resource had the export's shape) to stop
+      // the normal/mask slots from reverting during a glamour, and that wrote a package's texture into
+      // another material's texture: on a different pass the root signature and descriptor table are
+      // different too, so a slot can resolve to a resource of the same shape that belongs to another
+      // material - measured as the hilt showing the sheath's texture. The shape is not an identity
+      // across passes, so the pass check has to stay.
+      const bool differentPass =
+          arms[i].psHash != 0 && layout->pixelShaderHash != arms[i].psHash;
+      if (differentPass) {
+        g_overridePassRefused[slotIndex].fetch_add(1, std::memory_order_relaxed);
+        static std::atomic<uint64_t> passLog[16];
+        if (passLog[slotIndex].fetch_add(1, std::memory_order_relaxed) < 3) {
+          _MESSAGE("%s: texture arm ps=t%u left alone on this pass (draw pso=0x%llX, export pso=0x%llX)",
+                   kPluginName, arms[i].shaderRegister, layout->pixelShaderHash, arms[i].psHash);
+        }
+        continue;
+      }
       const PixelSrvBinding* binding = nullptr;
       for (const auto& candidate : layout->bindings) {
         if (candidate.shaderRegister == arms[i].shaderRegister &&

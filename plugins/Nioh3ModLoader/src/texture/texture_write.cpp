@@ -95,6 +95,43 @@ bool BuildReplacementViewDesc(const TextureOverrideArm& arm, D3D12_SHADER_RESOUR
   return true;
 }
 
+std::atomic<uint64_t> g_diagUploadsDropped{0};
+// Copies into a tracked texture that were let through (the target was not ready, had failed, or the
+// address no longer describes what was written). Non-zero means the engine still overwrites us.
+std::atomic<uint64_t> g_diagUploadsPassed{0};
+
+bool ShouldDropEngineUpload(uintptr_t destination) {
+  if (destination == 0 || !g_config.textureDropEngineUploads) return false;
+  if (g_tiledTargetCount.load(std::memory_order_relaxed) == 0) return false;
+  std::lock_guard lock(g_tiledMutex);
+  const auto found = g_tiledTargets.find(destination);
+  if (found == g_tiledTargets.end()) return false;
+  const TiledTarget& target = found->second;
+  // Only a target that actually holds the mod's pixels may swallow the engine's copy. A target that
+  // failed to write, or one that has never been written, still needs the engine's own upload.
+  if (target.failed || !target.ready || target.writes == 0 || target.height == 0) {
+    g_diagUploadsPassed.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+  auto* resource = reinterpret_cast<ID3D12Resource*>(destination);
+  if (resource == nullptr) return false;
+  // The address may have been recycled onto a different texture: only swallow the copy while the live
+  // description is still the one the mod's pixels were written for.
+  const D3D12_RESOURCE_DESC live = resource->GetDesc();
+  if (live.Width != target.width || live.Height != target.height ||
+      static_cast<uint32_t>(live.Format) != target.format) {
+    g_diagUploadsPassed.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+  static std::atomic<uint64_t> dropLog{0};
+  if (dropLog.fetch_add(1, std::memory_order_relaxed) < 8) {
+    _MESSAGE("%s: engine upload into a replaced texture dropped resource=0x%llX", kPluginName,
+             static_cast<unsigned long long>(destination));
+  }
+  g_diagUploadsDropped.fetch_add(1, std::memory_order_relaxed);
+  return true;
+}
+
 // Texture-to-texture copy of every subresource. This is what the engine itself does for linear
 // textures; for the 64KB swizzled ones it is a no-op, which the copy verification measures.
 bool CopyReplacementIntoOriginal(ID3D12Resource* destination, ID3D12Resource* source,
@@ -696,6 +733,16 @@ bool EnsureTiledWrite(uintptr_t original, const TextureOverrideArm& arm,
   target->nextWrite = now;
   ++target->writes;
   g_diagTiledWrites.fetch_add(1, std::memory_order_relaxed);
+  // A target written more than twice means the engine put its own pixels back after us - the
+  // streaming race that shows up as the surface reverting for a frame or two. Counting how often it
+  // happens is what tells "the write landed late" apart from "the engine replaced the texture".
+  if (target->writes >= 3 && target->writes <= 8) {
+    static std::atomic<uint64_t> rewriteLog{0};
+    if (rewriteLog.fetch_add(1, std::memory_order_relaxed) < 32) {
+      _MESSAGE("%s: texture target rewritten resource=0x%llX writes=%u", kPluginName,
+               static_cast<unsigned long long>(original), target->writes);
+    }
+  }
   if (target->writes == 1) {
     _MESSAGE("%s: texture chain written resource=0x%llX levels=%zu layers=%u slices=%u (original mips=%u)",
              kPluginName, static_cast<unsigned long long>(original), target->chain->mips.size(),

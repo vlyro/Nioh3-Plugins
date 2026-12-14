@@ -23,6 +23,15 @@ struct TextureOverrideArm {
   uint32_t originalMips = 0;
   uint32_t originalArraySize = 0;
   bool hasOriginal = false;
+  // The engine resource's own description at the moment it was registered for SRV substitution.
+  // A raw resource address is not an identity - the engine frees a texture and hands the address to
+  // the next one - so the substitution is only valid while the resource at that address still has
+  // this description. Filled by ApplyTextureOverride, checked by SubstituteModTexture.
+  uint32_t registeredFormat = 0;
+  uint64_t registeredWidth = 0;
+  uint32_t registeredHeight = 0;
+  uint32_t registeredMips = 0;
+  uint32_t registeredArraySize = 0;
 };
 
 void InitializeModLoader();

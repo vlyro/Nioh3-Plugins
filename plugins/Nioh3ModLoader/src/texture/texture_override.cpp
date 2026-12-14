@@ -8,6 +8,35 @@
 #include "config.h"
 #include "plugin.h"
 
+namespace {
+
+// The engine resource each (package texture, slot) resolved to last time. A glamour transition can
+// hand the same material slot a different resource for a while (the engine swaps the material and
+// streams the new texture), and that is exactly the window where the surface shows the engine's own
+// pixels. Naming the change in the log is what separates "we are late" from "the engine replaced the
+// texture under us".
+struct TargetTrack {
+  std::atomic<uintptr_t> key{0};
+  std::atomic<uintptr_t> last{0};
+};
+
+TargetTrack g_targetTrack[64];
+
+uintptr_t TrackTarget(const TextureOverrideArm& arm, uintptr_t original) {
+  const uintptr_t key = arm.resource ^ (static_cast<uintptr_t>(arm.shaderRegister) << 16) ^
+                        (static_cast<uintptr_t>(arm.registerSpace) << 24);
+  for (uint32_t probe = 0; probe < 64; ++probe) {
+    TargetTrack& entry = g_targetTrack[(key + probe) & 63];
+    const uintptr_t current = entry.key.load(std::memory_order_relaxed);
+    if (current != 0 && current != key) continue;
+    entry.key.store(key, std::memory_order_relaxed);
+    return entry.last.exchange(original, std::memory_order_relaxed);
+  }
+  return original;
+}
+
+}  // namespace
+
 
 bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, uintptr_t original,
                           std::string& error) {
@@ -59,6 +88,19 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
                  arm.originalHeight, arm.originalMips, arm.originalArraySize);
       }
     }
+    const uintptr_t previous = TrackTarget(arm, original);
+    if (previous != 0 && previous != original) {
+      static std::atomic<uint64_t> changeLog{0};
+      if (changeLog.fetch_add(1, std::memory_order_relaxed) < 40) {
+        _MESSAGE("%s: texture target changed ps=t%u 0x%llX -> 0x%llX (now fmt=%u %llux%llu mips=%u array=%u)",
+                 kPluginName, arm.shaderRegister, static_cast<unsigned long long>(previous),
+                 static_cast<unsigned long long>(original),
+                 static_cast<uint32_t>(originalDesc.Format),
+                 static_cast<unsigned long long>(originalDesc.Width),
+                 static_cast<unsigned long long>(originalDesc.Height), originalDesc.MipLevels,
+                 originalDesc.DepthOrArraySize);
+      }
+    }
   }
   // The resource -> replacement map is what makes the engine build its own SRVs from the mod's
   // texture, and it is keyed by a raw resource address. It must therefore only ever hold a resource
@@ -72,6 +114,27 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
     std::lock_guard lock(g_textureMutex);
     g_textureTargets.erase(original);
   };
+  const auto publishSubstitution = [&]() {
+    if (!haveOriginal || original == 0) return;
+    TextureOverrideArm registered = arm;
+    registered.registeredFormat = static_cast<uint32_t>(originalDesc.Format);
+    registered.registeredWidth = originalDesc.Width;
+    registered.registeredHeight = originalDesc.Height;
+    registered.registeredMips = originalDesc.MipLevels;
+    registered.registeredArraySize = originalDesc.DepthOrArraySize;
+    std::lock_guard lock(g_textureMutex);
+    g_textureTargets[original] = registered;
+  };
+  // A glamour re-creates the weapon's texture as a streamed (tiled) resource, and unmapped tiles read
+  // as zero: the surface looks untextured until the engine has mapped enough of it for the in-place
+  // write to cover. For a couple of seconds after a reload the substitution is published for written
+  // slots too, so the engine's own SRV points at the mod's complete texture and the swap looks right
+  // immediately. Outside that window the entry is removed again (the write path keeps the engine's
+  // resource correct, and an address-keyed entry that outlives its resource is the "texture on a wall"
+  // hazard).
+  const bool transitionWindow =
+      g_config.textureTransitionSrv && haveOriginal && original != 0 &&
+      GetTickCount64() < g_substituteWindowUntil.load(std::memory_order_relaxed);
   if (haveOriginal && arm.shaderRegister == 3) {
     static std::atomic<uint64_t> copyCheckLog{0};
     if (copyCheckLog.fetch_add(1, std::memory_order_relaxed) < 8) {
@@ -131,7 +194,7 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
       // "did not land" falls back to the per-draw SRV override, which is what flickers. Measured in
       // game: the buffer write does put the mod's pixels on screen, while the readback disagrees.
       g_diagTextureWrites.fetch_add(1, std::memory_order_relaxed);
-      forgetSubstitution();
+      if (transitionWindow) publishSubstitution(); else forgetSubstitution();
       return true;
     }
     static std::atomic<uint64_t> writeFailLog{0};
@@ -190,7 +253,7 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
                kPluginName, arm.shaderRegister, static_cast<unsigned long long>(boundResource),
                uploads, static_cast<uint32_t>(originalDesc.Layout));
       g_diagTextureCopies.fetch_add(1, std::memory_order_relaxed);
-      forgetSubstitution();
+      if (transitionWindow) publishSubstitution(); else forgetSubstitution();
       return true;
     }
     error = "in-place copy failed: " + copyError;
@@ -232,10 +295,7 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
     // The one case the map exists for: the pixels could not be written, so the engine's next SRV
     // for this resource has to be built from ours. Registered here, not on entry, so only slots that
     // really need it are remembered (see the note at the top of this function).
-    {
-      std::lock_guard lock(g_textureMutex);
-      g_textureTargets[original] = arm;
-    }
+    publishSubstitution();
     static std::atomic<uint64_t> substituteOnlyLog{0};
     if (substituteOnlyLog.fetch_add(1, std::memory_order_relaxed) < 8) {
       _MESSAGE("%s: texture ps=t%u left to the engine's own SRV creation (resource=0x%llX fmt=%u %llux%llu mips=%u array=%u)",
@@ -300,10 +360,42 @@ bool SubstituteModTexture(uintptr_t resource, D3D12_SHADER_RESOURCE_VIEW_DESC& d
     arm = found->second;
   }
   if (arm.resource == 0) return false;
+  // The address may have been recycled into a different texture since it was registered. Every entry
+  // comes from the fallback path, which records the resource's description; a mismatch means this is
+  // no longer the texture the mod was written for, and substituting would put the mod's image on
+  // whatever now lives there (the "the replacement showed up on a wall" report).
+  if (arm.registeredFormat != 0 || arm.registeredWidth != 0) {
+    const D3D12_RESOURCE_DESC live = reinterpret_cast<ID3D12Resource*>(resource)->GetDesc();
+    if (live.Format != arm.registeredFormat || live.Width != arm.registeredWidth ||
+        live.Height != arm.registeredHeight || live.MipLevels != arm.registeredMips ||
+        live.DepthOrArraySize != arm.registeredArraySize) {
+      {
+        std::lock_guard lock(g_textureMutex);
+        g_textureTargets.erase(resource);
+      }
+      static std::atomic<uint64_t> staleLog{0};
+      if (staleLog.fetch_add(1, std::memory_order_relaxed) < 8) {
+        _MESSAGE("%s: substitution dropped for a recycled resource address 0x%llX (now fmt=%u %llux%u mips=%u array=%u, registered fmt=%u %llux%u)",
+                 kPluginName, static_cast<unsigned long long>(resource),
+                 static_cast<uint32_t>(live.Format), static_cast<unsigned long long>(live.Width),
+                 live.Height, live.MipLevels, live.DepthOrArraySize, arm.registeredFormat,
+                 static_cast<unsigned long long>(arm.registeredWidth), arm.registeredHeight);
+      }
+      return false;
+    }
+  }
   std::string error;
   D3D12_SHADER_RESOURCE_VIEW_DESC view{};
   if (!BuildReplacementViewDesc(arm, view, error)) return false;
   desc = view;
   replacement = arm.resource;
+  // How often this actually fires is what says whether the engine rebuilds the SRV during a swap; if
+  // it never does, publishing for the transition window cannot change what is on screen.
+  static std::atomic<uint64_t> servedLog{0};
+  if (servedLog.fetch_add(1, std::memory_order_relaxed) < 8) {
+    _MESSAGE("%s: srv substituted 0x%llX -> 0x%llX", kPluginName,
+             static_cast<unsigned long long>(resource),
+             static_cast<unsigned long long>(arm.resource));
+  }
   return true;
 }

@@ -30,6 +30,18 @@ struct Config {
   // Let the engine build the descriptor from the mod's texture when it creates the SRV, instead of
   // writing the descriptor on every draw (that write is what races with the engine).
   bool textureSrvSubstitute = true;
+  // For a short window after a resource reload, publish the substitution for written slots as well.
+  // A glamour re-creates the weapon's texture as a streamed (tiled) resource: its unmapped tiles read
+  // as zero, which is the "untextured/black" look, and the in-place write can only fill the tiles the
+  // engine has already mapped - so the surface fills in gradually. While the window is open the
+  // engine's own SRV points at the mod's complete texture instead, so the swap looks right at once.
+  bool textureTransitionSrv = true;
+  // Drop the engine's own copies into a texture the mod has already replaced. Measured: after a
+  // glamour the engine re-uploads the same texture for several seconds (the same resources rewritten
+  // 3 to 8 times), and the presented frame is whatever the engine wrote last - the surface falls back
+  // to the engine's pixels and only returns to the mod's on the next rewrite. The engine's data for
+  // that texture is not needed any more, so the copy is dropped instead of racing it.
+  bool textureDropEngineUploads = true;
   // Re-encode the mod's blocks when the slot's runtime format differs but has the same footprint
   // (BC1 <-> BC4), instead of leaving that slot on the engine's texture.
   bool textureFormatAdapt = true;

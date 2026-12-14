@@ -126,6 +126,13 @@ extern std::atomic<uint64_t> g_diagTextureUnknown;
 extern std::atomic<uint64_t> g_diagTextureWrites;
 extern std::atomic<uint64_t> g_diagTextureCopies;
 extern std::atomic<uint64_t> g_diagTextureViews;
+// GetTickCount64 deadline set by a resource reload. Until it passes, a written slot is also published
+// for SRV substitution, so a freshly re-created (streamed, tiled) engine texture does not show its
+// unmapped zero tiles while the in-place write catches up with the engine's tile mappings.
+extern std::atomic<uint64_t> g_substituteWindowUntil;
+// Engine copies into a texture the mod has already written, dropped instead of racing them.
+extern std::atomic<uint64_t> g_diagUploadsDropped;
+extern std::atomic<uint64_t> g_diagUploadsPassed;
 
 extern std::mutex g_tiledMutex;
 extern std::unordered_map<uintptr_t, TiledTarget> g_tiledTargets;
@@ -215,3 +222,6 @@ bool IsBc1Family(uint32_t format);
 bool CanAdaptFormat(uint32_t runtimeFormat, uint32_t exportFormat);
 void AdaptMipFormat(std::vector<MipData>& mips, uint32_t runtimeFormat, uint32_t exportFormat);
 bool EnsureTiledWrite(uintptr_t original, const TextureOverrideArm& arm, const D3D12_RESOURCE_DESC& desc, std::string& error);
+// True when `destination` is a texture this plugin has already filled with the mod's pixels and the
+// live description still matches what was written (a recycled address is refused).
+bool ShouldDropEngineUpload(uintptr_t destination);

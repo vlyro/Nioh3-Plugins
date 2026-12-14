@@ -34,6 +34,8 @@ HideUnverifiedDraw=1
 ApplyTextures=1
 TextureSrvSubstitute=1
 TextureFormatAdapt=1
+TextureDropEngineUploads=1
+TextureTransitionSrv=1
 TextureTileWrite=0
 TexturePrefetch=0
 ```
@@ -163,6 +165,8 @@ ApplyTextures=1
 
 - 只有**写不进资源**（格式族/形状/线性且没开 `TextureTileWrite`）的槽位才登记；
 - 原地写入或拷贝成功的槽位会**清除**该资源的登记（自愈）；
+- 登记时记下资源自己的描述（格式/宽高/mip/层数），替换前复核：地址被复用成另一张纹理时
+  直接丢弃该登记并返回"不替换"（日志 `substitution dropped for a recycled resource address 0x..`）；
 - `TiledTarget` 现在记录写入时的形状（宽高/格式/mip/层数），地址被复用成另一张纹理时条目作废重写，
   不再出现"以为已经写了、其实是另一张纹理"或"把 mod 的 mip 写进无关纹理"。
 
@@ -170,12 +174,30 @@ ApplyTextures=1
 `texture ps=tN left to the engine's own SRV creation (resource=0x.. fmt=.. WxH mips=.. array=..)`；
 正常会话里这一行应当**一条都没有**（所有槽位都走原地写入/拷贝）。
 
+兜底不是"没用"：原地写入要求运行时资源与导出的**形状 + 格式族**都合得上，而 BC1 槽位放 BC7
+替换图（4 vs 8 字节每块）、或宽高/层数不同的变体，物理上写不进去 —— 这类槽位以前是被直接丢弃
+（实测幻化后 t0 丢 716 次、t1 每 10 秒丢 286 次），现在由兜底接住。一条都没有只说明当前外观下
+每个槽位都写得进去，这是理想状态。
+
 引擎有两条把原图放回去的路：流式上传（CopyTextureRegion）和**保留资源（reserved/tiled）的 UpdateTileMappings 重映射**——后者不产生任何拷贝，只是把区域映射回原图所在的 tile。两条路都被钩住并标记为脏，写回在下一次绘制发生，因此不需要手动 F9，也不需要定时重刷。
 实测稳态：约 99.8% 的绘制发现“我们的像素还在”直接跳过，引擎每批 tile 上传后补写一次即收敛。
+
+**第三条路是把上传本身吞掉。** 幻化后引擎会把同一张贴图**重新上传**好几秒（同一资源实测被重写
+3→8 次），每次上传都把引擎的像素盖回我们写好的资源上，屏幕在“下一次重写”之前显示的就是引擎那份
+—— 表现就是「先是没加载贴图的样子，几秒后才慢慢变成 mod 的颜色」。`TextureDropEngineUploads=1`
+（默认开）在 `CopyTextureRegion` 和 `CopyResource` 两个入口判断目标：若正是**已经写满**的那张贴图，
+直接丢弃这次拷贝；判断时读实时描述，宽高/格式对不上（地址被回收给别的纹理）就放行，写失败的槽位
+（走 SRV 兜底）也放行。日志 `engine upload into a replaced texture dropped resource=0x..`，
+诊断行 `upDrop=` 是吞掉的次数、`upPass=` 是放行的次数（后者应只剩新资源第一次填充的那几次）。
 
 描述符本身留给引擎：`TextureSrvSubstitute=1`（默认开）时插件只在引擎创建 SRV 的那一刻把资源换成
 mod 的替换贴图（`srv substituted 0x原 -> 0x替换`），因此没有“插件和引擎同时写同一个描述符”的竞争，
 这也是闪烁的来源被去掉的原因。
+
+实测更正：这条 SRV 路径在本引擎上**不会触发**（幻化前后 `srv substituted` 恒为 0）。引擎在建材质时
+把描述符填一次就不再造访，等我们解析到这个新资源时描述符早已写好，所以它只在“写不进资源”的兜底里
+还有意义。`TextureTransitionSrv=1` 会在每次重载后 2 秒窗口内也为已写槽位登记替换，实测同样 0 次命中，
+保留它只是为了让强制走描述符的实验可开关；真正解决幻化过渡的是上一条的“吞上传”。
 
 ## 掉帧：插件的渲染线程开销
 
@@ -265,6 +287,17 @@ gpuSubmit=<次数>  gpuWaitUs=<累计微秒>  texWriteUs=<累计微秒>
 - `foreignView`：一条 draw 绑的是**别的包**的 view，因此跳过了对它的回读校验的次数。这些回读
   必然失败（`geometry range is outside its view`），以前每个包每秒重试一次并顺带触发重扫。
   偶尔出现是正常的（引擎复用 view 的那几帧），持续高速增长说明来源对没被采纳。
+
+贴图相关的三个：
+
+- `upDrop` / `upPass`：引擎往**已经写满的贴图**里重传时被吞掉 / 被放行的次数（见
+  「把上传本身吞掉」）。`upPass` 应当只剩新资源第一次填充的那几次；它持续增长说明还有一条上传
+  路径没被拦（先看 `CopyResource` 是否被引擎换成了别的入口）。
+- `texUnknown`：解析到的 SRV 资源查不出来源（描述符不是本插件记录过的那张）的次数。
+
+`texture override stats` 每 10 秒一行，`tN=应用/跳过` 后面的 `passRefused` 是**另一个 pass**
+（像素着色器与导出时不同）的放行次数：武器每帧会被主 pass 之外的顺/阴影 pass 画，那些 pass 不在
+导出的 pass 里，跳过它们是正常的，不计入 `跳过`。
 
 日志：`logs/Nioh3ModLoader.log`，搜索 `mod diag:`。
 
@@ -547,6 +580,8 @@ view 对象（资源重载）或我们的 buffer 重建时才会重建，缓存�
 | `HideUnverifiedDraw` | 1 | 匹配到包但 VB/IB 对还没被 worker 接受时，把这次 draw 的 count 置 0（空一帧），而不是让引擎把原模型画出来。只在「上次成功替换后 3 秒内」生效，避免永久隐身。 |
 | `TextureSrvSubstitute` | 1 | 写不进资源时，改在引擎创建 SRV 的那一刻把资源指针换掉。两条路都失败才放弃这次贴图。 |
 | `TextureFormatAdapt` | 1 | 包的 DDS 与运行时资源格式不一致时允许在 BC1 与 BC4 之间重编码；关掉则只接受格式完全一致的替换图。 |
+| `TextureDropEngineUploads` | 1 | 引擎往**已经写满**的贴图里重传时，直接把拷贝丢掉（`CopyTextureRegion` 与 `CopyResource` 两个入口）。关掉就回到“被覆盖→下一帧补写”的竞争，幻化后会看到几秒的未加载/原版状态。地址被回收、写失败的槽位都会放行。 |
+| `TextureTransitionSrv` | 1 | 重载后 2 秒窗口内，对已写槽位也登记 SRV 替换。实测本引擎命中 0 次（建材质时描述符只填一次），留着是为了让“强制走描述符”的实验可开关。 |
 | `TextureTileWrite` | 0 | 对**线性**（非 swizzled）资源也强制走 64KB tile 写入，而不是 texture-to-texture 拷贝。swizzled 资源无论如何都走 tile 写入（拷贝对它们无效），这个开关只影响线性资源。 |
 | `TexturePrefetch` | 0 | 见上面「加载毛刺」一节。 |
 

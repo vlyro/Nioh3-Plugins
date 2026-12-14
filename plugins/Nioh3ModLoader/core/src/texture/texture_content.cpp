@@ -14,6 +14,10 @@
 #include "d3d12_texture.h"
 #include "texture_upload_cache.h"
 
+// Declared here rather than by including texture_write.h: that header also declares a global
+// ConcreteFormat, which makes the file-local one ambiguous at this file's call sites.
+bool ShouldDropEngineUpload(uintptr_t destination);
+
 void InstallEngineViewHooks();
 void EnsureTextureContentSet();
 
@@ -217,6 +221,15 @@ void HookCapture(void* self, const void* dst, uint32_t dstX, uint32_t dstY, uint
     original(self, dst, dstX, dstY, dstZ, src, box);
     return;
   }
+  // A texture the mod already filled does not need the engine's own pixels: letting the copy land is
+  // what puts the engine's data back on screen between the upload and the next rewrite, which is the
+  // "untextured, then slowly the mod's colours" transition after a glamour. Dropped only while the
+  // destination still describes the resource the mod wrote (see ShouldDropEngineUpload).
+  if (dst != nullptr && ShouldDropEngineUpload(
+                            reinterpret_cast<uintptr_t>(
+                                static_cast<const CopyLocation*>(dst)->resource))) {
+    return;
+  }
 
   try {
     if (dst != nullptr && src != nullptr) {
@@ -371,6 +384,9 @@ void HookCopyResource(void* self, void* dst, void* src) {
     original(self, dst, src);
     return;
   }
+  // The engine also re-uploads a texture through CopyResource, which skips the footprint path above.
+  // Same rule: a texture the mod already filled must not be overwritten by the engine's copy.
+  if (dst != nullptr && ShouldDropEngineUpload(reinterpret_cast<uintptr_t>(dst))) return;
   try {
     const uintptr_t dstResource = reinterpret_cast<uintptr_t>(dst);
     bool inSet = InTextureSet(dstResource);

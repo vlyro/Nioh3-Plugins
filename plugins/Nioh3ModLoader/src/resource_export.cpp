@@ -267,37 +267,22 @@ bool BuildSelectedDrawMatch(std::string& out) {
   return true;
 }
 
-void ExportSelectedDraw() {
-  SelectedDraw draw;
-  if (!GetSelectedDraw(draw)) {
-    _MESSAGE("%s: selected export needs a valid draw; use F7/F8 first", kPluginName);
-    return;
-  }
-  if (draw.kind != 1 || draw.vb[0] == 0 || draw.ib == 0 || draw.stride == 0 || draw.count == 0) {
-    _MESSAGE("%s: selected export supports indexed draws with a vertex buffer only", kPluginName);
-    return;
-  }
+namespace {
+
+// One draw -> one self-contained package (selected.vb / selected.ib / selected.fmt, textures/*.dds
+// and mod.ini) inside `directory`, which the caller has already created. `label` prefixes the log
+// lines so a batch export says which draw a message belongs to.
+bool ExportOneDraw(const SelectedDraw& draw, const std::vector<DrawBoundTexture>& textures,
+                   const std::string& label, const std::filesystem::path& directory) {
   const uint32_t indexBytes = ReadValue<uint32_t>(draw.ib + 0x4C) == 42 ? 4 : 2;
   const bool index32 = indexBytes == 4;
   const uint64_t vbSize = ReadValue<uint64_t>(draw.vb[0] + 0x58);
   const uint64_t ibSize = static_cast<uint64_t>(draw.count) * indexBytes;
   const uint64_t ibOffset = static_cast<uint64_t>(draw.start) * indexBytes;
   if (vbSize == 0 || ibSize == 0) {
-    _MESSAGE("%s: selected export has empty geometry", kPluginName);
-    return;
+    _MESSAGE("%s: export %s: empty geometry", kPluginName, label.c_str());
+    return false;
   }
-
-  DrawTextureCaptureRequest request;
-  request.count = draw.count;
-  request.start = draw.start;
-  request.vb = draw.vb[0];
-  request.ib = draw.ib;
-  request.collectVariants = true;
-  RequestDrawTextureCaptures({request});
-  const bool captured = WaitDrawTextureCapture(3000);
-  const std::vector<DrawBoundTexture> textures = CapturedDrawTextures();
-  _MESSAGE("%s: selected draw captured %zu texture binding(s), complete=%d", kPluginName,
-           textures.size(), captured ? 1 : 0);
 
   GpuReadback reader;
   std::string error;
@@ -306,21 +291,21 @@ void ExportSelectedDraw() {
   if (!reader.Initialize(error) ||
       !ReadViewBuffer(reader, draw.vb[0], true, 0, vbSize, vb, error) ||
       !ReadViewBuffer(reader, draw.ib, false, ibOffset, ibSize, ib, error)) {
-    _MESSAGE("%s: selected export readback failed: %s", kPluginName, error.c_str());
-    return;
+    _MESSAGE("%s: export %s: readback failed: %s", kPluginName, label.c_str(), error.c_str());
+    return false;
   }
   uint32_t firstVertex = 0;
   uint32_t lastVertex = 0;
   if (!GeometryIndexRange(ib.data(), draw.count, index32, firstVertex, lastVertex)) {
-    _MESSAGE("%s: selected export has no usable vertex indices", kPluginName);
-    return;
+    _MESSAGE("%s: export %s: no usable vertex indices", kPluginName, label.c_str());
+    return false;
   }
   const uint32_t vertexCount = lastVertex - firstVertex + 1;
   const uint64_t vertexOffset = static_cast<uint64_t>(firstVertex) * draw.stride;
   const uint64_t vertexBytes = static_cast<uint64_t>(vertexCount) * draw.stride;
   if (vertexOffset > vb.size() || vertexBytes > vb.size() - vertexOffset) {
-    _MESSAGE("%s: selected export vertex range is outside the VB view", kPluginName);
-    return;
+    _MESSAGE("%s: export %s: vertex range is outside the VB view", kPluginName, label.c_str());
+    return false;
   }
   uintptr_t pipeline = 0;
   uint32_t bestLayoutCount = 0;
@@ -347,11 +332,6 @@ void ExportSelectedDraw() {
                                              draw.start, firstVertex, vertexCount, currentVbHash,
                                              currentIbHash, stabilityError);
 
-  const std::filesystem::path directory = CreateExportDirectory();
-  if (directory.empty()) {
-    _MESSAGE("%s: cannot create export directory", kPluginName);
-    return;
-  }
   std::vector<ExportedTextureBinding> bindings;
   const uint32_t textureIssues = ExportBoundTextures(directory, textures, bindings);
 
@@ -427,21 +407,116 @@ void ExportSelectedDraw() {
       !WriteBytes(directory / "selected.ib", ib.data(), ib.size(), error) ||
       !WriteText(directory / "selected.fmt", fmt.str(), error) ||
       !WriteText(directory / "mod.ini", config.str(), error)) {
-    _MESSAGE("%s: selected export write failed: %s", kPluginName, error.c_str());
-    return;
+    _MESSAGE("%s: export %s: write failed: %s", kPluginName, label.c_str(), error.c_str());
+    return false;
   }
   if (!identified) {
-    _MESSAGE("%s: selected export signature is not stable (%s); package is disabled",
-             kPluginName, stabilityError.c_str());
+    _MESSAGE("%s: export %s: signature is not stable (%s); package is disabled", kPluginName,
+             label.c_str(), stabilityError.c_str());
   } else if (textureIssues != 0) {
-    _MESSAGE("%s: selected export INCOMPLETE: texture-issues=%u; "
+    _MESSAGE("%s: export %s INCOMPLETE: texture-issues=%u; "
              "package remains enabled for modder review -> %s",
-             kPluginName, textureIssues, directory.string().c_str());
+             kPluginName, label.c_str(), textureIssues, directory.string().c_str());
   } else {
-    _MESSAGE("%s: selected export finished: count=%u start=%u stride=%u vb=%zu ib=%zu "
+    _MESSAGE("%s: export %s finished: count=%u start=%u stride=%u vb=%zu ib=%zu "
              "textures=%zu -> %s",
-             kPluginName, draw.count, draw.start, draw.stride, vb.size(), ib.size(),
-             selectedBindings.size(),
-             directory.string().c_str());
+             kPluginName, label.c_str(), draw.count, draw.start, draw.stride, vb.size(), ib.size(),
+             selectedBindings.size(), directory.string().c_str());
+  }
+  return true;
+}
+
+}  // namespace
+
+void ExportSelectedDraw() {
+  // The batch is what F5 sizes (1 / 10 / 25) and what F6 hides, so F12 writes exactly the draws the
+  // modder is currently working with instead of only the one the cursor is on.
+  constexpr uint32_t kMaxExportBatch = 25;
+  SelectedDraw batch[kMaxExportBatch] = {};
+  const uint32_t selected = GetSelectedBatchDraws(batch, kMaxExportBatch);
+  if (selected == 0) {
+    _MESSAGE("%s: selected export needs a valid draw; use F7/F8 first", kPluginName);
+    return;
+  }
+  std::vector<uint32_t> exportable;
+  exportable.reserve(selected);
+  for (uint32_t i = 0; i < selected; ++i) {
+    const SelectedDraw& draw = batch[i];
+    if (draw.kind != 1 || draw.vb[0] == 0 || draw.ib == 0 || draw.stride == 0 || draw.count == 0) {
+      _MESSAGE("%s: export skipped row %u: indexed draws with a vertex buffer only", kPluginName,
+               draw.rowIndex);
+      continue;
+    }
+    exportable.push_back(i);
+  }
+  if (exportable.empty()) {
+    _MESSAGE("%s: selected export supports indexed draws with a vertex buffer only", kPluginName);
+    return;
+  }
+  // One capture request per draw and a single wait: the probe arms each request as the game draws it,
+  // so a 25 draw export costs a few frames instead of one round trip per draw.
+  std::vector<DrawTextureCaptureRequest> requests;
+  requests.reserve(exportable.size());
+  for (uint32_t index : exportable) {
+    const SelectedDraw& draw = batch[index];
+    DrawTextureCaptureRequest request;
+    request.count = draw.count;
+    request.start = draw.start;
+    request.vb = draw.vb[0];
+    request.ib = draw.ib;
+    request.collectVariants = true;
+    requests.push_back(request);
+  }
+  RequestDrawTextureCaptures(requests);
+  const bool captured =
+      WaitDrawTextureCapture(3000 + 400 * static_cast<uint32_t>(requests.size()));
+  const std::vector<DrawBoundTexture> all = CapturedDrawTextures();
+  _MESSAGE("%s: batch export captured %zu texture binding(s) for %zu of %u draw(s), complete=%d",
+           kPluginName, all.size(), requests.size(), selected, captured ? 1 : 0);
+
+  const std::filesystem::path root = CreateExportDirectory();
+  if (root.empty()) {
+    _MESSAGE("%s: cannot create export directory", kPluginName);
+    return;
+  }
+  uint32_t written = 0;
+  uint32_t failed = 0;
+  for (size_t n = 0; n < exportable.size(); ++n) {
+    const SelectedDraw& draw = batch[exportable[n]];
+    std::vector<DrawBoundTexture> textures;
+    for (const DrawBoundTexture& texture : all) {
+      if (texture.drawCount == draw.count && texture.drawStart == draw.start &&
+          texture.drawVb == draw.vb[0] && texture.drawIb == draw.ib) {
+        textures.push_back(texture);
+      }
+    }
+    char label[64] = {};
+    std::snprintf(label, sizeof(label), "draw %zu/%zu (row %u)", n + 1, exportable.size(),
+                  draw.rowIndex);
+    // A single draw keeps the old layout - the package is the export directory itself, so it can go
+    // straight into mods. A batch gets one directory per draw under a shared root.
+    std::filesystem::path directory = root;
+    if (exportable.size() > 1) {
+      char name[64] = {};
+      std::snprintf(name, sizeof(name), "draw_%02zu_row%u", n + 1, draw.rowIndex);
+      directory = root / name;
+    }
+    std::error_code directoryError;
+    std::filesystem::create_directories(directory / "textures", directoryError);
+    if (directoryError) {
+      _MESSAGE("%s: export %s: cannot create %s: %s", kPluginName, label,
+               directory.string().c_str(), directoryError.message().c_str());
+      ++failed;
+      continue;
+    }
+    if (ExportOneDraw(draw, textures, label, directory)) {
+      ++written;
+    } else {
+      ++failed;
+    }
+  }
+  if (exportable.size() > 1) {
+    _MESSAGE("%s: batch export finished: %u of %zu draw(s) written, %u failed (batch=%u) -> %s",
+             kPluginName, written, exportable.size(), failed, selected, root.string().c_str());
   }
 }

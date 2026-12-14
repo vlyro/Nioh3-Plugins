@@ -26,6 +26,9 @@ bool IsSelectedDrawHidden();
 bool IsSelectionFlashActive();
 uint32_t GetSelectedBatchSize();
 bool GetSelectedDraw(SelectedDraw& draw);
+// Fills `out` with the draws of the selected batch, in draw order, and returns how many were written.
+// This is exactly the set F5 sizes and F6 hides, so an export covers what the modder is looking at.
+uint32_t GetSelectedBatchDraws(SelectedDraw* out, uint32_t capacity);
 
 // Called on the replay thread from the draw token: zeroes the index count of every draw
 // in the selected batch while it is hidden.

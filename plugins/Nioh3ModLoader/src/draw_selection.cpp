@@ -217,6 +217,33 @@ bool GetSelectedDraw(SelectedDraw& draw) {
   return true;
 }
 
+uint32_t GetSelectedBatchDraws(SelectedDraw* out, uint32_t capacity) {
+  if (out == nullptr || capacity == 0) return 0;
+  std::lock_guard lock(g_mutex);
+  const uint32_t position = g_selectedPosition.load(std::memory_order_acquire);
+  const uint32_t batch = g_selectedCount.load(std::memory_order_acquire);
+  uint32_t written = 0;
+  for (uint32_t i = 0; i < batch && written < capacity && position + i < g_candidates.size(); ++i) {
+    const uint32_t rowIndex = g_candidates[position + i];
+    if (rowIndex >= kRowCount) continue;
+    const Row& row = g_rows[rowIndex];
+    if (row.state.load(std::memory_order_acquire) != kRowReady) continue;
+    SelectedDraw& draw = out[written++];
+    draw = SelectedDraw{};
+    draw.rowIndex = rowIndex;
+    draw.kind = row.kind;
+    draw.count = row.count;
+    draw.start = row.start;
+    draw.stride = row.stride;
+    draw.ib = row.ib;
+    for (int slot = 0; slot < kStreamSlots; ++slot) draw.vb[slot] = row.vb[slot];
+    draw.hits = row.hits;
+    draw.selectionPosition = position;
+    draw.selectionCount = batch;
+  }
+  return written;
+}
+
 bool SkipSelectedDraw(const DrawSample& sample, uint32_t count, uint32_t start,
                       uint32_t* payload) {
   if (payload == nullptr || !IsSelectedDrawHidden() || !sample.ok) return false;

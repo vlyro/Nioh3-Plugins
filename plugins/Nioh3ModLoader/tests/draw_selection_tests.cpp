@@ -68,6 +68,18 @@ void RunDrawSelectionTests() {
                  "F8 advances to the next candidate");
   CycleSelectionBatchSize();
   CheckSelection(GetSelectedBatchSize() == 2, "F5 batch covers both recent candidates");
+  SelectedDraw batchDraws[4] = {};
+  const uint32_t batchCount = GetSelectedBatchDraws(batchDraws, 4);
+  CheckSelection(batchCount == 2, "the export enumerates the whole batch");
+  CheckSelection(batchDraws[0].rowIndex == 7 && batchDraws[1].rowIndex == 8,
+                 "batch draws come out in candidate order");
+  CheckSelection(batchDraws[0].count == 456 && batchDraws[1].count == 100,
+                 "each batch draw carries its own geometry");
+  CheckSelection(batchDraws[0].ib == 0x1000 && batchDraws[1].ib == 0x3000,
+                 "each batch draw carries its own index buffer");
+  CheckSelection(batchDraws[0].selectionCount == 2 && batchDraws[1].selectionCount == 2,
+                 "batch draws report the batch they belong to");
+  CheckSelection(GetSelectedBatchDraws(batchDraws, 1) == 1, "capacity limits how many are written");
   CheckSelection(IsSelectionFlashActive(), "selection starts the locate flash");
   ToggleSelectedDraw();
   CheckSelection(IsSelectedDrawHidden(), "F6 stops the flash and hides the batch");

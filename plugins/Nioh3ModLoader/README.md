@@ -46,12 +46,17 @@ TexturePrefetch=0
 
 热键：
 
-- **F5**：切换批量 1 / 10 / 25 个候选 draw；批量只决定这一次闪烁/隐藏覆盖连续几个，F12 导出始终只针对当前那一个。
+- **F5**：切换批量 1 / 10 / 25 个候选 draw；闪烁、隐藏（F6）和导出（F12）都按这个批量走。
 - **F6**：停止闪烁，并隐藏/恢复当前批量（隐藏时 draw 的索引数被置 0，只影响当前帧）。
 - **F7 / F8**：每次向前 / 向后移动一个候选 draw；按住时先等 450ms，之后每 150ms 走一个。
 - **F9**：重新扫描 `mods`，上传 VB/IB 和 DDS，并清除当前点选。
 - **F10**：把当前点选 draw 的 `match` 串复制到剪贴板，直接粘进 `mod.ini`，不用手抄七个字段。
-- **F12**：导出当前点选的 draw。没有点选时不会导出。mip0 出现全零 tile 时，HUD 显示 `ZERO TILES (unverified)`，只提示全零事实，不据此断定原始像素缺失；普通 2D 贴图读回失败或 DDS 写入失败才显示 `INCOMPLETE`。非 2D buffer 和持续变化的小辅助纹理会跳过，不计为导出失败。几何签名稳定时包内 `mod.ini` 保持 `Enabled = 1`，由 modder 判断是否使用；只有几何签名不稳定才设为 `0`。文件会保留用于检查，需要完整贴图时可换到近景、等待流式加载完成后重新导出。`stable texture readback` 只表示读回稳定，不代表内容完整。
+- **F12**：导出当前批量（`F5` 设的 1 / 10 / 25 个连续 draw）：
+  - `batch=1`：和以前一样，包就是 `Export_*` 目录本身，可直接放进 `mods`；
+  - `batch>1`：`Export_*` 下每个 draw 一个子目录 `draw_01_row<行号>/`、`draw_02_row<行号>/` …，每个子目录都是一个完整 mod 包，`Export_*` 整体放进 `mods` 即按顺序加载；
+  - 整批只请求一次贴图捕获（探针逐个插队，几帧内完成），再各自读回、落盘；任一 draw 失败只跳过它，日志里带 `draw i/n (row …)` 前缀。
+
+  没有点选时不会导出。mip0 出现全零 tile 时，HUD 显示 `ZERO TILES (unverified)`，只提示全零事实，不据此断定原始像素缺失；普通 2D 贴图读回失败或 DDS 写入失败才显示 `INCOMPLETE`。非 2D buffer 和持续变化的小辅助纹理会跳过，不计为导出失败。几何签名稳定时包内 `mod.ini` 保持 `Enabled = 1`，由 modder 判断是否使用；只有几何签名不稳定才设为 `0`。文件会保留用于检查，需要完整贴图时可换到近景、等待流式加载完成后重新导出。`stable texture readback` 只表示读回稳定，不代表内容完整。
 
 日志：`logs/Nioh3ModLoader.log`。
 
@@ -302,7 +307,8 @@ gpuSubmit=<次数>  gpuWaitUs=<累计微秒>  texWriteUs=<累计微秒>
 
 ## 导出包格式
 
-F12 生成的目录（`Nioh3ModLoader_exports/Export_*`）可以直接放进 `mods`：
+F12 生成的目录（`Nioh3ModLoader_exports/Export_*`）可以直接放进 `mods`。`batch=1` 时包就是
+`Export_*` 本身；`batch>1` 时每个 draw 一个子目录，`Export_*` 整体放进去即可：
 
 ```text
 Export_.../
@@ -313,6 +319,18 @@ Export_.../
   textures/
     draw_ps_t0_space0_....dds
     ...
+```
+
+```text
+Export_.../                 ← batch > 1
+  draw_01_row1234/
+    mod.ini
+    selected.vb
+    selected.ib
+    selected.fmt
+    textures/…
+  draw_02_row1235/
+    …
 ```
 
 `mod.ini`：

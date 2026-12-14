@@ -125,16 +125,12 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
     std::lock_guard lock(g_textureMutex);
     g_textureTargets[original] = registered;
   };
-  // A glamour re-creates the weapon's texture as a streamed (tiled) resource, and unmapped tiles read
-  // as zero: the surface looks untextured until the engine has mapped enough of it for the in-place
-  // write to cover. For a couple of seconds after a reload the substitution is published for written
-  // slots too, so the engine's own SRV points at the mod's complete texture and the swap looks right
-  // immediately. Outside that window the entry is removed again (the write path keeps the engine's
-  // resource correct, and an address-keyed entry that outlives its resource is the "texture on a wall"
-  // hazard).
-  const bool transitionWindow =
-      g_config.textureTransitionSrv && haveOriginal && original != 0 &&
-      GetTickCount64() < g_substituteWindowUntil.load(std::memory_order_relaxed);
+  // The substitution stays published only while the in-place paths cannot reach the slot. It was also
+  // tried for *written* slots during a transition window, on the theory that the engine rebuilds the
+  // material's SRV when a glamour swaps the texture in: measured on this engine it never fires. The
+  // descriptor is filled once when the material is built and never recreated, so by the time a draw
+  // tells us which resource a slot uses, the SRV already exists. What actually fixes the swap is the
+  // upload drop (see ShouldDropEngineUpload), not this map.
   if (haveOriginal && arm.shaderRegister == 3) {
     static std::atomic<uint64_t> copyCheckLog{0};
     if (copyCheckLog.fetch_add(1, std::memory_order_relaxed) < 8) {
@@ -194,7 +190,7 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
       // "did not land" falls back to the per-draw SRV override, which is what flickers. Measured in
       // game: the buffer write does put the mod's pixels on screen, while the readback disagrees.
       g_diagTextureWrites.fetch_add(1, std::memory_order_relaxed);
-      if (transitionWindow) publishSubstitution(); else forgetSubstitution();
+      forgetSubstitution();
       return true;
     }
     static std::atomic<uint64_t> writeFailLog{0};
@@ -253,7 +249,7 @@ bool ApplyTextureOverride(const TextureOverrideArm& arm, uintptr_t descriptor, u
                kPluginName, arm.shaderRegister, static_cast<unsigned long long>(boundResource),
                uploads, static_cast<uint32_t>(originalDesc.Layout));
       g_diagTextureCopies.fetch_add(1, std::memory_order_relaxed);
-      if (transitionWindow) publishSubstitution(); else forgetSubstitution();
+      forgetSubstitution();
       return true;
     }
     error = "in-place copy failed: " + copyError;

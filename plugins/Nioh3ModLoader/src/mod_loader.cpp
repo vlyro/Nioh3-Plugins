@@ -1092,16 +1092,11 @@ std::atomic<uint32_t> g_tiledGeneration{1};
 std::atomic<uint64_t> g_diagTiledWrites{0};
 std::atomic<uint64_t> g_diagTiledDirty{0};
 std::atomic<uint64_t> g_diagTiledFailures{0};
-// Set by InvalidateTextureState: for this long after a reload, written slots are published for SRV
-// substitution too (see ApplyTextureOverride). 2 s covers one glamour's material swap and the engine's
-// first tile mappings, and expires well before the next deliberate reload.
-std::atomic<uint64_t> g_substituteWindowUntil{0};
 
 // The state a resource reload really invalidates: everything keyed by one of the engine's resources.
 // The uploaded replacements, the mip-chain cache and our own mesh buffers are keyed by our data and
 // stay valid, so they are deliberately not touched here.
 void InvalidateTextureState() {
-  g_substituteWindowUntil.store(GetTickCount64() + 2000, std::memory_order_release);
   {
     std::lock_guard lock(g_textureMutex);
     g_copiedTextures.clear();

@@ -84,8 +84,6 @@ void LoadConfig(const char* pluginsDirectory) {
       GetPrivateProfileIntA(kSection, "TextureSrvSubstitute", 1, g_iniPath) != 0;
   g_config.textureFormatAdapt =
       GetPrivateProfileIntA(kSection, "TextureFormatAdapt", 1, g_iniPath) != 0;
-  g_config.textureTransitionSrv =
-      GetPrivateProfileIntA(kSection, "TextureTransitionSrv", 1, g_iniPath) != 0;
   g_config.textureDropEngineUploads =
       GetPrivateProfileIntA(kSection, "TextureDropEngineUploads", 1, g_iniPath) != 0;
   g_config.texturePrefetch =
@@ -93,11 +91,10 @@ void LoadConfig(const char* pluginsDirectory) {
 
   // Print the switches that change behaviour: an unparsed ini (for example one saved with a BOM)
   // silently falls back to the defaults, which is impossible to see otherwise.
-  _MESSAGE("%s: config flags geometry=%d hideUnverified=%d textures=%d tileWrite=%d srvSubstitute=%d formatAdapt=%d transitionSrv=%d dropUploads=%d prefetch=%d",
+  _MESSAGE("%s: config flags geometry=%d hideUnverified=%d textures=%d tileWrite=%d srvSubstitute=%d formatAdapt=%d dropUploads=%d prefetch=%d",
            kPluginName, g_config.applyGeometry ? 1 : 0, g_config.hideUnverifiedDraw ? 1 : 0,
            g_config.applyTextures ? 1 : 0, g_config.textureTileWrite ? 1 : 0,
            g_config.textureSrvSubstitute ? 1 : 0, g_config.textureFormatAdapt ? 1 : 0,
-           g_config.textureTransitionSrv ? 1 : 0,
            g_config.textureDropEngineUploads ? 1 : 0,
            g_config.texturePrefetch ? 1 : 0);
   _MESSAGE("%s: config %s | F9=%d F12=%d F7=%d F8=%d F5=%d F6=%d F10=%d", kPluginName, g_iniPath,

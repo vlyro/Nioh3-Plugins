@@ -35,7 +35,6 @@ ApplyTextures=1
 TextureSrvSubstitute=1
 TextureFormatAdapt=1
 TextureDropEngineUploads=1
-TextureTransitionSrv=1
 TextureTileWrite=0
 TexturePrefetch=0
 ```
@@ -194,10 +193,10 @@ ApplyTextures=1
 mod 的替换贴图（`srv substituted 0x原 -> 0x替换`），因此没有“插件和引擎同时写同一个描述符”的竞争，
 这也是闪烁的来源被去掉的原因。
 
-实测更正：这条 SRV 路径在本引擎上**不会触发**（幻化前后 `srv substituted` 恒为 0）。引擎在建材质时
-把描述符填一次就不再造访，等我们解析到这个新资源时描述符早已写好，所以它只在“写不进资源”的兜底里
-还有意义。`TextureTransitionSrv=1` 会在每次重载后 2 秒窗口内也为已写槽位登记替换，实测同样 0 次命中，
-保留它只是为了让强制走描述符的实验可开关；真正解决幻化过渡的是上一条的“吞上传”。
+这条 SRV 路径**只做兜底**：本地图上所有槽位都写得进去时它一次都不会触发。它曾经也被用在一个
+"重载后 2 秒窗口内连已写槽位一起登记"的试验上（想借幻化时引擎重建材质的机会直接把 SRV 指到
+我们的图），实测命中 0 次 —— 引擎在建材质时把描述符填一次就不再造访，等一次 draw 告诉我们某个
+槽位绑的是哪个资源时，SRV 早已建好。那段代码已经删掉；真正解决幻化过渡的是上一条的"吞上传"。
 
 ## 掉帧：插件的渲染线程开销
 
@@ -581,7 +580,6 @@ view 对象（资源重载）或我们的 buffer 重建时才会重建，缓存�
 | `TextureSrvSubstitute` | 1 | 写不进资源时，改在引擎创建 SRV 的那一刻把资源指针换掉。两条路都失败才放弃这次贴图。 |
 | `TextureFormatAdapt` | 1 | 包的 DDS 与运行时资源格式不一致时允许在 BC1 与 BC4 之间重编码；关掉则只接受格式完全一致的替换图。 |
 | `TextureDropEngineUploads` | 1 | 引擎往**已经写满**的贴图里重传时，直接把拷贝丢掉（`CopyTextureRegion` 与 `CopyResource` 两个入口）。关掉就回到“被覆盖→下一帧补写”的竞争，幻化后会看到几秒的未加载/原版状态。地址被回收、写失败的槽位都会放行。 |
-| `TextureTransitionSrv` | 1 | 重载后 2 秒窗口内，对已写槽位也登记 SRV 替换。实测本引擎命中 0 次（建材质时描述符只填一次），留着是为了让“强制走描述符”的实验可开关。 |
 | `TextureTileWrite` | 0 | 对**线性**（非 swizzled）资源也强制走 64KB tile 写入，而不是 texture-to-texture 拷贝。swizzled 资源无论如何都走 tile 写入（拷贝对它们无效），这个开关只影响线性资源。 |
 | `TexturePrefetch` | 0 | 见上面「加载毛刺」一节。 |
 

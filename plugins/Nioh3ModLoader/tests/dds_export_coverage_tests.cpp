@@ -20,6 +20,16 @@ void RunDdsExportCoverageTests() {
   complete.mip0TileCount = 8;
   DdsImage withZeroTiles = complete;
   withZeroTiles.zeroMip0Tiles = 1;
+  CheckCoverage(complete != withZeroTiles, "snapshot equality includes tile coverage");
+  DdsImage snapshot = complete;
+  snapshot.pixels = {1, 2, 3};
+  auto candidate = snapshot;
+  CheckCoverage(snapshot == candidate, "identical snapshots are stable");
+  candidate.pixels.back() ^= 1;
+  CheckCoverage(snapshot != candidate, "a single changed bit prevents snapshot reuse");
+  candidate = snapshot;
+  ++candidate.mips;
+  CheckCoverage(snapshot != candidate, "snapshot equality includes the mip layout");
 
   uint64_t resource = 0;
   uint32_t zeroTiles = 0;

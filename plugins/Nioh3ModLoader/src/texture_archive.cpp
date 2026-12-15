@@ -119,10 +119,11 @@ bool Decode(Bytes src, const DdsImage& image, uint32_t pitch, std::vector<uint8_
   return true;
 }
 
-bool DecodeArray(Bytes src, const DdsImage& image, std::vector<uint8_t>& pixels, uint32_t& restored) {
+bool DecodeArray(Bytes src, const DdsImage& image, std::vector<uint8_t>& pixels, uint32_t& missing) {
   const ArrayLayout layout{image.arraySize, size_t(src[36] >> 4)};
   if (!ValidArray(src, src.size(), layout) || Format(src[37]) != image.format) return false;
-  pixels = image.pixels;
+  const size_t slice = kSlice + layout.Tail() / layout.layers;
+  pixels.resize(slice * layout.layers);
   std::array<uint8_t, kWindow> tile;
   size_t next = layout.Header();
   const size_t mip1 = 16 * layout.layers, mip2 = 20 * layout.layers;
@@ -134,20 +135,33 @@ bool DecodeArray(Bytes src, const DdsImage& image, std::vector<uint8_t>& pixels,
     const size_t side = i < mip1 ? 4 : i < mip2 ? 2 : 1;
     const size_t local = i < mip1 ? i : i < mip2 ? i - mip1 : i - mip2;
     const size_t layer = local / (side * side), x = local % side, y = (local / side) % side;
-    const size_t base = layer * kSlice + (i < mip1 ? 0 : i < mip2 ? 16 : 20) * kWindow;
+    const size_t base = (i < mip1 ? 0 : i < mip2 ? 16 : 20) * kWindow;
     bool empty = true, different = false;
     for (size_t r = 0; r < 64; ++r) {
-      auto* row = pixels.data() + base + ((y * 64 + r) * side + x) * 1024;
+      const size_t offsetInSlice = base + ((y * 64 + r) * side + x) * 1024;
+      const auto* row = image.pixels.data() + layer * kSlice + offsetInSlice;
       const auto* data = tile.data() + r * 1024;
       if (empty) empty = std::all_of(row, row + 1024, [](uint8_t b) { return !b; });
       different |= std::memcmp(row, data, 1024) != 0;
       if (different && (!empty || i >= mip2)) return false;
-      std::memcpy(row, data, 1024);
+      std::memcpy(pixels.data() + layer * slice + offsetInSlice, data, 1024);
     }
     if (i >= mip2 && empty) return false;
-    if (different) ++restored;
+    if (different) ++missing;
   }
-  return next == src.size() - layout.Tail();
+  if (next != src.size() - layout.Tail()) return false;
+  // G1TS stores the linear tail mip-major, DDS stores each layer's entire chain together.
+  size_t dst = kSlice;
+  for (size_t mip = 3; mip < layout.mips; ++mip) {
+    const size_t blocks = 256u >> mip;
+    const size_t bytes = blocks * blocks * 16;
+    for (size_t layer = 0; layer < layout.layers; ++layer) {
+      std::memcpy(pixels.data() + layer * slice + dst, src.data() + next, bytes);
+      next += bytes;
+    }
+    dst += bytes;
+  }
+  return dst == slice && next == src.size();
 }
 
 bool Compatible(Bytes gpu, Bytes original, size_t pitch, size_t rows, uint32_t& restored) {
@@ -250,11 +264,11 @@ void TextureArchive::IndexArrays() {
   arrayCandidates.clear();
 }
 
-TextureArchive::Result TextureArchive::Complete(DdsImage& image) {
+TextureArchive::Result TextureArchive::Match(const DdsImage& image) {
   Result result;
   const bool array = (image.arraySize == 2 || image.arraySize == 3) && image.width == 1024 && image.height == 1024 &&
                      (image.format == 83 || image.format == 98) && image.mips == 3 && image.pixels.size() == image.arraySize * kSlice;
-  if (entries.empty() || !image.zeroMip0Tiles || image.cube || (!array && image.arraySize != 1) || image.mips < 2 || image.mips > 15 ||
+  if (entries.empty() || image.cube || (!array && image.arraySize != 1) || image.mips < 2 || image.mips > 15 ||
       image.width > 16384 || image.height > 16384 || image.pixels.size() > kMaxTexture) return result;
   const uint32_t pitch = image.width / 4 * ((image.format == 71 || image.format == 80) ? 8 : 16);
   const size_t top = size_t(pitch) * (image.height / 4);
@@ -263,7 +277,6 @@ TextureArchive::Result TextureArchive::Complete(DdsImage& image) {
   const auto& index = array ? arrayEntries : entries;
   const auto key = array ? crc32(0, image.pixels.data() + 20 * kWindow, kWindow) : TailKey(image.pixels);
   if (index.count(key) > 32) return result;
-  std::vector<uint8_t> chosen;
   auto [it, end] = index.equal_range(key);
   for (; it != end; ++it) {
     const auto& e = it->second;
@@ -287,13 +300,43 @@ TextureArchive::Result TextureArchive::Complete(DdsImage& image) {
       }
       if (!compatible) continue;
     }
-    if (!chosen.empty() && chosen != pixels) return {0, 0, true};
-    chosen = std::move(pixels);
-    result = {e.asset, restored, false};
-  }
-  if (!chosen.empty()) {
-    image.pixels.swap(chosen);
-    image.zeroMip0Tiles = 0;  // Any remaining zero tiles are also zero in the reference.
+    // Identical pixels do not prove identical asset identity.
+    if (!e.asset || (result.asset && (e.asset != result.asset || src != result.original)))
+      return {0, 0, true};
+    result.asset = e.asset;
+    result.missingTiles = restored;
+    result.decoded = {image.width, image.height, uint32_t(src[36] >> 4), image.arraySize, image.format};
+    result.decoded.pixels = std::move(pixels);
+    result.original = std::move(src);
   }
   return result;
+}
+
+std::string TextureArchive::Result::Stem() const {
+  char name[11];
+  std::snprintf(name, sizeof(name), "0x%08X", asset);
+  return name;
+}
+
+bool TextureArchive::Result::SaveOriginal(const std::filesystem::path& root, std::string& error) const {
+  const auto dir = root / "originals";
+  const auto path = dir / (Stem() + ".g1ts");
+  std::error_code ec;
+  std::filesystem::create_directories(dir, ec);
+  if (ec) { error = ec.message(); return false; }
+  if (std::filesystem::exists(path)) {
+    std::ifstream existing(path, std::ios::binary | std::ios::ate);
+    if (existing && existing.tellg() == static_cast<std::streamoff>(original.size())) {
+      std::vector<uint8_t> bytes(original.size());
+      if (Load(existing, 0, bytes) && bytes == original) return true;
+    }
+    error = "existing G1TS differs for " + Stem();
+    return false;
+  }
+  std::ofstream out(path, std::ios::binary);
+  out.write(reinterpret_cast<const char*>(original.data()), original.size());
+  out.close();
+  if (out) return true;
+  error = "cannot write " + path.string();
+  return false;
 }

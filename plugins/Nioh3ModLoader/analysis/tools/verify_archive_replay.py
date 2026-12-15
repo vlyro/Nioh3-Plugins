@@ -38,11 +38,11 @@ def main():
     if args.log:
         if args.log == '-':
             for line in sys.stdin:
-                match = re.match(r'([\da-f]+) restored=\d+ firstMipZeros=\d+ (.+)', line.rstrip())
+                match = re.match(r'([\da-f]+) missing=\d+ firstMipZeros=\d+ (.+)', line.rstrip())
                 if match and int(match[1], 16):
                     by_asset[int(match[1], 16)].append(args.replay / match[2])
         else:
-            for name, key in re.findall(r'DDS archive (\S+) entries=\d+ asset=(0x\w+) restored=\d+ status=matched',
+            for name, key in re.findall(r'DDS archive (\S+) asset=(0x\w+) mips=\d+ status=matched',
                                         Path(args.log).read_text(errors='replace')):
                 path = args.replay / name
                 if path.is_file() and path not in by_asset[int(key, 16)]:
@@ -67,16 +67,18 @@ def main():
             data = f.read(size)
         if data[:8] != b'GT1G6600' or g1t.u32(data, 16) != 1:
             continue
+        if args.log and (args.replay / 'originals' / f'0x{key:08X}.g1ts').read_bytes() != data:
+            raise ValueError(f'G1TS mismatch: {key:08X}')
         table = g1t.u32(data, 12)
         tex = g1t.parse_texture_entry(data, 0, table + g1t.u32(data, table), size, '6600', g1t.u32(data, 20))
         for dds in candidates:
             dump = dds.read_bytes()
             h = struct.unpack_from('<37I', dump)
-            if h[35] != tex.slice_count_for_dds() or h[7] > tex.mip_count:
+            if h[35] != tex.slice_count_for_dds() or h[7] != tex.mip_count:
                 continue
             sizes = g1t.mip_sizes_2d(tex.dxgi_format(), tex.width, tex.height, h[7])
             data_size = sum(sizes) * h[35]
-            reference = g1t.reorder_mip_major_to_slice_major(tex.image_data[:data_size], sizes, h[35])
+            reference = g1t.reorder_mip_major_to_slice_major(tex.image_data, sizes, h[35])
             if ((h[4], h[3], h[32]) == (tex.width, tex.height, tex.dxgi_format())
                     and dump[148:] == reference and len(reference) == data_size):
                 verified.add(dds)

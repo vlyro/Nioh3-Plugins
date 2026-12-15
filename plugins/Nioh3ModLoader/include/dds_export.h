@@ -15,6 +15,7 @@ struct DdsImage {
   uint32_t zeroMip0Tiles = 0;
   uint32_t mip0TileCount = 0;
   std::vector<uint8_t> pixels;
+  bool operator==(const DdsImage&) const = default;
 };
 
 struct DdsExportCoverage {

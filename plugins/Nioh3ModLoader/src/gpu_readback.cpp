@@ -414,7 +414,7 @@ bool GpuReadback::ReadTextureOnce(uintptr_t resourceAddress, DdsImage& image, st
   }
   if (copies.empty() || readbackBytes == 0) return Fail(error, "texture has no copyable subresources");
 
-  ID3D12Resource* readback = state_->CreateBuffer(readbackBytes, error);
+  ID3D12Resource* readback = state_->AcquireStaging(readbackBytes, error);
   if (readback == nullptr) return false;
   Transition(state_->list, resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
   for (const Copy& copy : copies) {
@@ -429,17 +429,14 @@ bool GpuReadback::ReadTextureOnce(uintptr_t resourceAddress, DdsImage& image, st
     state_->list->CopyTextureRegion(&destination, 0, 0, 0, &source, nullptr);
   }
   Transition(state_->list, resource, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
-  if (!state_->Execute(error)) {
-    Release(readback);
-    return false;
-  }
+  if (!state_->Execute(error)) return false;
 
+  image.pixels.reserve(static_cast<size_t>(readbackBytes));
   uint8_t* mapped = nullptr;
   D3D12_RANGE range{0, static_cast<SIZE_T>(readbackBytes)};
   const HRESULT result = readback->Map(0, &range, reinterpret_cast<void**>(&mapped));
   if (FAILED(result) || mapped == nullptr) {
     error = HResultError("texture readback Map", result);
-    Release(readback);
     return false;
   }
   for (const Copy& copy : copies) {
@@ -450,8 +447,6 @@ bool GpuReadback::ReadTextureOnce(uintptr_t resourceAddress, DdsImage& image, st
     }
   }
   readback->Unmap(0, nullptr);
-  Release(readback);
-
   uint32_t coverageTotal = 0;
   if (IsSwizzledTextureLayout(desc.Layout) && desc.MipLevels >= 1) {
     const uint32_t blockBytes = BlockByteCount(image.format);
@@ -512,42 +507,38 @@ bool GpuReadback::ReadTextureOnce(uintptr_t resourceAddress, DdsImage& image, st
   return true;
 }
 
-bool GpuReadback::ReadTexture(uintptr_t resourceAddress, DdsImage& image, std::string& error) {
-  if (state_ == nullptr || state_->device == nullptr || resourceAddress == 0) {
-    image.pixels.clear();
-    return Fail(error, "readback is not initialized or the source is null");
+size_t GpuReadback::ReadTextureGroup(const std::vector<Snapshot*>& textures, size_t next) {
+  // Share the stability interval, but keep GPU submissions serialized.
+  std::vector<Snapshot*> pending;
+  size_t bytes = 0;
+  while (next < textures.size() && bytes < 64 * 1024 * 1024) {
+    auto* item = textures[next++];
+    if (ReadTextureOnce(item->resource, item->image, item->error)) {
+      bytes += item->image.pixels.capacity();
+      pending.push_back(item);
+    } else {
+      item->image = {};
+    }
   }
-  auto* resource = reinterpret_cast<ID3D12Resource*>(resourceAddress);
-  resource->AddRef();
-  struct ResourceGuard {
-    ID3D12Resource* resource;
-    ~ResourceGuard() { resource->Release(); }
-  } guard{resource};
-
-  const DdsImage requested = image;
-  DdsImage previous;
-  for (uint32_t attempt = 0; attempt < 4; ++attempt) {
-    DdsImage candidate = requested;
-    if (!ReadTextureOnce(resourceAddress, candidate, error)) {
-      image.pixels.clear();
-      return false;
-    }
-    const bool same = attempt != 0 && candidate.width == previous.width &&
-                      candidate.height == previous.height && candidate.mips == previous.mips &&
-                      candidate.arraySize == previous.arraySize &&
-                      candidate.format == previous.format && candidate.cube == previous.cube &&
-                      candidate.zeroMip0Tiles == previous.zeroMip0Tiles &&
-                      candidate.mip0TileCount == previous.mip0TileCount &&
-                      candidate.pixels == previous.pixels;
-    if (same) {
-      image = std::move(candidate);
-      _MESSAGE("%s: stable texture readback resource=0x%llX snapshots=%u", kPluginName,
-               static_cast<unsigned long long>(resourceAddress), attempt + 1);
-      return true;
-    }
-    previous = std::move(candidate);
+  for (unsigned attempt = 2; attempt <= 4 && !pending.empty(); ++attempt) {
     Sleep(100);
+    std::erase_if(pending, [&](Snapshot* item) {
+      DdsImage candidate;
+      if (ReadTextureOnce(item->resource, candidate, item->error)) {
+        if (candidate == item->image) {
+          _MESSAGE("%s: stable texture readback resource=0x%llX snapshots=%u", kPluginName,
+                   static_cast<unsigned long long>(item->resource), attempt);
+          return true;
+        }
+        if (attempt < 4) {
+          item->image = std::move(candidate);
+          return false;
+        }
+        item->error = "texture changed throughout four readback snapshots; export was not written";
+      }
+      item->image = {};
+      return true;
+    });
   }
-  image.pixels.clear();
-  return Fail(error, "texture changed throughout four readback snapshots; export was not written");
+  return next;
 }

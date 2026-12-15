@@ -45,43 +45,45 @@ int main(int argc, char** argv) {
         image.zeroMip0Tiles += empty;
       }
     }
-    if (!image.zeroMip0Tiles) continue;
     ++tested;
     const auto zeros = image.zeroMip0Tiles;
     const auto original = image.pixels;
-    const auto result = index.Complete(image);
+    const auto result = index.Match(image);
     ambiguous += result.ambiguous;
     const auto name = fs::relative(file.path(), argv[2]);
-    std::cout << std::hex << result.asset << std::dec << " restored=" << result.restored << " firstMipZeros=" << zeros
+    std::cout << std::hex << result.asset << std::dec << " missing=" << result.missingTiles << " firstMipZeros=" << zeros
               << " " << name.string() << '\n';
     if (!result.asset) {
       if (original != image.pixels) return 3;
       continue;
     }
     ++matched;
-    if (result.restored) ++repaired;
+    if (result.missingTiles) ++repaired;
     if (argc == 4) {
       std::string error;
-      if (!WriteDdsFile(fs::path(argv[3]) / name, image, error)) return 4;
+      if (!result.SaveOriginal(argv[3], error) || !WriteDdsFile(fs::path(argv[3]) / name, result.decoded, error)) {
+        std::cerr << error << '\n';
+        return 4;
+      }
     }
     // Reject conflicts within a partially populated tile and outside the lookup tail.
     auto bad = image;
     bad.zeroMip0Tiles = 1;
     bad.pixels[0] ^= 1;
     bad.pixels[1] = 1;
-    if (index.Complete(bad).asset) return 5;
+    if (index.Match(bad).asset) return 5;
     bad = image;
     bad.zeroMip0Tiles = 1;
     bad.pixels[pitch * (image.height / 4)] ^= 1;
-    if (index.Complete(bad).asset) return 6;
+    if (index.Match(bad).asset) return 6;
     if (image.arraySize > 1) {
       bad = image;
       bad.zeroMip0Tiles = 1;
       bad.pixels.back() ^= 1;
-      if (index.Complete(bad).asset) return 7;
+      if (index.Match(bad).asset) return 7;
     }
   }
   std::cout << "tested=" << tested << " matched=" << matched << " repaired=" << repaired
             << " ambiguous=" << ambiguous << '\n';
-  return repaired ? 0 : 1;
+  return matched ? 0 : 1;
 }

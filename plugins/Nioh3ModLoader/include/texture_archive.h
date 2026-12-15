@@ -9,10 +9,14 @@ class TextureArchive {
   explicit TextureArchive(const std::filesystem::path& package);
   size_t Size() const { return entries.size(); }
   struct Result {
-    uint32_t asset = 0, restored = 0;
+    uint32_t asset = 0, missingTiles = 0;
     bool ambiguous = false;
+    std::vector<uint8_t> original;
+    DdsImage decoded;
+    std::string Stem() const;
+    bool SaveOriginal(const std::filesystem::path& root, std::string& error) const;
   };
-  Result Complete(DdsImage& image);
+  Result Match(const DdsImage& image);
 
  private:
   struct Entry {

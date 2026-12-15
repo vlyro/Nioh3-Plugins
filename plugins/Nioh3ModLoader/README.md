@@ -1,6 +1,6 @@
 # Nioh3ModLoader
 
-单 draw 的 KTGL 模型/贴图替换插件。日常替换不依赖 `MeshTokenProbe`、ModelData 或 RDB。仅 F12 补全流式贴图时由插件直接读取游戏归档，无需安装 RDBExplorer 或 Python。整个流程四步：
+单 draw 的 KTGL 模型/贴图替换插件。日常替换不依赖 `MeshTokenProbe`、ModelData 或 RDB。仅 F12 导出原始贴图时由插件直接读取游戏归档，无需安装 RDBExplorer 或 Python。整个流程四步：
 
 1. **点选**：F7/F8 在当前场景最近绘制的 draw 之间切换；F5 决定批量（1 / 10 / 25 个连续 draw），
    闪烁、隐藏（F6）和导出（F12）都按这个批量走。
@@ -36,11 +36,15 @@
 
 没有点选时不会导出。mip0 出现全零 tile 时，HUD 显示 `ZERO TILES (unverified)`，只提示全零事实，不据此断定原始像素缺失；普通 2D 贴图读回失败或 DDS 写入失败才显示 `INCOMPLETE`。非 2D buffer 和持续变化的小辅助纹理会跳过，不计为导出失败。只有导出前后键唯一且相同、装配代号一致、几何读回稳定时才写入键并设 `Enabled = 1`，否则留空键并设为 `0`。文件会保留用于检查，需要完整贴图时可换到近景、等待流式加载完成后重新导出。`stable texture readback` 只表示读回稳定，不代表内容完整。
 
-### 流式贴图补全
+### 直接导出 G1TS 与 DDS
 
-F12 在 GPU 读回发现 mip0 全零块时，尝试从游戏 `package` 只读补全。首次需要时建立 `root.rdb` / `root.rdx` 和 `.fdata` 索引，可能增加导出耗时。支持已验证布局的单层 BC 流式贴图，以及 1024×1024、2 或 3 层、3 mip 的 BC5/BC7 数组。数组要求每层 mip2 非空且完全一致，仅补回 mip0、mip1 的全零块，不追加归档中额外的低分辨率 mip。不会改写游戏归档或以前的导出。
+同一次 F12 内，每个 2D 资源只做一组稳定性检查和至多一次归档匹配。多张贴图共享轮次间的 100 ms 等待，仍需连续两次快照逐字节一致，最多四次。重复绑定的 DDS 在各 draw 目录中是独立副本，可分别编辑。下一次 F12 重新读回。
 
-日志 `DDS archive` 中 `matched` 表示已核对归档，`restored` 为所有 mip 合计补回的 64 KiB 块数。`ambiguous` 或 `unverified` 时保留 GPU 读回和原有提示。未触发补全的文件不代表已经逐字节验证。详见[归档验证记录](analysis/gpu_texture_export_handoff.md)。
+日志 `batch export timing` 中 `elapsedMs` 从绑定捕获结束开始计时，包含几何校验和写盘；`unique` 是尝试读回的不同 2D 资源数（含失败），`reused` 是跨 draw 成功复制的 DDS 数，`readbackMs` 和 `archiveMs` 分别统计贴图读回与归档处理耗时。
+
+F12 对支持的 BC 贴图执行内容匹配，不要求 GPU 出现全零块。首次建立 `package/root.rdb`、`root.rdx` 和 `.fdata` 索引时可能增加导出耗时。唯一匹配后，`originals/0x<KTID>.g1ts` 保存归档原件，每个 draw 的 `<编号>_textures/0x<KTID>.dds` 直接由原件解码，INI 指向 DDS。编辑 DDS 即可，`originals` 仅供留档，发布 MOD 时可省略。
+
+支持已验证布局的单层 BC 流式贴图，以及 1024×1024、2 或 3 层、GPU 暴露 3 mip 的 BC5/BC7 数组。数组 DDS 保留归档全部 5 或 9 mip。日志 `DDS archive ... status=matched` 记录 KTID 和 mip 数。不同 KTID 即便像素相同也不任选；歧义、无法匹配或不支持时只保留 GPU 读回的 `draw_ps_*.dds`，不生成猜测的 G1TS。G1TS 写入失败也计入 `INCOMPLETE`。详见[归档验证记录](analysis/gpu_texture_export_handoff.md)。
 
 批量导出结束时，HUD 优先提示 `INCOMPLETE`，其次是 `ZERO TILES (unverified)`。日志 `batch export finished` 的 `failed` 只统计 draw 写出失败，`texture-issues` 统计贴图读写失败，`unverified` 统计仍有未核实全零块的贴图数。即使全部 draw 写出成功，也应检查后两项。
 
@@ -51,12 +55,15 @@ F12 生成的目录（`Nioh3ModLoader_exports/Export_*`）可以直接放进 `mo
 
 ```text
 Export_.../
+  originals/
+    0xC671A7F1.g1ts
   0.vb
   0.ib
   0.fmt
   0.ini
   0_textures/
-    draw_ps_t0_space0_....dds
+    0xC671A7F1.dds
+    draw_ps_t5_space0_....dds
     …
   1.vb
   1.ib

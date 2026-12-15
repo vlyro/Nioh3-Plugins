@@ -1,6 +1,7 @@
 #include "resource_export.h"
 
 #include <d3d12.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -126,11 +127,29 @@ bool ReadViewBuffer(GpuReadback& reader, uintptr_t view, bool vertex, uint64_t r
   return reader.ReadBuffer(resourceAddress, offset, size, data, error);
 }
 
+struct CachedTexture {
+  Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+  D3D12_RESOURCE_DESC desc{};
+  GpuReadback::Snapshot snapshot;
+  std::string sourceFile;
+  uint32_t asset = 0;
+  bool originalFailed = false;
+  bool writeFailed = false;
+};
+
+struct TextureExportBatch {
+  DdsExportCoverage coverage;
+  std::unordered_map<uintptr_t, CachedTexture> cache;
+  uint32_t unique = 0, reused = 0;
+  uint64_t readbackMs = 0, archiveMs = 0;
+};
+
 uint32_t ExportBoundTextures(const std::filesystem::path& directory,
                              const std::string& textureFolder,
                              const std::vector<DrawBoundTexture>& textures,
                              std::vector<ExportedTextureBinding>& bindings,
-                             DdsExportCoverage& coverage) {
+                             TextureExportBatch& batch) {
+  auto& coverage = batch.coverage;
   const auto previousIssues = coverage.issues;
   GpuReadback reader;
   std::string error;
@@ -139,30 +158,50 @@ uint32_t ExportBoundTextures(const std::filesystem::path& directory,
     coverage.Fail();
     return 1;
   }
+  std::vector<GpuReadback::Snapshot*> pending;
+  for (const auto& texture : textures) {
+    if (!texture.resource || !texture.format) continue;
+    auto [it, inserted] = batch.cache.try_emplace(texture.resource);
+    if (!inserted) continue;
+    auto& entry = it->second;
+    // Pin the object so its address cannot be recycled during this export.
+    entry.resource = reinterpret_cast<ID3D12Resource*>(texture.resource);
+    entry.desc = entry.resource->GetDesc();
+    if (entry.desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) continue;
+    entry.snapshot.resource = texture.resource;
+    pending.push_back(&entry.snapshot);
+  }
+  batch.unique += static_cast<uint32_t>(pending.size());
+  size_t next = 0;
   std::unordered_map<uintptr_t, std::string> nameByResource;
-  std::unordered_map<uintptr_t, DdsImage> images;
   for (const DrawBoundTexture& texture : textures) {
     if (texture.resource == 0 || texture.format == 0) continue;
-    auto named = nameByResource.find(texture.resource);
-    std::string filename;
-    if (named == nameByResource.end()) {
+    auto& entry = batch.cache.at(texture.resource);
+    auto& image = entry.snapshot.image;
+    auto [named, first] = nameByResource.try_emplace(texture.resource);
+    if (first) {
+      const auto& desc = entry.desc;
+      if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) continue;
+      // Consume each group in first-binding order before allocating the next one.
+      if (next < pending.size() && pending[next] == &entry.snapshot) {
+        const auto start = GetTickCount64();
+        next = reader.ReadTextureGroup(pending, next);
+        batch.readbackMs += GetTickCount64() - start;
+      }
       char name[128] = {};
       std::snprintf(name, sizeof(name), "%s/draw_ps_t%u_space%u_%llX.dds",
                     textureFolder.c_str(), texture.shaderRegister, texture.registerSpace,
                     static_cast<unsigned long long>(texture.resource));
-      filename = name;
-      auto* resource = reinterpret_cast<ID3D12Resource*>(texture.resource);
-      const D3D12_RESOURCE_DESC desc = resource->GetDesc();
-      if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
-        _MESSAGE("%s: texture export skipped ps=t%u: resource is not a 2D texture", kPluginName,
-                 texture.shaderRegister);
-        continue;
-      }
+      std::string filename = name;
       const bool auxiliary = desc.MipLevels == 1 && desc.DepthOrArraySize == 1 &&
                              desc.Width * desc.Height <= 16;
-      DdsImage image;
-      std::string readError;
-      if (!reader.ReadTexture(texture.resource, image, readError)) {
+      if (entry.writeFailed) {
+        coverage.Fail();
+        _MESSAGE("%s: DDS unavailable %s: initial write failed", kPluginName, filename.c_str());
+        continue;
+      }
+      const auto& readError = entry.snapshot.error;
+      if (!readError.empty()) {
         if (auxiliary) {
           _MESSAGE("%s: dynamic auxiliary texture skipped ps=t%u: %s", kPluginName,
                    texture.shaderRegister, readError.c_str());
@@ -173,17 +212,32 @@ uint32_t ExportBoundTextures(const std::filesystem::path& directory,
         }
         continue;
       }
-      if (image.zeroMip0Tiles) {
+      if (!entry.sourceFile.empty()) {
+        if (entry.asset) filename = textureFolder + "/" + std::filesystem::path(entry.sourceFile).filename().string();
+      } else if (image.mips > 1 && !image.cube && image.format >= 70 && image.format <= 99) {
+        const auto start = GetTickCount64();
         try {
           static TextureArchive archive(PluginDirectory().parent_path() / "package");
-          const auto result = archive.Complete(image);
-          _MESSAGE("%s: DDS archive %s entries=%zu asset=0x%08X restored=%u status=%s", kPluginName,
-                   filename.c_str(), archive.Size(), result.asset, result.restored,
-                   result.ambiguous ? "ambiguous" : result.asset ? "matched" : "unverified");
+          auto result = archive.Match(image);
+          if (result.asset) {
+            if (!result.SaveOriginal(directory, error)) {
+              entry.originalFailed = true;
+              _MESSAGE("%s: G1TS export failed: %s", kPluginName, error.c_str());
+            } else {
+              filename = textureFolder + "/" + result.Stem() + ".dds";
+              image = std::move(result.decoded);
+              entry.asset = result.asset;
+            }
+          } else {
+            _MESSAGE("%s: GPU DDS %s status=%s", kPluginName, filename.c_str(),
+                     result.ambiguous ? "ambiguous" : "unverified");
+          }
         } catch (...) {
           _MESSAGE("%s: DDS archive unavailable for %s; retaining GPU readback", kPluginName, filename.c_str());
         }
+        batch.archiveMs += GetTickCount64() - start;
       }
+      if (entry.originalFailed) coverage.Fail();
       coverage.Add(texture.resource, image);
       if (image.zeroMip0Tiles != 0) {
         _MESSAGE("%s: texture ZERO TILES ps=t%u space=%u: %u/%u mip0 tile(s) are zero; "
@@ -191,17 +245,34 @@ uint32_t ExportBoundTextures(const std::filesystem::path& directory,
                  kPluginName, texture.shaderRegister, texture.registerSpace,
                  image.zeroMip0Tiles, image.mip0TileCount);
       }
-      if (!WriteDdsFile(directory / filename, image, readError)) {
-        coverage.Fail();
-        _MESSAGE("%s: DDS write failed %s: %s", kPluginName, filename.c_str(), readError.c_str());
-        continue;
+      if (entry.sourceFile.empty()) {
+        const bool written = WriteDdsFile(directory / filename, image, error);
+        std::vector<uint8_t>().swap(image.pixels);
+        if (!written) {
+          coverage.Fail();
+          entry.writeFailed = true;
+          _MESSAGE("%s: DDS write failed %s: %s", kPluginName, filename.c_str(), error.c_str());
+          continue;
+        }
+        entry.sourceFile = filename;
+      } else {
+        std::error_code ec;
+        if (!std::filesystem::copy_file(directory / entry.sourceFile, directory / filename,
+                                       std::filesystem::copy_options::overwrite_existing, ec)) {
+          coverage.Fail();
+          _MESSAGE("%s: DDS copy failed %s: %s", kPluginName, filename.c_str(), ec.message().c_str());
+          continue;
+        }
+        ++batch.reused;
       }
-      nameByResource.emplace(texture.resource, filename);
-      images.emplace(texture.resource, std::move(image));
-    } else {
-      filename = named->second;
+      if (entry.asset) {
+        _MESSAGE("%s: DDS archive %s asset=0x%08X mips=%u status=matched", kPluginName,
+                 filename.c_str(), entry.asset, image.mips);
+      }
+      named->second = std::move(filename);
     }
-    const DdsImage& image = images[texture.resource];
+    const auto& filename = named->second;
+    if (filename.empty()) continue;
     bool duplicate = false;
     for (const ExportedTextureBinding& existing : bindings) {
       if (existing.shaderRegister == texture.shaderRegister &&
@@ -216,9 +287,7 @@ uint32_t ExportBoundTextures(const std::filesystem::path& directory,
     binding.registerSpace = texture.registerSpace;
     binding.psHash = texture.psHash;
     binding.format = texture.format;
-    if (auto* resource = reinterpret_cast<ID3D12Resource*>(texture.resource)) {
-      binding.resourceFormat = static_cast<uint32_t>(resource->GetDesc().Format);
-    }
+    binding.resourceFormat = static_cast<uint32_t>(entry.desc.Format);
     if (binding.resourceFormat == 0) binding.resourceFormat = texture.format;
     binding.width = image.width;
     binding.height = image.height;
@@ -247,7 +316,7 @@ namespace {
 // log lines so a batch export says which draw a message belongs to.
 bool ExportOneDraw(const SelectedDraw& draw, const std::vector<DrawBoundTexture>& textures,
                    const std::string& label, const std::filesystem::path& directory,
-                   const std::string& prefix, DdsExportCoverage& coverage) {
+                   const std::string& prefix, TextureExportBatch& textureBatch) {
   const auto identity = geometry_probe::Identify({draw.vb[0], draw.ib}, draw.count, draw.start, draw.stride);
   const uint32_t indexBytes = ReadValue<uint32_t>(draw.ib + 0x4C) == 42 ? 4 : 2;
   const bool index32 = indexBytes == 4;
@@ -309,7 +378,7 @@ bool ExportOneDraw(const SelectedDraw& draw, const std::vector<DrawBoundTexture>
 
   std::vector<ExportedTextureBinding> bindings;
   const uint32_t textureIssues =
-      ExportBoundTextures(directory, prefix + "_textures", textures, bindings, coverage);
+      ExportBoundTextures(directory, prefix + "_textures", textures, bindings, textureBatch);
 
   // The same geometry row is drawn by the depth, shadow and main passes; keep the pass that
   // bound the most textures and record its pixel shader hash so F9 can tell them apart.
@@ -445,6 +514,7 @@ void ExportSelectedDraw() {
   const bool captured =
       WaitDrawTextureCapture(3000 + 400 * static_cast<uint32_t>(requests.size()));
   const std::vector<DrawBoundTexture> all = CapturedDrawTextures();
+  const auto start = GetTickCount64();
   _MESSAGE("%s: batch export captured %zu texture binding(s) for %zu of %u draw(s), complete=%d",
            kPluginName, all.size(), requests.size(), selected, captured ? 1 : 0);
 
@@ -456,7 +526,8 @@ void ExportSelectedDraw() {
   uint32_t written = 0;
   uint32_t failed = 0;
   ResetTextureCoverageReport();
-  DdsExportCoverage coverage;
+  TextureExportBatch textureBatch;
+  auto& coverage = textureBatch.coverage;
   for (size_t n = 0; n < exportable.size(); ++n) {
     const SelectedDraw& draw = batch[exportable[n]];
     std::vector<DrawBoundTexture> textures;
@@ -481,7 +552,7 @@ void ExportSelectedDraw() {
       ++failed;
       continue;
     }
-    if (ExportOneDraw(draw, textures, label, root, prefix, coverage)) {
+    if (ExportOneDraw(draw, textures, label, root, prefix, textureBatch)) {
       ++written;
     } else {
       ++failed;
@@ -492,6 +563,9 @@ void ExportSelectedDraw() {
   bool incomplete = false;
   coverage.OverlayReport(resource, zeroTiles, total, incomplete);
   SetTextureCoverageReport(resource, zeroTiles, total, incomplete);
+  _MESSAGE("%s: batch export timing elapsedMs=%llu unique=%u reused=%u readbackMs=%llu archiveMs=%llu",
+           kPluginName, GetTickCount64() - start, textureBatch.unique, textureBatch.reused,
+           textureBatch.readbackMs, textureBatch.archiveMs);
   _MESSAGE("%s: batch export finished: %u of %zu draw(s) written, %u failed (batch=%u) texture-issues=%u unverified=%u -> %s",
            kPluginName, written, exportable.size(), failed, selected, coverage.issues,
            coverage.unverified, root.string().c_str());

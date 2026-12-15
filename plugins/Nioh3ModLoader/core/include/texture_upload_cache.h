@@ -15,13 +15,6 @@ void CaptureTextureUpload(uintptr_t destination, uint32_t subresource, uint32_t 
 void CaptureTextureResourceCopy(uintptr_t destination, ID3D12Resource* source,
                                 const TextureInfo& info);
 
-// The engine streams textures and can overwrite, after the fact, pixels a mod copied into a
-// resource in place. The plugin watches these uploads to know when its copy went stale.
-// `source` is the resource the pixels are read from (0 for a placed-footprint upload from a
-// buffer), so a plugin can tell its own copies apart from the engine's writes.
-using TextureUploadObserver = void (*)(uintptr_t destination, uintptr_t source,
-                                      uint32_t subresource);
-void SetTextureUploadObserver(TextureUploadObserver observer);
 TextureUploadRestoreResult RestoreTextureUploads(uintptr_t resource, const D3D12_RESOURCE_DESC& desc,
                                                  uint32_t format, bool cube,
                                                  std::vector<uint8_t>& pixels);

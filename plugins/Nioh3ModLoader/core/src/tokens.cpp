@@ -121,6 +121,7 @@ void HookDrawIndexed(void* ctx, void** stream) {
         const DrawSample sample = RecordDraw(1, ctx, startIndex, indexCount);
         ArmDrawTextureCapture(sample, indexCount, startIndex);
         ArmTextureOverrides(sample, indexCount, startIndex);
+        if (g_config.textureTableRouting && HasArmedTextures()) ResetTableCandidate();
         ApplyModDraw(sample, indexCount, startIndex, payload, ctx);
         SkipSelectedDraw(sample, indexCount, startIndex, payload);
         SkipModDraws(sample, indexCount, startIndex, payload);
@@ -130,6 +131,7 @@ void HookDrawIndexed(void* ctx, void** stream) {
     }
   }
   g_origDrawIndexed(ctx, stream);
+  DisarmTextureOverrides();
   // The token stream is the engine's recorded data: leave it exactly as it was, or a later
   // replay of the same token sees a rewritten pointer/count and the engine's "already bound"
   // fast path skips a bind that is no longer in effect (the weapon parts then cross-draw).

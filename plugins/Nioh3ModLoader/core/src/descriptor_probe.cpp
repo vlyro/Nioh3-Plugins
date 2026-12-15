@@ -10,6 +10,8 @@
 #include <mutex>
 
 #include "d3d12_texture.h"
+#include "config.h"
+#include "table_route.h"
 #include "draw_table.h"
 #include "mod_loader.h"
 #include "root_signature_capture.h"
@@ -66,17 +68,6 @@ struct CommandListState {
 thread_local CommandListState g_states[8];
 thread_local bool g_captureArmed = false;
 thread_local DrawTextureCaptureRequest g_armedRequest;
-
-// Per slot outcome counters, dumped every ten seconds. "The texture is still the original" can
-// mean three very different things (the override never ran, it was skipped, or it ran and was
-// overwritten), and this line separates them without a per-draw log.
-std::atomic<uint32_t> g_overrideApplied[16];
-std::atomic<uint32_t> g_overrideSkipped[16];
-// Refusals on a pass the slot was not exported from (the draw's pixel shader differs). Normal: those
-// passes often bind a buffer or another shape at the slot, so this must not read as a failure.
-std::atomic<uint32_t> g_overridePassRefused[16];
-std::atomic<uint32_t> g_overrideDraws{0};
-std::atomic<uint64_t> g_overrideDumpTick{0};
 
 struct PendingCapture {
   DrawTextureCaptureRequest request;
@@ -281,116 +272,6 @@ void CaptureDraw(void* list) {
   }
 }
 
-// A layer of indirection the plugin cannot use: D3D12 lets only one shader-visible heap of each
-// type be bound, so binding a second CBV/SRV/UAV heap would invalidate every table the engine
-// bound from its own heap. Overriding therefore has to happen inside the engine's heap (see
-// ApplyDrawTextureOverrides) and the fix belongs where the engine's views are created or copied.
-
-void ApplyDrawTextureOverrides(void* list) {
-  TextureOverrideArm arms[16];
-  const uint32_t armed = ArmedTextureOverrides(arms, 16);
-  if (armed == 0) return;
-  g_overrideDraws.fetch_add(1, std::memory_order_relaxed);
-  const uint64_t dumpNow = GetTickCount64();
-  if (dumpNow - g_overrideDumpTick.load(std::memory_order_relaxed) >= 10000) {
-    g_overrideDumpTick.store(dumpNow, std::memory_order_relaxed);
-    char text[512] = {};
-    size_t used = 0;
-    uint64_t passRefused = 0;
-    for (uint32_t slot = 0; slot < 16; ++slot) {
-      const uint32_t applied = g_overrideApplied[slot].load(std::memory_order_relaxed);
-      const uint32_t skipped = g_overrideSkipped[slot].load(std::memory_order_relaxed);
-      passRefused += g_overridePassRefused[slot].load(std::memory_order_relaxed);
-      if (applied == 0 && skipped == 0) continue;
-      const int written = std::snprintf(text + used, sizeof(text) - used, " t%u=%u/%u", slot,
-                                        applied, skipped);
-      if (written <= 0 || used + static_cast<size_t>(written) >= sizeof(text)) break;
-      used += static_cast<size_t>(written);
-    }
-    _MESSAGE("%s: texture override stats (applied/skipped):%s draws=%llu passRefused=%llu", kPluginName,
-             used > 0 ? text : " none",
-             static_cast<unsigned long long>(g_overrideDraws.load(std::memory_order_relaxed)),
-             static_cast<unsigned long long>(passRefused));
-  }
-  try {
-    CommandListState& state = StateFor(list);
-    const auto layout = state.pixelLayout;
-    if (layout == nullptr || !layout->known) return;
-    for (uint32_t i = 0; i < armed; ++i) {
-      const uint32_t slotIndex = arms[i].shaderRegister < 16 ? arms[i].shaderRegister : 15;
-      // A pass whose pixel shader differs from the one the slot was exported from is left alone.
-      //
-      // It was briefly relaxed (apply whenever the resolved resource had the export's shape) to stop
-      // the normal/mask slots from reverting during a glamour, and that wrote a package's texture into
-      // another material's texture: on a different pass the root signature and descriptor table are
-      // different too, so a slot can resolve to a resource of the same shape that belongs to another
-      // material - measured as the hilt showing the sheath's texture. The shape is not an identity
-      // across passes, so the pass check has to stay.
-      const bool differentPass =
-          arms[i].psHash != 0 && layout->pixelShaderHash != arms[i].psHash;
-      if (differentPass) {
-        g_overridePassRefused[slotIndex].fetch_add(1, std::memory_order_relaxed);
-        static std::atomic<uint64_t> passLog[16];
-        if (passLog[slotIndex].fetch_add(1, std::memory_order_relaxed) < 3) {
-          _MESSAGE("%s: texture arm ps=t%u left alone on this pass (draw pso=0x%llX, export pso=0x%llX)",
-                   kPluginName, arms[i].shaderRegister, layout->pixelShaderHash, arms[i].psHash);
-        }
-        continue;
-      }
-      const PixelSrvBinding* binding = nullptr;
-      for (const auto& candidate : layout->bindings) {
-        if (candidate.shaderRegister == arms[i].shaderRegister &&
-            candidate.registerSpace == arms[i].registerSpace) {
-          binding = &candidate;
-          break;
-        }
-      }
-      if (binding == nullptr || binding->rootParameter >= kMaxRootParameters) continue;
-      if ((state.validTables & (1ull << binding->rootParameter)) == 0) continue;
-      uintptr_t cpuBase = 0;
-      uint32_t heapIndex = 0;
-      if (!ResolveDescriptor(state, state.tables[binding->rootParameter], cpuBase, heapIndex)) {
-        continue;
-      }
-      HeapState* boundHeap = nullptr;
-      for (auto& heap : state.heaps) {
-        if (heap.resolved && heap.increment != 0 && cpuBase >= heap.cpuBase &&
-            cpuBase < heap.cpuBase + static_cast<uintptr_t>(heap.descriptors) * heap.increment) {
-          boundHeap = &heap;
-          break;
-        }
-      }
-      if (boundHeap == nullptr) continue;
-      if (static_cast<uint64_t>(heapIndex) + binding->descriptorOffset >= boundHeap->descriptors) {
-        continue;
-      }
-      const uintptr_t descriptor =
-          cpuBase + static_cast<uintptr_t>(binding->descriptorOffset) * boundHeap->increment;
-      const uintptr_t original = FindShaderResourceViewResource(descriptor);
-      std::string error;
-      if (!ApplyTextureOverride(arms[i], descriptor, original, error)) {
-        g_overrideSkipped[slotIndex].fetch_add(1, std::memory_order_relaxed);
-        // Per slot, not one shared budget: when one slot fails first (t0 did, 716 times, during a
-        // glamour round trip) it used to consume every message, so the slot that kept failing for
-        // the rest of the session (t1, 15000 times) never appeared in the log at all.
-        static std::atomic<uint64_t> reported[16];
-        if (reported[slotIndex].fetch_add(1, std::memory_order_relaxed) < 4) {
-          _MESSAGE("%s: texture override skipped ps=t%u: %s", kPluginName,
-                   arms[i].shaderRegister, error.c_str());
-        }
-      } else {
-        g_overrideApplied[slotIndex].fetch_add(1, std::memory_order_relaxed);
-        static uint64_t applied = 0;
-        if (applied++ < 8) {
-          _MESSAGE("%s: texture override applied ps=t%u descriptor=0x%llX", kPluginName,
-                   arms[i].shaderRegister, static_cast<unsigned long long>(descriptor));
-        }
-      }
-    }
-  } catch (...) {
-  }
-}
-
 void HookSetPipelineState(void* self, void* pipeline) {
   try {
     CommandListState& state = StateFor(self);
@@ -409,12 +290,27 @@ void HookSetPipelineState(void* self, void* pipeline) {
 
 void HookDrawIndexed(void* self, uint32_t count, uint32_t instances, uint32_t start,
                      int32_t baseVertex, uint32_t startInstance) {
-  const bool capturing = g_captureArmed;
-  if (capturing) {
+  if (g_captureArmed) {
     g_captureArmed = false;
     CaptureDraw(self);
   }
-  if (!capturing) ApplyDrawTextureOverrides(self);
+  if (HasArmedTextures()) {
+    try {
+      auto& state = StateFor(self);
+      const auto& layout = state.pixelLayout;
+      uint32_t mask = 0;
+      if (layout && layout->known && layout->complete) {
+        for (const auto& b : layout->bindings) {
+          if (b.rootParameter != table_route::kRoot) continue;
+          if (b.registerSpace || b.shaderRegister != b.descriptorOffset ||
+              b.descriptorOffset >= table_route::kMax) { mask = 0; break; }
+          mask |= 1u << b.descriptorOffset;
+        }
+      }
+      ConfirmTableCandidate(self, layout ? layout->pixelShaderHash : 0, mask);
+    } catch (...) {}
+    DisarmTextureOverrides();
+  }
   if (g_origDrawIndexed != nullptr) {
     g_origDrawIndexed(self, count, instances, start, baseVertex, startInstance);
   }
@@ -440,6 +336,15 @@ void HookSetGraphicsRootDescriptorTable(void* self, uint32_t rootParameterIndex,
       CommandListState& state = StateFor(self);
       state.tables[rootParameterIndex] = baseDescriptor;
       state.validTables |= 1ull << rootParameterIndex;
+      // The game can set the table before the PSO. Capture this token's bind
+      // directly; a later PSO change can clear the general capture cache.
+      if (g_config.textureTableRouting && rootParameterIndex == table_route::kRoot &&
+          HasArmedTextures()) {
+        uintptr_t cpu = 0;
+        uint32_t index = 0;
+        ResolveDescriptor(state, baseDescriptor, cpu, index);
+        ObserveMaterialBinding(self, cpu);
+      }
     }
   } catch (...) {
   }

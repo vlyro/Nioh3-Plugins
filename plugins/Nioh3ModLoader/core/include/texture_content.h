@@ -14,39 +14,15 @@ void InstallTextureContentAtDeviceCreation();
 
 void InstallResourceConstructorHooks(ID3D12Device* device);
 bool D3D12DeviceHookLive();
+void ResetTableCandidate();
+void ObserveMaterialBinding(void* list, uintptr_t cpu);
+void ConfirmTableCandidate(void* list, uint64_t psHash, uint32_t mask);
+void LogTableRouting();
+uint64_t ConfirmedTextureDraws();
+void ResumeTableTracking();
 
-// The engine builds a material's shader resource views on whatever thread is recording. A mod that
-// rewrites those descriptors at draw time races with that work (the GPU can end up reading the
-// original again), which shows up as flicker. Substituting the resource once, when the view is
-// created, keeps every copy of the descriptor pointing at the replacement.
-// Called before the engine's CreateShaderResourceView; return true to create the view for
-// `replacement` with the (possibly rewritten) `desc`.
-using SrvSubstitutionCallback = bool (*)(uintptr_t resource,
-                                         D3D12_SHADER_RESOURCE_VIEW_DESC& desc,
-                                         uintptr_t& replacement);
-void SetSrvSubstitutionCallback(SrvSubstitutionCallback callback);
-
-// The engine also fills descriptor heaps by copying views from a template heap. A mod that
-// discovered a target resource only after the template was built has to re-point both the copied
-// descriptor and the template entry, or every frame the copy puts the original back.
-// `destination`/`source` are CPU handles and `count` * `increment` is the copied byte range.
-using DescriptorCopyObserver = void (*)(uintptr_t destination, uintptr_t source, uint32_t count,
-                                        uint32_t increment);
-
-// The plugin copies engine tables into its own heap every frame; recording those copies would
-// flood the SRV cache with transient plugin handles (and feed them to the copy observer).
-
-// The plugin's own uploads (DDS upload, mip-chain write, mip readback) are not engine uploads, but
-// the copy hook inspects them as if they were: each one costs an O(asset inventory) lookup plus, for
-// a swizzled source, a snapshot copy. A mip-chain write records slices*mips copies, so a level load
-// spent ~750ms of replay-thread time instrumenting the plugin's own work. Useful side effect: those
-// copies no longer mark their own destination dirty.
+// Exclude our own DDS transfers from export tracking; copies still execute.
 void SetTextureCopySuppressed(bool suppressed);
-
-// The texture inventory: reserved (tiled) textures get their pixels from whatever tiles are mapped,
-// so both a tile upload and a tile remap mean "the mod has to write this texture again".
-using TiledUploadObserver = void (*)(uintptr_t tiledResource, uint32_t subresource);
-void SetTiledUploadObserver(TiledUploadObserver observer);
 
 // Content inventory helpers used by the export path.
 uint64_t HashTextureContent(const void* data, uint32_t width, uint32_t height, uint32_t format,

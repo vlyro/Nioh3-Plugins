@@ -24,26 +24,8 @@ struct Config {
   // never accepted cannot erase the geometry for good.
   bool hideUnverifiedDraw = true;
   bool applyTextures = true;
-  // Force the buffer write for linear textures too. Swizzled textures are always written that way;
-  // this only exists to compare the two paths on a linear resource.
-  bool textureTileWrite = false;
-  // Let the engine build the descriptor from the mod's texture when it creates the SRV, instead of
-  // writing the descriptor on every draw (that write is what races with the engine).
-  bool textureSrvSubstitute = true;
-  // Drop the engine's own copies into a texture the mod has already replaced. Measured: after a
-  // glamour the engine re-uploads the same texture for several seconds (the same resources rewritten
-  // 3 to 8 times), and the presented frame is whatever the engine wrote last - the surface falls back
-  // to the engine's pixels and only returns to the mod's on the next rewrite. The engine's data for
-  // that texture is not needed any more, so the copy is dropped instead of racing it.
-  bool textureDropEngineUploads = true;
-  // Re-encode the mod's blocks when the slot's runtime format differs but has the same footprint
-  // (BC1 <-> BC4), instead of leaving that slot on the engine's texture.
-  bool textureFormatAdapt = true;
-  // Read a replacement's mip chain back on the worker right after the DDS upload, instead of
-  // lazily on the replay thread the first time the texture is drawn. Removes the load-time hitch
-  // (measured 717ms + 337ms of replay-thread time) but is opt-in: the first attempt crashed the
-  // worker, so the default stays on the path that is known to work.
-  bool texturePrefetch = false;
+  bool textureTableRouting = true;
+  bool frameStats = false;
 };
 
 extern Config g_config;

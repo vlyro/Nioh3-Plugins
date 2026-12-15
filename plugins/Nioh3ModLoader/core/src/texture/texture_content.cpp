@@ -6,17 +6,13 @@
 
 #include <cstring>
 #include <mutex>
-#include <unordered_map>
-#include <unordered_set>
 
-#include "config.h"
 #include "descriptor_probe.h"
+#include "mod_loader.h"
+#include "frame_stats.h"
+#include "table_route.h"
 #include "d3d12_texture.h"
 #include "texture_upload_cache.h"
-
-// Declared here rather than by including texture_write.h: that header also declares a global
-// ConcreteFormat, which makes the file-local one ambiguous at this file's call sites.
-bool ShouldDropEngineUpload(uintptr_t destination);
 
 void InstallEngineViewHooks();
 void EnsureTextureContentSet();
@@ -70,7 +66,6 @@ FnCopyTextureRegion g_origCopyTextureRegion = nullptr;
 // texture a shader samples.
 FnCopyResource g_origCopyResource = nullptr;
 FnCopyBufferRegion g_origCopyBufferRegion = nullptr;
-TiledUploadObserver g_tiledUploadObserver = nullptr;
 std::atomic<uint32_t> g_copyResourceEdges{0};
 // Retries are allowed: the first attempts can run before the device is ready, and latching
 // on the first failure disabled the whole feature for the session.
@@ -221,16 +216,6 @@ void HookCapture(void* self, const void* dst, uint32_t dstX, uint32_t dstY, uint
     original(self, dst, dstX, dstY, dstZ, src, box);
     return;
   }
-  // A texture the mod already filled does not need the engine's own pixels: letting the copy land is
-  // what puts the engine's data back on screen between the upload and the next rewrite, which is the
-  // "untextured, then slowly the mod's colours" transition after a glamour. Dropped only while the
-  // destination still describes the resource the mod wrote (see ShouldDropEngineUpload).
-  if (dst != nullptr && ShouldDropEngineUpload(
-                            reinterpret_cast<uintptr_t>(
-                                static_cast<const CopyLocation*>(dst)->resource))) {
-    return;
-  }
-
   try {
     if (dst != nullptr && src != nullptr) {
       const auto* dstLocation = static_cast<const CopyLocation*>(dst);
@@ -384,9 +369,6 @@ void HookCopyResource(void* self, void* dst, void* src) {
     original(self, dst, src);
     return;
   }
-  // The engine also re-uploads a texture through CopyResource, which skips the footprint path above.
-  // Same rule: a texture the mod already filled must not be overwritten by the engine's copy.
-  if (dst != nullptr && ShouldDropEngineUpload(reinterpret_cast<uintptr_t>(dst))) return;
   try {
     const uintptr_t dstResource = reinterpret_cast<uintptr_t>(dst);
     bool inSet = InTextureSet(dstResource);
@@ -706,13 +688,6 @@ void HookUpdateTileMappings(void* self, void* resource, uint32_t regions, const 
         const uint32_t y = coords != nullptr ? coords[index].Y : 0;
         RecordTiledResourceMapping(reinterpret_cast<uintptr_t>(resource), subresource, x, y, width,
                                    height, heap != nullptr);
-        // A reserved resource gets its pixels from whatever tiles are mapped right now. When the
-        // engine re-maps a region it can therefore put the original image back without copying
-        // anything at all, which is why the mod reverted with no upload to observe. Tell the mod
-        // that this texture has to be written again.
-        if (g_tiledUploadObserver != nullptr) {
-          g_tiledUploadObserver(reinterpret_cast<uintptr_t>(resource), subresource);
-        }
       }
     }
   } catch (...) {
@@ -794,50 +769,23 @@ void PatchCommandListCreation(void* device) {
 constexpr uintptr_t kVtableGetDescriptorHandleIncrementSize = 0x78;
 constexpr uintptr_t kVtableCreateShaderResourceView = 0x90;
 constexpr uintptr_t kVtableCopyDescriptorsSimple = 0xC0;
-constexpr uint32_t kSrvSlots = 65536;
-
-struct SrvRecord {
-  std::atomic<uintptr_t> handle{0};
-  std::atomic<uintptr_t> resource{0};
-  std::atomic<bool> valid{false};
-  std::atomic<bool> busy{false};
-  D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
-};
-
-SrvRecord g_srvRecords[kSrvSlots];
 std::atomic<uint32_t> g_srvDescriptorSize{0};
 
-struct OriginalSrvRecord {
-  uintptr_t resource = 0;
-  D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
-};
+uint64_t g_srvGeneration = 0;
 
 std::mutex g_originalSrvMutex;
-std::unordered_map<uintptr_t, OriginalSrvRecord> g_originalSrv;
-std::unordered_set<uintptr_t> g_frozenSrv;
-
-void RememberOriginalShaderResourceView(uintptr_t handle, uintptr_t resource,
-                                        const D3D12_SHADER_RESOURCE_VIEW_DESC* desc) {
-  if (handle == 0 || resource == 0 || desc == nullptr) return;
-  std::lock_guard lock(g_originalSrvMutex);
-  if (g_frozenSrv.contains(handle)) return;
-  g_originalSrv[handle] = {resource, *desc};
-}
+table_route::ViewPages g_viewPages;
 
 bool FindOriginalShaderResourceView(uintptr_t handle, D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
                                     uintptr_t* resource) {
   std::lock_guard lock(g_originalSrvMutex);
-  const auto it = g_originalSrv.find(handle);
-  if (it == g_originalSrv.end()) return false;
-  if (desc != nullptr) *desc = it->second.desc;
-  if (resource != nullptr) *resource = it->second.resource;
+  const auto step = g_srvDescriptorSize.load(std::memory_order_relaxed);
+  if (!step) return false;
+  const auto* view = g_viewPages.Find(handle, step);
+  if (!view || !view->resource) return false;
+  if (desc) *desc = view->desc;
+  if (resource) *resource = view->resource;
   return true;
-}
-
-void FreezeCachedShaderResourceView(uintptr_t handle) {
-  if (handle == 0) return;
-  std::lock_guard lock(g_originalSrvMutex);
-  g_frozenSrv.insert(handle);
 }
 
 using FnCreateShaderResourceView = void (*)(void* self, void* resource,
@@ -848,37 +796,17 @@ using FnCopyDescriptorsSimple = void (*)(void* self, uint32_t count, uint64_t de
 using FnGetDescriptorHandleIncrementSize = uint32_t (*)(void* self, uint32_t heapType);
 FnCreateShaderResourceView g_origCreateShaderResourceView = nullptr;
 FnCopyDescriptorsSimple g_origCopyDescriptorsSimple = nullptr;
-SrvSubstitutionCallback g_srvSubstitution = nullptr;
-DescriptorCopyObserver g_descriptorCopyObserver = nullptr;
-thread_local bool g_copySuppressed = false;
 
-void StoreShaderResourceView(uintptr_t destination, uintptr_t resource,
-                             const D3D12_SHADER_RESOURCE_VIEW_DESC* desc) {
-  if (destination == 0 || resource == 0 || desc == nullptr) return;
-  RememberOriginalShaderResourceView(destination, resource, desc);
-  uint32_t slot = static_cast<uint32_t>((destination >> 5) & (kSrvSlots - 1));
-  for (uint32_t probe = 0; probe < 256; ++probe) {
-    SrvRecord& record = g_srvRecords[slot];
-    const uintptr_t stored = record.handle.load(std::memory_order_acquire);
-    if (stored != 0 && stored != destination && record.valid.load(std::memory_order_acquire)) {
-      slot = (slot + 1) & (kSrvSlots - 1);
-      continue;
-    }
-    while (record.busy.exchange(true, std::memory_order_acquire)) YieldProcessor();
-    const uintptr_t current = record.handle.load(std::memory_order_relaxed);
-    if (current == 0 || current == destination ||
-        !record.valid.load(std::memory_order_relaxed)) {
-      record.valid.store(false, std::memory_order_relaxed);
-      record.handle.store(destination, std::memory_order_relaxed);
-      record.resource.store(resource, std::memory_order_relaxed);
-      std::memcpy(&record.desc, desc, sizeof(record.desc));
-      record.valid.store(true, std::memory_order_release);
-      record.busy.store(false, std::memory_order_release);
-      return;
-    }
-    record.busy.store(false, std::memory_order_release);
-    slot = (slot + 1) & (kSrvSlots - 1);
-  }
+void RememberOriginalShaderResourceView(uintptr_t destination, uintptr_t resource,
+                                        const D3D12_SHADER_RESOURCE_VIEW_DESC* desc) {
+  const auto step = g_srvDescriptorSize.load(std::memory_order_acquire);
+  if (!step || !destination) return;
+  try {
+    std::lock_guard lock(g_originalSrvMutex);
+    table_route::View view{};
+    if (resource && desc) view = {resource, *desc, ++g_srvGeneration};
+    g_viewPages.Store(destination, step, view);
+  } catch (...) {}
 }
 
 void HookCreateShaderResourceView(void* self, void* resource,
@@ -886,93 +814,103 @@ void HookCreateShaderResourceView(void* self, void* resource,
                                   uint64_t destination) {
   const FnCreateShaderResourceView original = g_origCreateShaderResourceView;
   if (original == nullptr) return;
-  void* created = resource;
-  D3D12_SHADER_RESOURCE_VIEW_DESC substituted{};
-  const D3D12_SHADER_RESOURCE_VIEW_DESC* createdDesc = desc;
-  if (g_srvSubstitution != nullptr && resource != nullptr && desc != nullptr) {
-    substituted = *desc;
-    uintptr_t replacement = 0;
-    if (g_srvSubstitution(reinterpret_cast<uintptr_t>(resource), substituted, replacement) &&
-        replacement != 0) {
-      created = reinterpret_cast<void*>(replacement);
-      createdDesc = &substituted;
-    }
-  }
-  original(self, created, createdDesc, destination);
-  StoreShaderResourceView(static_cast<uintptr_t>(destination),
-                          reinterpret_cast<uintptr_t>(created), createdDesc);
+  original(self, resource, desc, destination);
+  RememberOriginalShaderResourceView(destination, reinterpret_cast<uintptr_t>(resource), desc);
 }
 
-bool FindCachedShaderResourceView(uintptr_t handle, D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
-                                  uintptr_t* resource) {
-  if (handle == 0) return false;
-  uint32_t slot = static_cast<uint32_t>((handle >> 5) & (kSrvSlots - 1));
-  for (uint32_t probe = 0; probe < 256; ++probe) {
-    SrvRecord& record = g_srvRecords[slot];
-    const uintptr_t stored = record.handle.load(std::memory_order_acquire);
-    if (stored == 0) return false;
-    if (stored == handle) {
-      while (record.busy.exchange(true, std::memory_order_acquire)) YieldProcessor();
-      const bool found = record.handle.load(std::memory_order_relaxed) == handle &&
-                         record.valid.load(std::memory_order_relaxed);
-      if (found) {
-        if (desc != nullptr) std::memcpy(desc, &record.desc, sizeof(*desc));
-        if (resource != nullptr) *resource = record.resource.load(std::memory_order_relaxed);
-      }
-      record.busy.store(false, std::memory_order_release);
-      return found;
+// The staging table is mutable. Learn its identity during an armed token, then
+// confirm the exact destination and reflected pass at DrawIndexedInstanced.
+struct RoutePlan {
+  table_route::Table table;
+  uintptr_t package = 0;
+  uint64_t psHash = 0;
+  uint32_t mask = 0;
+  uint32_t readyCount = 0;
+};
+struct RouteState {
+  table_route::Candidates pending;
+  table_route::TokenBinding binding;
+  RoutePlan plans[16];
+  uint32_t next = 0;
+  ID3D12DescriptorHeap* heap = nullptr;
+  uintptr_t base = 0;
+  ~RouteState() { if (heap) heap->Release(); }
+};
+thread_local RouteState g_route;
+std::atomic<uint64_t> g_candidates{}, g_confirmed{}, g_routed{}, g_mismatch{}, g_unmatched{};
+std::atomic<uint64_t> g_noTable{}, g_badBind{}, g_badPass{}, g_multiple{}, g_short{}, g_long{};
+std::atomic<uint64_t> g_variants{}, g_extraCopies{};
+std::atomic<uint64_t> g_multiOK{}, g_overflow{};
+
+uintptr_t PrepareTable(void* device, uintptr_t dst, uintptr_t src, uint32_t count, uint32_t step) {
+  auto& state = g_route;
+  table_route::Table table;
+  table.source = src;
+  table.destination = dst;
+  table.count = count;
+  {
+    std::lock_guard lock(g_originalSrvMutex);
+    for (uint32_t i = 0; i < count; ++i) {
+      if (!(table_route::Mask(count) & (1u << i))) continue;
+      if (const auto* view = g_viewPages.Find(src + step * i, step)) table.views[i] = *view;
     }
-    slot = (slot + 1) & (kSrvSlots - 1);
   }
-  return false;
+  // CBV copies of length two precede both material passes.
+  if (!table.IsMaterial()) return src;
+  if (state.pending.size) ++g_extraCopies;
+  auto* candidate = state.pending.Add(table);
+  if (!candidate) { ++g_overflow; return src; }
+  ++g_candidates;
+  if (!state.base) return src;
+  TextureOverrideArm arms[16];
+  const auto n = ArmedTextureOverrides(arms, 16);
+  if (!n) return src;
+  for (uint32_t j = 0; j < 16; ++j) {
+    const auto& plan = state.plans[j];
+    if (!plan.mask || plan.readyCount != n || plan.package != arms[0].packageId ||
+        !plan.table.Matches(table)) continue;
+    // Copy unmodified slots (including the t5 buffer) from the live CPU source.
+    const uintptr_t scratch = state.base + 16 * table_route::kMax * step;
+    g_origCopyDescriptorsSimple(device, count, scratch, src, 0);
+    for (uint32_t i = 0; i < count; ++i) {
+      if (!(plan.mask & (1u << i))) continue;
+      const auto view = state.base + (j * table_route::kMax + i) * step;
+      g_origCopyDescriptorsSimple(device, 1, scratch + step * i, view, 0);
+    }
+    candidate->applied = static_cast<int>(j);
+    ++g_routed;
+    return scratch;
+  }
+  return src;
 }
 
-void InvalidateCachedShaderResourceView(uintptr_t handle) {
-  if (handle == 0) return;
-  uint32_t slot = static_cast<uint32_t>((handle >> 5) & (kSrvSlots - 1));
-  for (uint32_t probe = 0; probe < 256; ++probe) {
-    SrvRecord& record = g_srvRecords[slot];
-    const uintptr_t stored = record.handle.load(std::memory_order_acquire);
-    if (stored == 0) return;
-    if (stored == handle) {
-      while (record.busy.exchange(true, std::memory_order_acquire)) YieldProcessor();
-      if (record.handle.load(std::memory_order_relaxed) == handle) {
-        record.valid.store(false, std::memory_order_relaxed);
-        record.resource.store(0, std::memory_order_relaxed);
-      }
-      record.busy.store(false, std::memory_order_release);
-      return;
-    }
-    slot = (slot + 1) & (kSrvSlots - 1);
-  }
+void TrackTableCopy(uintptr_t dst, uintptr_t src, uint32_t count, uint32_t step) {
+  // One lock per range, no saturated linear-probe cache. Preserve original
+  // provenance even for a redirected copy, so F12 sees the engine resources.
+  std::lock_guard lock(g_originalSrvMutex);
+  g_viewPages.Copy(dst, src, count, step);
 }
 
 void HookCopyDescriptorsSimple(void* self, uint32_t count, uint64_t destination, uint64_t source,
                                uint32_t heapType) {
   const FnCopyDescriptorsSimple original = g_origCopyDescriptorsSimple;
   if (original == nullptr) return;
-  original(self, count, destination, source, heapType);
-  if (g_copySuppressed) return;
-  if (heapType != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) return;
-  const uint32_t increment = g_srvDescriptorSize.load(std::memory_order_acquire);
-  if (increment == 0) return;
-
-  for (uint32_t i = 0; i < count; ++i) {
-    const uintptr_t dst = static_cast<uintptr_t>(destination + i * increment);
-    const uintptr_t src = static_cast<uintptr_t>(source + i * increment);
-    if (dst == src) continue;
-    D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
-    uintptr_t resource = 0;
-    if (FindCachedShaderResourceView(src, &desc, &resource) ||
-        FindOriginalShaderResourceView(src, &desc, &resource)) {
-      StoreShaderResourceView(dst, resource, &desc);
-    } else {
-      InvalidateCachedShaderResourceView(dst);
-    }
+  if (heapType != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
+      g_benchMode.load(std::memory_order_acquire) == BenchMode::C) {
+    original(self, count, destination, source, heapType);
+    return;
   }
-  if (g_descriptorCopyObserver != nullptr) {
-    g_descriptorCopyObserver(static_cast<uintptr_t>(destination), static_cast<uintptr_t>(source),
-                             count, increment);
+  const auto step = g_srvDescriptorSize.load(std::memory_order_acquire);
+  uintptr_t selected = source;
+  try {
+    if (step && table_route::Mask(count) && HasArmedTextures()) {
+      selected = PrepareTable(self, destination, source, count, step);
+    }
+  } catch (...) { selected = source; }
+  original(self, count, destination, selected, heapType);
+  // F12 needs the engine source, never the temporary replacement table.
+  if (step && source != destination) {
+    try { TrackTableCopy(destination, source, count, step); } catch (...) {}
   }
 }
 
@@ -1035,18 +973,113 @@ long HookD3D12CreateDevice(void* adapter, uint32_t minFeatureLevel, const Guid* 
 
 }  // namespace
 
-void SetSrvSubstitutionCallback(SrvSubstitutionCallback callback) {
-  g_srvSubstitution = callback;
+void ResetTableCandidate() {
+  g_route.pending.Reset();
+  g_route.binding = {};
+}
+
+void ObserveMaterialBinding(void* list, uintptr_t cpu) {
+  g_route.binding = {list, cpu};
+}
+
+void ConfirmTableCandidate(void* list, uint64_t psHash, uint32_t mask) {
+  auto& state = g_route;
+  const auto* selected = state.pending.Bound(state.binding, list);
+  const bool multiple = state.pending.size > 1;
+  if (!selected) {
+    ++g_unmatched;
+    if (!state.pending.size) { ++g_noTable; return; }
+    for (uint32_t i = 0; i < state.pending.size; ++i) {
+      const int slot = state.pending.entries[i].applied;
+      if (slot < 0) continue;
+      state.plans[slot].mask = 0;
+      ++g_mismatch;
+      if (multiple) ++g_multiple;
+      else ++g_badBind;
+    }
+    return;
+  }
+  const auto& table = selected->table;
+  const bool exact = psHash && mask == table_route::Mask(table.count);
+  const auto materialPass = table_route::MaterialPass(psHash, table.count, mask);
+  if (selected->applied >= 0) {
+    auto& used = state.plans[selected->applied];
+    if (!exact || used.psHash != materialPass) {
+      ++g_badPass;
+      if (g_mismatch.fetch_add(1) < 12) {
+        _MESSAGE("%s: route mismatch n=%u multiple=%d bound=1 mask=%X ps=%llX expected=%llX",
+                 kPluginName, table.count, multiple, mask, psHash, used.psHash);
+      }
+      used.mask = 0;
+    } else {
+      if (multiple) ++g_multiOK;
+      if (psHash != materialPass) ++g_variants;
+      if (table.count == 2) ++g_short;
+      else ++g_long;
+    }
+    return;
+  }
+  if (!exact) { ++g_unmatched; return; }
+  TextureOverrideArm arms[16];
+  const uint32_t n = ArmedTextureOverrides(arms, 16);
+  auto* device = reinterpret_cast<ID3D12Device*>(D3D12Device());
+  if (!n || !device || !g_origCreateShaderResourceView) return;
+  if (!state.heap) {
+    D3D12_DESCRIPTOR_HEAP_DESC desc{};
+    desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    desc.NumDescriptors = 17 * table_route::kMax;
+    if (FAILED(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&state.heap)))) return;
+    state.base = state.heap->GetCPUDescriptorHandleForHeapStart().ptr;
+  }
+  const uint32_t slot = state.next++ % 16;
+  auto& plan = state.plans[slot];
+  plan = {};
+  plan.package = arms[0].packageId;
+  plan.readyCount = n;
+  plan.psHash = materialPass;
+  plan.table = table;
+  const auto step = g_srvDescriptorSize.load(std::memory_order_relaxed);
+  for (uint32_t j = 0; j < n; ++j) {
+    const auto& arm = arms[j];
+    const auto i = arm.shaderRegister;
+    if (arm.packageId != plan.package || i >= table.count || arm.registerSpace ||
+        arm.replaceCube || !(mask & (1u << i)) || i == 5) continue;
+    if (arm.psHash != psHash && arm.psHash != materialPass &&
+        !(i == 0 && (arm.packagePsHash == psHash || arm.packagePsHash == materialPass))) continue;
+    auto view = table.views[i].desc;
+    if (!table_route::ReplacementView(view, static_cast<DXGI_FORMAT>(arm.replaceFormat),
+                                      arm.replaceArraySize, arm.replaceMips)) continue;
+    g_origCreateShaderResourceView(device, reinterpret_cast<void*>(arm.resource), &view,
+        state.base + (slot * table_route::kMax + i) * step);
+    plan.mask |= 1u << i;
+  }
+  if (plan.mask && g_confirmed.fetch_add(1) < 24) {
+    _MESSAGE("%s: table learned ps=%llX count=%u replacementMask=%X", kPluginName,
+             psHash, table.count, plan.mask);
+  }
+}
+
+uint64_t ConfirmedTextureDraws() {
+  return g_short.load(std::memory_order_relaxed) + g_long.load(std::memory_order_relaxed);
+}
+
+void ResumeTableTracking() {
+  std::lock_guard lock(g_originalSrvMutex);
+  g_viewPages.ClearCopies();
+  g_benchMode.store(BenchMode::Normal, std::memory_order_release);
+}
+
+void LogTableRouting() {
+  _MESSAGE("%s: table route candidates=%llu learned=%llu routed=%llu unmatched=%llu mismatch=%llu noTable=%llu badBind=%llu badPass=%llu multiple=%llu shortOK=%llu longOK=%llu variantOK=%llu extraCopies=%llu multiOK=%llu overflow=%llu",
+           kPluginName, g_candidates.load(), g_confirmed.load(), g_routed.load(),
+           g_unmatched.load(), g_mismatch.load(), g_noTable.load(), g_badBind.load(),
+           g_badPass.load(), g_multiple.load(), g_short.load(), g_long.load(),
+           g_variants.load(), g_extraCopies.load(), g_multiOK.load(), g_overflow.load());
 }
 
 void SetTextureCopySuppressed(bool suppressed) {
   g_textureCopySuppressed = suppressed;
 }
-
-void SetTiledUploadObserver(TiledUploadObserver observer) {
-  g_tiledUploadObserver = observer;
-}
-
 
 // Installs the device hook for one already-loaded d3d12 module. Called as soon as the
 // module exists (from the loader hook) and again from the worker as a fallback.
@@ -1354,15 +1387,12 @@ bool D3D12DeviceHookLive() {
 }
 
 bool FindShaderResourceViewDesc(uintptr_t handle, D3D12_SHADER_RESOURCE_VIEW_DESC* desc) {
-  return FindOriginalShaderResourceView(handle, desc, nullptr) ||
-         FindCachedShaderResourceView(handle, desc, nullptr);
+  return FindOriginalShaderResourceView(handle, desc, nullptr);
 }
 
 uintptr_t FindShaderResourceViewResource(uintptr_t handle) {
   uintptr_t resource = 0;
-  if (!FindOriginalShaderResourceView(handle, nullptr, &resource)) {
-    FindCachedShaderResourceView(handle, nullptr, &resource);
-  }
+  FindOriginalShaderResourceView(handle, nullptr, &resource);
   return resource;
 }
 

@@ -9,6 +9,7 @@
 #include "diagnostics.h"
 #include "draw_selection.h"
 #include "draw_table.h"
+#include "frame_stats.h"
 #include "ktgl_views.h"
 #include "mod_loader.h"
 #include "own_mesh.h"
@@ -24,6 +25,7 @@ std::atomic<bool> g_running{false};
 std::thread g_worker;
 
 void ReloadMods() {
+  CancelBenchmark("reload");
   ClearDrawSelection();
   InstallBufferHooks();
   PollMods(true);
@@ -31,6 +33,9 @@ void ReloadMods() {
 }
 
 void WorkerThread() {
+  if (g_config.frameStats) {
+    try { InstallFrameStats(); } catch (...) { _MESSAGE("%s: frame timing unavailable", kPluginName); }
+  }
   // One failing step must not take the whole worker down. The worker is what applies the mod,
   // rebuilds after a reload and services every hotkey, so if it exits the plugin keeps running with
   // its hooks installed and silently stops doing anything - the mod appears broken with no symptom
@@ -53,6 +58,7 @@ void WorkerThread() {
     try {
       Sleep(50);
       PollMods(false);
+      if (g_config.frameStats) PollFrameStats();
       InstallDrawBindingHooks();
 
       const bool reloadDown = (GetAsyncKeyState(g_config.hotkey) & 0x8000) != 0;
@@ -86,6 +92,7 @@ void WorkerThread() {
         }
       }
       if (exportDown && !exportWasDown) {
+        CancelBenchmark("export");
         try {
           if (HasSelectedDraw()) {
             ExportSelectedDraw();
@@ -109,6 +116,7 @@ void WorkerThread() {
       UpdateSelectionOverlay();
       consecutiveFailures = 0;
     } catch (const std::exception& exception) {
+      CancelBenchmark("worker error");
       ++consecutiveFailures;
       if (consecutiveFailures <= 5 || consecutiveFailures % 100 == 0) {
         _MESSAGE("%s: worker step failed (%u in a row), continuing: %s", kPluginName,
@@ -116,6 +124,7 @@ void WorkerThread() {
       }
       Sleep(consecutiveFailures >= 5 ? 1000 : 0);
     } catch (...) {
+      CancelBenchmark("worker error");
       // /EHa turns a native fault into a catchable exception, so this is also the path a bad
       // pointer from the engine takes.
       ++consecutiveFailures;

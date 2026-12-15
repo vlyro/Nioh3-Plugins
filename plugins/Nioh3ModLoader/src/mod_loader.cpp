@@ -1,5 +1,4 @@
 #include "mod_loader.h"
-#include "texture_write.h"
 
 #include <d3d12.h>
 
@@ -12,48 +11,20 @@
 #include <mutex>
 #include <sstream>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
-#include "bc_convert.h"
 #include "config.h"
-#include "texture_subresource.h"
 #include "d3d12_texture.h"
 #include "geometry_signature.h"
+#include "frame_stats.h"
 #include "ktgl_views.h"
 #include "own_mesh.h"
 #include "plugin.h"
 #include "source_set.h"
 #include "texture_content.h"
-#include "texture_upload_cache.h"
-#include "tile_layout.h"
-
 
 constexpr uint32_t kMaxTextureRules = 128;
 constexpr uint32_t kMaxArmedOverrides = 16;
-
-bool IsTypelessFormat(uint32_t format) {
-  switch (format) {
-    case 1:   // R32G32B32A32_TYPELESS
-    case 10:  // R16G16B16A16_TYPELESS
-    case 15:  // R32G32_TYPELESS
-    case 23:  // R10G10B10A2_TYPELESS
-    case 27:  // R8G8B8A8_TYPELESS
-    case 34:  // R16G16_TYPELESS
-    case 48:  // R8G8_TYPELESS
-    case 70:  // BC1_TYPELESS
-    case 73:  // BC2_TYPELESS
-    case 76:  // BC3_TYPELESS
-    case 79:  // BC4_TYPELESS
-    case 82:  // BC5_TYPELESS
-    case 90:  // B8G8R8A8_TYPELESS
-    case 94:  // BC6H_TYPELESS
-    case 97:  // BC7_TYPELESS
-      return true;
-    default:
-      return false;
-  }
-}
 
 struct LoadedTexture {
   uint32_t width = 0;
@@ -71,12 +42,6 @@ struct TextureRule {
   uint32_t shaderRegister = 0;
   uint32_t registerSpace = 0;
   uint64_t psHash = 0;
-  uint32_t format = 0;
-  uint32_t width = 0;
-  uint32_t height = 0;
-  uint32_t mips = 0;
-  uint32_t arraySize = 0;
-  bool cube = false;
   std::filesystem::path path;
   uint64_t stamp = 0;
   LoadedTexture loaded;
@@ -230,18 +195,8 @@ std::atomic<uint64_t> g_diagProbes{0};
 std::atomic<uint64_t> g_diagProbeMisses{0};
 std::atomic<uint64_t> g_diagHides{0};
 std::atomic<uint64_t> g_diagHideReverified{0};
-std::atomic<uint64_t> g_diagTextureRewrites{0};
-std::atomic<uint64_t> g_diagTextureUnknown{0};
-std::atomic<uint64_t> g_diagTextureWrites{0};
-std::atomic<uint64_t> g_diagTextureCopies{0};
-std::atomic<uint64_t> g_diagTextureViews{0};
 std::atomic<uint64_t> g_diagSubmitCount{0};
 std::atomic<uint64_t> g_diagSubmitWaitUs{0};
-std::atomic<uint64_t> g_diagTiledWriteUs{0};
-std::atomic<uint64_t> g_diagPrefetchAttempts{0};
-std::atomic<uint64_t> g_diagPrefetchHits{0};
-std::atomic<uint64_t> g_diagPrefetchMisses{0};
-std::atomic<uint64_t> g_diagPrefetchFailures{0};
 // A bind token that matches a package but cannot be substituted safely (see VertexBindOffsetOk).
 // Counted because the result would otherwise be an invisible garbage draw: nothing else in the
 // pipeline notices that the pair was rejected.
@@ -424,6 +379,41 @@ bool ParseDds(const std::vector<uint8_t>& data, DdsInfo& info, std::string& erro
   return true;
 }
 
+template <class T>
+struct ComPtr {
+  T* value = nullptr;
+  ~ComPtr() {
+    if (value != nullptr) value->Release();
+  }
+  T* operator->() const { return value; }
+  T* Detach() {
+    T* result = value;
+    value = nullptr;
+    return result;
+  }
+};
+
+// Serialize DDS uploads and reuse staging after the fence completes.
+class UploadSession {
+ public:
+  explicit UploadSession(std::string& error);
+  ~UploadSession();
+  UploadSession(const UploadSession&) = delete;
+  UploadSession& operator=(const UploadSession&) = delete;
+
+  bool ok() const { return list_ != nullptr; }
+  ID3D12GraphicsCommandList* list() const { return list_; }
+  // Grow-only UPLOAD-heap buffer. Safe to reuse: the previous submission completed before the lock
+  // was released, so nothing is still reading it.
+  ID3D12Resource* Staging(uint64_t bytes, std::string& error);
+  bool Submit(const char* what, std::string& error);
+
+ private:
+  std::unique_lock<std::mutex> lock_;
+  ID3D12GraphicsCommandList* list_ = nullptr;
+  bool submitted_ = false;
+};
+
 HRESULT CreateBuffer(ID3D12Device* device, D3D12_HEAP_TYPE heapType, uint64_t size,
                      D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& out) {
   D3D12_HEAP_PROPERTIES heap{heapType, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
@@ -451,16 +441,6 @@ void Transition(ID3D12GraphicsCommandList* list, ID3D12Resource* resource,
   barrier.Transition.StateAfter = after;
   list->ResourceBarrier(1, &barrier);
 }
-
-// --- upload executor -------------------------------------------------------
-//
-// Every upload/copy/readback the plugin performs (DDS upload, in-place texture copy, mip-chain
-// write, mip readback) goes through one command allocator, one command list, one fence and one
-// event, and reuses one grow-only upload buffer.
-//
-// Creating those objects per operation was the plugin's dominant frame cost: a texture the engine
-// had just streamed cost a D3D12 allocation plus five kernel objects, on the replay thread, in the
-// middle of a frame. They are all re-usable; only the reset is per operation.
 
 namespace {
 
@@ -593,10 +573,7 @@ bool EnsureUploadQueue(ID3D12Device* device, std::string& error) {
 }
 
 UploadSession::UploadSession(std::string& error) : lock_(g_uploadExecutor.mutex) {
-  // Every copy recorded through this session is the plugin's own upload, not an engine upload. The
-  // engine copy hook would otherwise inspect each of them: a mip-chain write records slices*mips
-  // copies and each inspection costs an O(asset inventory) lookup plus, for a swizzled source, a
-  // snapshot copy. That made a level load cost ~750ms of replay-thread time.
+  // Exclude plugin DDS transfers from the engine upload history used by F12.
   SetTextureCopySuppressed(true);
   auto* device = reinterpret_cast<ID3D12Device*>(D3D12Device());
   if (device == nullptr) {
@@ -828,15 +805,9 @@ bool ParseModIni(const std::filesystem::path& ini, std::unique_ptr<ModSlot>& out
     texture->path = Resolve(ini.parent_path(), filename);
     uint32_t space = 0;
     texture->shaderRegister = ParseRegister(ReadIni(ini, section.c_str(), "ps"), space);
-    texture->registerSpace = space;
+    const auto explicitSpace = ReadIni(ini, section.c_str(), "space");
+    texture->registerSpace = explicitSpace.empty() ? space : static_cast<uint32_t>(ParseNumber64(explicitSpace));
     texture->psHash = ParseNumber64(ReadIni(ini, section.c_str(), "ps_hash"));
-    texture->format = static_cast<uint32_t>(ParseNumber64(ReadIni(ini, section.c_str(), "format")));
-    texture->width = static_cast<uint32_t>(ParseNumber64(ReadIni(ini, section.c_str(), "width")));
-    texture->height = static_cast<uint32_t>(ParseNumber64(ReadIni(ini, section.c_str(), "height")));
-    texture->mips = static_cast<uint32_t>(ParseNumber64(ReadIni(ini, section.c_str(), "mips")));
-    texture->arraySize =
-        static_cast<uint32_t>(ParseNumber64(ReadIni(ini, section.c_str(), "array")));
-    texture->cube = ReadIni(ini, section.c_str(), "cube") == "1";
     texture->stamp = FileStamp(texture->path);
     slot->textures.push_back(std::move(texture));
   }
@@ -876,10 +847,6 @@ uint64_t HashSourcePair(const ModSlot& slot, uintptr_t vb, uintptr_t ib, uint64_
   return vbHash ^ ibHash;
 }
 
-// Drops the per-engine-resource texture bookkeeping (defined with the texture state below). Called
-// when a reload replaces the engine's resources; the mesh buffers and uploaded replacements survive.
-void InvalidateTextureState();
-
 void AdoptSourcePair(ModSlot& slot, uintptr_t vb, uintptr_t ib) {
   auto previous = slot.sources.load(std::memory_order_acquire);
   auto next = std::make_shared<SourceSet>();
@@ -899,20 +866,6 @@ void AdoptSourcePair(ModSlot& slot, uintptr_t vb, uintptr_t ib) {
   } else {
     _MESSAGE("%s: mod source re-adopted: %s | vb=0x%llX ib=0x%llX", kPluginName, slot.key.c_str(),
              static_cast<unsigned long long>(vb), static_cast<unsigned long long>(ib));
-    // A re-adoption means the game reloaded this mesh's resources, so the per-resource texture
-    // bookkeeping still points at the engine's old resources and has to be dropped. It does *not*
-    // mean the package has to be re-parsed: a full rescan rebuilt every mesh buffer and view and
-    // reused no uploaded texture, and during one glamour round trip the engine replaced the views
-    // often enough to run thirteen of them in eighty seconds. Only the texture state is stale.
-    InvalidateTextureState();
-    static std::atomic<uint64_t> reloadLogTick{0};
-    const uint64_t now = GetTickCount64();
-    uint64_t previous = reloadLogTick.load(std::memory_order_relaxed);
-    if (now - previous >= 2000 && reloadLogTick.compare_exchange_strong(previous, now)) {
-      _MESSAGE("%s: resource reload - stale texture state dropped (mesh buffers and uploaded "
-               "replacements are kept, no rescan)",
-               kPluginName);
-    }
   }
 }
 
@@ -1055,19 +1008,6 @@ void ProcessHideProbes() {
 
 // --- texture state ---------------------------------------------------------
 
-// One entry per engine texture the mod wrote into in place. The engine streams these textures and
-// overwrites the pixels after the fact, so the number of engine writes is tracked and the copy is
-// repeated when it changed.
-// Array slices handled at once: the weapon's largest texture arrays are 9 and 12 slices.
-
-
-
-std::mutex g_textureMutex;
-std::unordered_map<uintptr_t, CopiedTexture> g_copiedTextures;
-std::atomic<uint32_t> g_copiedTextureCount{0};
-// Textures the mod uploaded itself: they are the source of its own copies, so they must never be
-// counted as an engine write (every copy would immediately mark itself stale).
-std::unordered_set<uintptr_t> g_replacementTextures;
 // Uploaded replacements keyed by file path, so a rescan (reload detection) reuses the resource
 // instead of leaking one upload per reload.
 struct UploadedTexture {
@@ -1076,93 +1016,8 @@ struct UploadedTexture {
   LoadedTexture loaded{};
 };
 std::unordered_map<std::string, UploadedTexture> g_uploadedTextures;
-// Original texture resource -> the view the mod binds in its place, used by the SRV-creation hook.
-std::unordered_map<uintptr_t, TextureOverrideArm> g_textureTargets;
-// Descriptors the mod wrote an override into (the per-draw SRV override, the last resort for a slot
-// whose shape cannot be written in place).
-std::unordered_map<uintptr_t, TextureOverrideArm> g_overriddenDescriptors;
-std::atomic<uint32_t> g_overriddenCount{0};
-std::atomic<uintptr_t> g_overriddenLow{0};
-std::atomic<uintptr_t> g_overriddenHigh{0};
-
-std::mutex g_tiledMutex;
-std::unordered_map<uintptr_t, TiledTarget> g_tiledTargets;  // key: the engine's original resource
-std::atomic<uint32_t> g_tiledTargetCount{0};
-std::atomic<uint32_t> g_tiledGeneration{1};
-std::atomic<uint64_t> g_diagTiledWrites{0};
-std::atomic<uint64_t> g_diagTiledDirty{0};
-std::atomic<uint64_t> g_diagTiledFailures{0};
-
-// The state a resource reload really invalidates: everything keyed by one of the engine's resources.
-// The uploaded replacements, the mip-chain cache and our own mesh buffers are keyed by our data and
-// stay valid, so they are deliberately not touched here.
-void InvalidateTextureState() {
-  {
-    std::lock_guard lock(g_textureMutex);
-    g_copiedTextures.clear();
-    g_copiedTextureCount.store(0, std::memory_order_release);
-    g_replacementTextures.clear();
-    g_textureTargets.clear();
-    g_overriddenDescriptors.clear();
-    g_overriddenCount.store(0, std::memory_order_release);
-    g_overriddenLow.store(0, std::memory_order_relaxed);
-    g_overriddenHigh.store(0, std::memory_order_relaxed);
-  }
-  {
-    std::lock_guard lock(g_tiledMutex);
-    // Not a clear(): the replay thread holds TiledTarget* across a GPU submission, and clearing the
-    // map underneath it was a use-after-free. Bumping the generation makes the entry reset on the
-    // next replay-thread visit instead, and keeps the bookkeeping that survives a reload.
-    g_tiledGeneration.fetch_add(1, std::memory_order_release);
-  }
-}
-
-
-// Called from the engine's CopyTiles hook for every tile upload; the engine streams constantly, so
-// this has to be free until a resource of ours is involved.
-void ObserveTiledUpload(uintptr_t resource, uint32_t subresource) {
-  if (resource == 0) return;
-  if (g_tiledTargetCount.load(std::memory_order_relaxed) == 0) return;
-  bool tracked = false;
-  {
-    std::lock_guard lock(g_tiledMutex);
-    const auto found = g_tiledTargets.find(resource);
-    if (found != g_tiledTargets.end()) {
-      found->second.dirty.store(true, std::memory_order_relaxed);
-      // Bit 31 means "a whole-resource copy": every mip is fresh, not just the named one.
-      if (subresource >= 32) {
-        found->second.dirtyMips |= 0x80000000u;
-      } else {
-        found->second.dirtyMips |= (1u << subresource);
-      }
-      tracked = true;
-    }
-  }
-  if (tracked) g_diagTiledDirty.fetch_add(1, std::memory_order_relaxed);
-}
-
-// The engine writes textures in two forms: a texture-to-texture copy and a placed-footprint copy
-// from a buffer. Both are engine writes, so both stale a copy the mod made and both invalidate the
-// tiles it wrote.
-
-void ObserveTextureUpload(uintptr_t destination, uintptr_t source, uint32_t subresource) {
-  if (destination == 0) return;
-  ObserveTiledUpload(destination, subresource);
-  // The engine streams constantly, so stay free until one of our resources is involved.
-  if (g_copiedTextureCount.load(std::memory_order_relaxed) == 0) return;
-  std::lock_guard lock(g_textureMutex);
-  if (source != 0 && g_replacementTextures.count(source) != 0) return;  // the mod's own copy
-  const auto found = g_copiedTextures.find(destination);
-  if (found == g_copiedTextures.end()) return;  // nothing of ours in that resource
-  ++found->second.uploads;
-}
-
-// --- scanning / building ----------------------------------------------------
 
 void ScanMods() {
-  // Parses the ini files and rebuilds every package, so it is a hotkey (F9) action: a resource
-  // reload only invalidates the per-resource texture state (see AdoptSourcePair).
-  InvalidateTextureState();
   const std::filesystem::path root = PluginDirectory().parent_path() / kModsDirectory;
   std::vector<std::unique_ptr<ModSlot>> parsed;
   if (IsModsRoot(root)) {
@@ -1262,39 +1117,6 @@ void VerifyPending() {
   }
 }
 
-// Worker thread: read the replacement's mip chain back now, so the frame that first draws it does
-// not pay for the readback. Lazy, that readback landed on the replay thread and cost 717ms + 337ms
-// of replay-thread time in the two five-second windows where a level's textures were first used.
-// Opt-in through TexturePrefetch because the first version of this crashed the worker in
-// ReadMipsInto's row fill; ReadMipsInto now sizes each readback slot by RowPitch*rows so that
-// overrun cannot happen, but the default stays on the path that is known to work.
-void PrimeMipChainForTexture(uintptr_t resource, const LoadedTexture& loaded) {
-  if (!g_config.texturePrefetch || resource == 0 || loaded.mips == 0) return;
-  g_diagPrefetchAttempts.fetch_add(1, std::memory_order_relaxed);
-  const uint64_t started = NowMicros();
-  std::string error;
-  if (!PrimeMipChain(resource, loaded.mips, std::max<uint32_t>(1, loaded.arraySize), error)) {
-    g_diagPrefetchFailures.fetch_add(1, std::memory_order_relaxed);
-    static std::atomic<uint64_t> prefetchFailures{0};
-    if (prefetchFailures.fetch_add(1, std::memory_order_relaxed) < 8) {
-      _MESSAGE("%s: texture mip prefetch failed for 0x%llX: %s", kPluginName,
-               static_cast<unsigned long long>(resource), error.c_str());
-    }
-    return;
-  }
-  const uint64_t elapsed = NowMicros() - started;
-  // A real readback costs hundreds of microseconds; a cache hit is a couple. Counting them apart is
-  // what tells "the prefetch ran" from "the replay thread had already read this chain lazily".
-  if (elapsed < 50) {
-    g_diagPrefetchHits.fetch_add(1, std::memory_order_relaxed);
-  } else {
-    g_diagPrefetchMisses.fetch_add(1, std::memory_order_relaxed);
-    _MESSAGE("%s: texture mip prefetched 0x%llX (%u mips, %u slices) in %llu us", kPluginName,
-             static_cast<unsigned long long>(resource), loaded.mips,
-             std::max<uint32_t>(1, loaded.arraySize), static_cast<unsigned long long>(elapsed));
-  }
-}
-
 void BuildPending() {
   const auto snapshot = GetSnapshot();
   if (D3D12Device() == 0 || !MeshBufferUploadReady()) return;
@@ -1335,6 +1157,7 @@ void BuildPending() {
              slot->key.c_str(), stride, index32 ? 1 : 0, slot->indexCount.load());
   }
 
+  if (!g_config.applyTextures || !g_config.textureTableRouting) return;
   for (ModSlot* slot : *snapshot) {
     if (!slot->enabled) continue;
     for (const auto& texture : slot->textures) {
@@ -1346,32 +1169,14 @@ void BuildPending() {
       uintptr_t resource = 0;
       LoadedTexture loaded;
       std::string error;
-      // Reuse an already uploaded replacement for the same file + stamp. A resource reload rescans
-      // the mods (that is what the reload hotkey does), and re-uploading every texture on each rescan
-      // would leak a resource per texture per reload - the old slots are retired, never freed.
+      // Worker-owned cache: unchanged DDS files survive F9.
       const std::string cacheKey = texture->path.string();
-      bool reused = false;
-      {
-        std::lock_guard lock(g_textureMutex);
-        const auto found = g_uploadedTextures.find(cacheKey);
-        if (found != g_uploadedTextures.end() && found->second.stamp == texture->stamp) {
-          resource = found->second.resource;
-          loaded = found->second.loaded;
-          reused = true;
-        }
-      }
+      const auto found = g_uploadedTextures.find(cacheKey);
+      const bool reused = found != g_uploadedTextures.end() && found->second.stamp == texture->stamp;
       if (reused) {
-        texture->loaded = loaded;
-        texture->resource.store(resource, std::memory_order_release);
-        texture->ready.store(true, std::memory_order_release);
-        {
-          std::lock_guard lock(g_textureMutex);
-          g_replacementTextures.insert(resource);
-        }
-        PrimeMipChainForTexture(resource, loaded);
-        continue;
-      }
-      if (!UploadDds(texture->path, &resource, &loaded, error)) {
+        resource = found->second.resource;
+        loaded = found->second.loaded;
+      } else if (!UploadDds(texture->path, &resource, &loaded, error)) {
         texture->failedStamp.store(texture->stamp, std::memory_order_release);
         _MESSAGE("%s: texture upload failed %s: %s", kPluginName,
                  texture->path.filename().string().c_str(), error.c_str());
@@ -1380,12 +1185,8 @@ void BuildPending() {
       texture->loaded = loaded;
       texture->resource.store(resource, std::memory_order_release);
       texture->ready.store(true, std::memory_order_release);
-      {
-        std::lock_guard lock(g_textureMutex);
-        g_replacementTextures.insert(resource);
-        g_uploadedTextures[cacheKey] = UploadedTexture{texture->stamp, resource, loaded};
-      }
-      PrimeMipChainForTexture(resource, loaded);
+      if (reused) continue;
+      g_uploadedTextures[cacheKey] = UploadedTexture{texture->stamp, resource, loaded};
       _MESSAGE("%s: texture ready %s | ps=t%u space=%u %ux%u fmt %u mips %u array %u", kPluginName,
                texture->path.filename().string().c_str(), texture->shaderRegister,
                texture->registerSpace, loaded.width, loaded.height, loaded.format, loaded.mips,
@@ -1403,24 +1204,9 @@ bool MatchesDraw(const ModSlot& slot, const DrawSample& sample, uint32_t count, 
   return true;
 }
 
-// The index range is the only thing a draw token still has to change: the bind itself was already
-// replaced with our own view (see ApplyModVertexBinding), so the engine binds and draws the
-// replacement geometry itself.
-// Registered as the SRV substitution callback; defined below.
-bool SubstituteModTexture(uintptr_t resource, D3D12_SHADER_RESOURCE_VIEW_DESC& desc,
-                          uintptr_t& replacement);
-
 void InitializeModLoader() {
   if (g_initialized) return;
   g_initialized = true;
-  // The engine's own writes tell us when an in-place copy went stale (see CopiedTexture).
-  SetTextureUploadObserver(&ObserveTextureUpload);
-  // Building the engine's SRVs for the replacement keeps them stable for every frame.
-  SetSrvSubstitutionCallback(&SubstituteModTexture);
-  // Re-pointing the engine's copied descriptors is opt-in: writing into its descriptor heaps from
-  // that hook crashed the game.
-  // Tile uploads invalidate whatever the mod wrote into a streamed texture.
-  SetTiledUploadObserver(&ObserveTiledUpload);
   ScanMods();
 }
 
@@ -1436,7 +1222,8 @@ void PollMods(bool force) {
   const uint64_t now = GetTickCount64();
   if (now - g_lastDiagLog < 5000) return;
   g_lastDiagLog = now;
-  _MESSAGE("%s: mod diag: drawApplied=%llu drawMissed=%llu hideUnverified=%llu adopt=%llu probe=%llu probeMiss=%llu hide=%llu hideVerify=%llu texRewrite=%llu texUnknown=%llu tileWrite=%llu tileDirty=%llu tileFail=%llu texPathWrite=%llu texPathCopy=%llu texPathView=%llu gpuSubmit=%llu gpuWaitUs=%llu texWriteUs=%llu prefetch=%llu/%llu/%llu/%llu bindGuard=%llu nativeMiss=%llu wrongBind=%llu foreignView=%llu upDrop=%llu upPass=%llu",
+  if (g_config.textureTableRouting) LogTableRouting();
+  _MESSAGE("%s: mod diag: drawApplied=%llu drawMissed=%llu hideUnverified=%llu adopt=%llu probe=%llu probeMiss=%llu hide=%llu hideVerify=%llu gpuSubmit=%llu gpuWaitUs=%llu bindGuard=%llu nativeMiss=%llu wrongBind=%llu foreignView=%llu",
            kPluginName, static_cast<unsigned long long>(g_diagDrawApplied.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagDrawMissed.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagHideUnverified.load(std::memory_order_relaxed)),
@@ -1445,27 +1232,12 @@ void PollMods(bool force) {
            static_cast<unsigned long long>(g_diagProbeMisses.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagHides.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagHideReverified.load(std::memory_order_relaxed)),
-           static_cast<unsigned long long>(g_diagTextureRewrites.load(std::memory_order_relaxed)),
-           static_cast<unsigned long long>(g_diagTextureUnknown.load(std::memory_order_relaxed)),
-           static_cast<unsigned long long>(g_diagTiledWrites.load(std::memory_order_relaxed)),
-           static_cast<unsigned long long>(g_diagTiledDirty.load(std::memory_order_relaxed)),
-           static_cast<unsigned long long>(g_diagTiledFailures.load(std::memory_order_relaxed)),
-           static_cast<unsigned long long>(g_diagTextureWrites.load(std::memory_order_relaxed)),
-           static_cast<unsigned long long>(g_diagTextureCopies.load(std::memory_order_relaxed)),
-           static_cast<unsigned long long>(g_diagTextureViews.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagSubmitCount.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagSubmitWaitUs.load(std::memory_order_relaxed)),
-           static_cast<unsigned long long>(g_diagTiledWriteUs.load(std::memory_order_relaxed)),
-           static_cast<unsigned long long>(g_diagPrefetchAttempts.load(std::memory_order_relaxed)),
-           static_cast<unsigned long long>(g_diagPrefetchHits.load(std::memory_order_relaxed)),
-           static_cast<unsigned long long>(g_diagPrefetchMisses.load(std::memory_order_relaxed)),
-           static_cast<unsigned long long>(g_diagPrefetchFailures.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagBindGuards.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagNativeViewMissing.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagWrongBoundDraw.load(std::memory_order_relaxed)),
-           static_cast<unsigned long long>(g_diagForeignView.load(std::memory_order_relaxed)),
-           static_cast<unsigned long long>(g_diagUploadsDropped.load(std::memory_order_relaxed)),
-           static_cast<unsigned long long>(g_diagUploadsPassed.load(std::memory_order_relaxed)));
+           static_cast<unsigned long long>(g_diagForeignView.load(std::memory_order_relaxed)));
 }
 
 void LogMods() {
@@ -1759,11 +1531,19 @@ bool SkipModDraws(const DrawSample& sample, uint32_t count, uint32_t start, uint
 
 void ArmTextureOverrides(const DrawSample& sample, uint32_t count, uint32_t start) {
   g_armedCount = 0;
-  if (!g_config.applyTextures) return;
+  if (!g_config.applyTextures || !g_config.textureTableRouting ||
+      !BenchTextures(g_benchMode.load(std::memory_order_relaxed))) return;
   const auto snapshot = GetSnapshot();
   if (snapshot->empty() || !sample.ok) return;
   for (ModSlot* slot : *snapshot) {
     if (!MatchesDraw(*slot, sample, count, start)) continue;
+    if (!slot->enabled || slot->textures.empty() || !sample.vb0 || !sample.ib) continue;
+    const bool own = sample.vb0 == slot->vbView.view.load(std::memory_order_acquire) &&
+                     sample.ib == slot->ibView.view.load(std::memory_order_acquire);
+    if (!own) {
+      const auto sources = slot->sources.load(std::memory_order_acquire);
+      if (!sources || !sources->Contains(sample.vb0, sample.ib)) continue;
+    }
     for (const auto& texture : slot->textures) {
       if (g_armedCount >= kMaxArmedOverrides) return;
       if (!texture->ready.load(std::memory_order_acquire)) continue;
@@ -1771,41 +1551,22 @@ void ArmTextureOverrides(const DrawSample& sample, uint32_t count, uint32_t star
       if (resource == 0) continue;
       TextureOverrideArm& arm = g_armed[g_armedCount++];
       arm = TextureOverrideArm{};
-      // A texture exported from a different pass of the same mesh carries that pass's PSO hash, so
-      // demanding it at draw time drops the slot (measured on the sheath: its albedo never applied).
-      // The draw itself already matched this package, so a hash that cannot match is relaxed to
-      // "any PSO" instead of losing the texture.
-      const uint64_t textureHash = texture->psHash != 0 ? texture->psHash : slot->psHash;
-      if (slot->psHash != 0 && textureHash != slot->psHash) {
-        static std::atomic<uint64_t> relaxedLog{0};
-        if (relaxedLog.fetch_add(1, std::memory_order_relaxed) < 8) {
-          _MESSAGE("%s: texture ps_hash differs from the package (ps=t%u 0x%llX vs 0x%llX) - applying it on this draw anyway",
-                   kPluginName, texture->shaderRegister,
-                   static_cast<unsigned long long>(textureHash),
-                   static_cast<unsigned long long>(slot->psHash));
-        }
-        arm.psHash = 0;
-      } else {
-        arm.psHash = textureHash;
-      }
+      arm.packagePsHash = slot->psHash;
+      arm.packageId = reinterpret_cast<uintptr_t>(slot);
+      arm.psHash = texture->psHash != 0 ? texture->psHash : slot->psHash;
       arm.shaderRegister = texture->shaderRegister;
       arm.registerSpace = texture->registerSpace;
       arm.resource = resource;
       arm.replaceFormat = texture->loaded.format;
-      arm.replaceWidth = texture->loaded.width;
-      arm.replaceHeight = texture->loaded.height;
       arm.replaceMips = texture->loaded.mips;
       arm.replaceArraySize = texture->loaded.arraySize;
       arm.replaceCube = texture->loaded.cube;
-      arm.originalFormat = texture->format;
-      arm.originalWidth = texture->width;
-      arm.originalHeight = texture->height;
-      arm.originalMips = texture->mips;
-      arm.originalArraySize = texture->arraySize;
-      arm.hasOriginal = texture->width != 0 || texture->height != 0;
     }
   }
 }
+
+void DisarmTextureOverrides() { g_armedCount = 0; }
+bool HasArmedTextures() { return g_armedCount != 0; }
 
 uint32_t ArmedTextureOverrides(TextureOverrideArm* arms, uint32_t capacity) {
   if (arms == nullptr || capacity == 0 || g_armedCount == 0) return 0;

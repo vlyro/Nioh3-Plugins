@@ -44,7 +44,6 @@ std::atomic<uint32_t> g_sourceLogCount{0};
 std::atomic<uint32_t> g_probeLogCount{0};
 std::atomic<uint32_t> g_sourceRejectCount{0};
 std::map<std::pair<uintptr_t, uint32_t>, ID3D12Resource*> g_sources;
-TextureUploadObserver g_uploadObserver = nullptr;
 
 // Diagnostics. The last export showed mip 0 of a 2048x2048 BC7 texture with 39 of its 64 tiles
 // reading back as pure zeros while mips 1-9 were byte exact, and moving the camera close did not
@@ -217,17 +216,9 @@ void LogUpload(uintptr_t destination, uint32_t subresource, uint32_t x, uint32_t
 
 }  // namespace
 
-void SetTextureUploadObserver(TextureUploadObserver observer) {
-  g_uploadObserver = observer;
-}
-
 void CaptureTextureResourceCopy(uintptr_t destination, ID3D12Resource* source,
                                 const TextureInfo& info) {
   if (source == nullptr || info.mips == 0 || info.arraySize == 0) return;
-  if (g_uploadObserver != nullptr) {
-    // A whole-resource copy: every subresource is fresh.
-    g_uploadObserver(destination, reinterpret_cast<uintptr_t>(source), UINT32_MAX);
-  }
   for (uint32_t subresource = 0; subresource < info.mips * info.arraySize; ++subresource) {
     RecordSource(destination, subresource, source, info);
   }
@@ -236,11 +227,6 @@ void CaptureTextureResourceCopy(uintptr_t destination, ID3D12Resource* source,
 void CaptureTextureUpload(uintptr_t destination, uint32_t subresource, uint32_t x, uint32_t y,
                           const D3D12_TEXTURE_COPY_LOCATION& source, const TextureInfo& info) {
   const bool diagnostic = IsDiagnostic(destination);
-  if (g_uploadObserver != nullptr) {
-    g_uploadObserver(destination,
-                     source.pResource != nullptr ? reinterpret_cast<uintptr_t>(source.pResource) : 0,
-                     subresource);
-  }
   g_statUploadCalls.fetch_add(1, std::memory_order_relaxed);
   const uint32_t probe = g_probeLogCount.fetch_add(1, std::memory_order_relaxed);
   if (probe < 32 || diagnostic) {

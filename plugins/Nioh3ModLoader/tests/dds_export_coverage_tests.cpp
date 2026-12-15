@@ -33,6 +33,12 @@ void RunDdsExportCoverageTests() {
   CheckCoverage(coverage.issues == 0 && !failed, "zero tiles alone are not an export failure");
   CheckCoverage(resource == 0x1000 && zeroTiles == 1 && total == 8,
                 "a later complete texture cannot erase the factual zero-tile report");
+  coverage.Fail();
+  coverage.Add(0x3000, withZeroTiles);
+  coverage.Add(0x4000, complete);
+  coverage.OverlayReport(resource, zeroTiles, total, failed);
+  CheckCoverage(coverage.issues == 1 && coverage.unverified == 2 && failed && total == 0,
+                "a batch retains earlier failures and counts unverified textures separately");
 
   DdsExportCoverage laterZeroTiles;
   laterZeroTiles.Add(0x1000, complete);

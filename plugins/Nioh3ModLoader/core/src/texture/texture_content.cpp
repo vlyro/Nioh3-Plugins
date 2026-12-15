@@ -654,78 +654,6 @@ void PatchReservedResource(void* device) {
   }
 }
 
-// ID3D12CommandQueue::UpdateTileMappings. Reserved resources only receive pixels through tiles
-// that have been mapped into a heap, so this is the other half of the residency question: a tile
-// that was never mapped cannot be read back no matter how the copy is done.
-constexpr uintptr_t kVtableCreateCommandQueue = 0x40;
-constexpr uintptr_t kVtableQueueUpdateTileMappings = 0x40;
-
-using FnCreateCommandQueue = long (*)(void* self, const void* desc, const Guid* iid, void** out);
-using FnUpdateTileMappings = void (*)(void* self, void* resource, uint32_t regions,
-                                      const void* startCoords, const void* regionSizes, void* heap,
-                                      uint32_t ranges, const void* rangeFlags,
-                                      const void* heapStartOffsets, const void* rangeTileCounts,
-                                      uint32_t flags);
-
-FnCreateCommandQueue g_origCreateCommandQueue = nullptr;
-FnUpdateTileMappings g_origUpdateTileMappings = nullptr;
-
-void HookUpdateTileMappings(void* self, void* resource, uint32_t regions, const void* startCoords,
-                            const void* regionSizes, void* heap, uint32_t ranges,
-                            const void* rangeFlags, const void* heapStartOffsets,
-                            const void* rangeTileCounts, uint32_t flags) {
-  const FnUpdateTileMappings original = g_origUpdateTileMappings;
-  if (original == nullptr) return;
-  try {
-    if (resource != nullptr && regions != 0 && regionSizes != nullptr) {
-      const auto* sizes = static_cast<const D3D12_TILE_REGION_SIZE*>(regionSizes);
-      const auto* coords = static_cast<const D3D12_TILED_RESOURCE_COORDINATE*>(startCoords);
-      for (uint32_t index = 0; index < regions; ++index) {
-        const uint32_t width = sizes[index].UseBox != 0 ? sizes[index].Width : sizes[index].NumTiles;
-        const uint32_t height = sizes[index].UseBox != 0 ? sizes[index].Height : 1;
-        const uint32_t subresource = coords != nullptr ? coords[index].Subresource : 0;
-        const uint32_t x = coords != nullptr ? coords[index].X : 0;
-        const uint32_t y = coords != nullptr ? coords[index].Y : 0;
-        RecordTiledResourceMapping(reinterpret_cast<uintptr_t>(resource), subresource, x, y, width,
-                                   height, heap != nullptr);
-      }
-    }
-  } catch (...) {
-  }
-  original(self, resource, regions, startCoords, regionSizes, heap, ranges, rangeFlags,
-           heapStartOffsets, rangeTileCounts, flags);
-}
-
-void PatchCommandQueue(void* queue) {
-  if (queue == nullptr || g_origUpdateTileMappings != nullptr) return;
-  void** vtable = nullptr;
-  std::memcpy(&vtable, queue, sizeof(vtable));
-  if (vtable == nullptr) return;
-  const ModuleRange d3d12 = FindD3D12Range();
-  void* target = vtable[kVtableQueueUpdateTileMappings / sizeof(void*)];
-  const uintptr_t value = reinterpret_cast<uintptr_t>(target);
-  if (target == nullptr || d3d12.start == 0 || value < d3d12.start || value >= d3d12.end) return;
-  DWORD previous = 0;
-  if (VirtualProtect(&vtable[kVtableQueueUpdateTileMappings / sizeof(void*)], sizeof(void*),
-                     PAGE_READWRITE, &previous) == 0) {
-    return;
-  }
-  g_origUpdateTileMappings = reinterpret_cast<FnUpdateTileMappings>(target);
-  vtable[kVtableQueueUpdateTileMappings / sizeof(void*)] =
-      reinterpret_cast<void*>(&HookUpdateTileMappings);
-  VirtualProtect(&vtable[kVtableQueueUpdateTileMappings / sizeof(void*)], sizeof(void*), previous,
-                 &previous);
-  _MESSAGE("%s: texture content - UpdateTileMappings hooked on queue at %p", kPluginName, target);
-}
-
-long HookCreateCommandQueue(void* self, const void* desc, const Guid* iid, void** out) {
-  const FnCreateCommandQueue original = g_origCreateCommandQueue;
-  if (original == nullptr) return -1;
-  const long result = original(self, desc, iid, out);
-  if (result >= 0 && out != nullptr && *out != nullptr) PatchCommandQueue(*out);
-  return result;
-}
-
 void PatchCommandListCreation(void* device) {
   if (device == nullptr || g_origCreateCommandList != nullptr) return;
   void** vtable = nullptr;
@@ -746,24 +674,6 @@ void PatchCommandListCreation(void* device) {
   VirtualProtect(&vtable[kVtableCreateCommandList / sizeof(void*)], sizeof(void*), previous,
                  &previous);
   _MESSAGE("%s: texture content - CreateCommandList hooked on device at %p", kPluginName, target);
-
-  if (g_origCreateCommandQueue == nullptr) {
-    void* queueTarget = vtable[kVtableCreateCommandQueue / sizeof(void*)];
-    const uintptr_t queueValue = reinterpret_cast<uintptr_t>(queueTarget);
-    if (queueTarget != nullptr && queueValue >= d3d12.start && queueValue < d3d12.end) {
-      DWORD old = 0;
-      if (VirtualProtect(&vtable[kVtableCreateCommandQueue / sizeof(void*)], sizeof(void*),
-                         PAGE_READWRITE, &old) != 0) {
-        g_origCreateCommandQueue = reinterpret_cast<FnCreateCommandQueue>(queueTarget);
-        vtable[kVtableCreateCommandQueue / sizeof(void*)] =
-            reinterpret_cast<void*>(&HookCreateCommandQueue);
-        VirtualProtect(&vtable[kVtableCreateCommandQueue / sizeof(void*)], sizeof(void*), old,
-                       &old);
-        _MESSAGE("%s: texture content - CreateCommandQueue hooked on device at %p", kPluginName,
-                 queueTarget);
-      }
-    }
-  }
 }
 
 constexpr uintptr_t kVtableGetDescriptorHandleIncrementSize = 0x78;

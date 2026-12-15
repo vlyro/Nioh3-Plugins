@@ -46,6 +46,12 @@ endif()
 
 target_compile_features(${PROJECT_NAME} PUBLIC cxx_std_23)
 
+add_executable(${PROJECT_NAME}ArchiveCheck EXCLUDE_FROM_ALL
+    tests/texture_archive_check.cpp src/texture_archive.cpp src/dds_export.cpp)
+target_include_directories(${PROJECT_NAME}ArchiveCheck PRIVATE include)
+target_compile_features(${PROJECT_NAME}ArchiveCheck PRIVATE cxx_std_23)
+target_link_libraries(${PROJECT_NAME}ArchiveCheck PRIVATE ZLIB::ZLIB)
+
 add_executable(${PROJECT_NAME}ConfigTests
     tests/tests_main.cpp
     tests/draw_selection_tests.cpp
@@ -65,4 +71,5 @@ target_link_libraries(${PROJECT_NAME}ConfigTests PRIVATE
 )
 if(MSVC)
     target_compile_options(${PROJECT_NAME}ConfigTests PRIVATE /EHsc)
+    target_compile_options(${PROJECT_NAME}ArchiveCheck PRIVATE /EHsc)
 endif()

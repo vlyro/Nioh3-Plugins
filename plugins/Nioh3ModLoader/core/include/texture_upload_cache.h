@@ -22,19 +22,6 @@ uintptr_t FindTextureUploadSource(uintptr_t destination, uint32_t subresource);
 uint32_t MergeTextureTiles(const D3D12_RESOURCE_DESC& desc, uint32_t format, bool cube,
                            const std::vector<uint8_t>& source, std::vector<uint8_t>& destination);
 
-// Diagnostics for the texture export problem: which upload path actually carries the data, and
-// whether the destination's tiles were ever mapped. Set the resource that is being exported;
-// every capture decision for it is then logged without the usual per-message rate limits.
-void SetDiagnosticTextureResource(uintptr_t resource);
-
-// Residency accounting: ID3D12CommandQueue::UpdateTileMappings tells us how many 64KB tiles of a
-// tiled (reserved) resource the engine has actually mapped. A tile that was never mapped cannot
-// hold pixels, so this separates "streamed out" from "read back wrong".
-void RecordTiledResourceMapping(uintptr_t resource, uint32_t subresource, uint32_t x, uint32_t y,
-                                uint32_t width, uint32_t height, bool map);
-uint32_t TiledResourceMappedTiles(uintptr_t resource);
-uint32_t TiledResourceMappedMip0Tiles(uintptr_t resource);
-
 // The engine creates its streaming textures as D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE (2),
 // not 64KB_STANDARD_SWIZZLE (3). Comparing against 3 alone silently disabled the whole upload
 // cache, the tile restore and the swizzled read path for every one of them.
@@ -55,11 +42,5 @@ void DrainTextureSnapshots();
 // 2048x2048 mip 0 from 39 missing 64KB tiles down to 14. Every readback therefore contributes its
 // non-empty tiles to a per-texture cache, and a later readback fills the tiles it is missing from
 // that cache. Repeated exports accumulate coverage until the texture is complete.
-uint32_t AccumulateTextureReadback(uintptr_t resource, const D3D12_RESOURCE_DESC& desc, uint32_t format,
-                                   bool cube, const std::vector<uint8_t>& pixels);
-uint32_t TextureCacheCoveredTiles(uintptr_t resource, const D3D12_RESOURCE_DESC& desc,
-                                  uint32_t format, bool cube);
-
-// One line per exported diagnostic texture: upload path counters, cached subresources and the
-// mapped tile count. Called from the readback so the numbers land next to the export log.
-void LogTextureUploadStats(uintptr_t resource);
+void AccumulateTextureReadback(uintptr_t resource, const D3D12_RESOURCE_DESC& desc, uint32_t format,
+                               bool cube, const std::vector<uint8_t>& pixels);

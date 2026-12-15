@@ -3,7 +3,7 @@
 > 本文件在 2026-12-02 23:40 被编码事故（PowerShell 用 ANSI 读写 UTF-8）破坏过一次，已重写为干净版本。
 > 旧版逐节细节见 git 历史（HEAD 是 2026-12-02 早上的版本）。
 
-## 0. 当前状态（2026-12-02 23:40，全部实机验证）
+## 0. 历史基线（2026-12-02 23:40）
 
 | 项目 | 状态 |
 |---|---|
@@ -15,6 +15,28 @@
 | 贴图导出 mip 0 | **可做到与原始逐字节一致**，前提见 §3 |
 | 贴图回载 | 新会话可解析（`resolved 1/1`） |
 | Blender 导入 | 已验证：`.fmt` 带 `element[N]`，直接导入 `selected.vb` 出模型 |
+
+## 2026-12-15：F12 可选归档补全
+
+当前 F12 由 GPU 绑定选择资源；在读回稳定后，若首层 mip0 有全零块，再查本地 `package`。单层索引以末尾 256 字节的 CRC32 筛选候选，不把校验和当作身份。校验 GT1G6600 布局、格式、尺寸和 mip 数，解压并按 1024 字节 × 64 行还原 BC 块。非分块 mip 必须全量相等且不能全部为零；分块 mip 只允许整个全零块有差异。可用候选的完整像素不一致则不补。数组支持范围见下文。不覆盖立方体、仅后续层或低级 mip 缺失、非标准布局。匹配是相对当前归档的内容验证，不是运行时资产 ID 证明；散装资源可能与归档不同。
+
+离线回放 6 次 F12 的 410 个 DDS，58 个符合检查条件且 mip0 有全零块，共补 317 块。独立使用 `g1t_tool_v3.py` 解析归档并比较 DX10 头之后的完整数据：58/58 一致，25 个不同资产。`0x6D9178EF` 的 mip0、mip1 同时全零，分别补 8 和 2 块；`0xC671A7F1` 的两份导出各补 30 块。此结果不代表其他 352 个文件已验证。
+
+构建 `Nioh3ModLoaderArchiveCheck` 后执行（输出目录必须不存在，置于输入目录外）：
+
+```text
+build/bin/Release/Nioh3ModLoaderArchiveCheck.exe <游戏>/package <历史导出目录> <新目录> | python -B plugins/Nioh3ModLoader/analysis/tools/verify_archive_replay.py <g1t_tool_v3.py所在目录> <游戏>/package <新目录> --log -
+```
+
+### 实机 Export_20261215_152539 与 BC5 三层数组
+
+10 个 draw，93 个 DDS，首版补全 38 个（28 个不同资产，共 655 块），通过 `verify_archive_replay.py <工具目录> <package> <导出目录> --log <运行日志>` 逐字节复核。唯一报告全零块但未补全的是 9/t4。归档 `0x1B1DEA2C` 有 9 mip，GPU 仅暴露前 3 mip，不能用 DDS 文件尾查找归档。新增专用索引以归档第 60 块（从 0 开始，层 0 的 mip2）筛选候选，逐块转换为 DDS 的层优先排列，要求三层 mip1、mip2 的全部 15 块一致，mip0 非零块不可冲突。离线补回 48 块，保留 DDS 头并独立核对三层的前 3 mip，4,128,768 字节全部一致。未使用日志时，原验证脚本的尾部查找不适用于这种截短数组。
+
+### 实机 Export_20261215_153416 与双层数组
+
+25 个 draw、251 个 DDS，首批 51 个匹配文件与归档逐字节一致（40 个资产，1,048 块）。另有 3 次读回在四次快照间变化，未写出。两份未验证数组在离线回放中分别补回 40 块（BC7 `0xAE24BA87`）和 6 块（BC5 `0x4D224EA7`）。当前数组规则：1024×1024、2 或 3 层、归档 5 或 9 mip、GPU 3 mip。用首层 mip2 索引，要求所有层 mip2 非空且一致，mip0、mip1 只允许整块全零差异。
+
+收尾移除了着色采样探针、layout=2 的额外 CopyTiles、驻留统计钩子和逐 mip 调试日志。保留原始 SRV 追踪、上传缓存、稳定性检查及标准布局的 CopyTiles 回退。批次按读写失败、未验证全零块的顺序提示。以下第 1 至 9 节保留早期实验结果，旧日志和操作步骤不代表当前接口。
 
 ## 1. mip0 缺块：根因与判据（2026-12-02 17:34–18:23）
 
@@ -63,7 +85,7 @@ python plugins/Nioh3ModLoader/analysis/tools/compare_dds_tiles.py \
 HUD 现在会直接显示覆盖率：`tex 0x........  N/64 tiles  OK` 或 `INCOMPLETE: k unmapped`，
 20 秒内的结果不标 `(old)`。
 
-## 4. 诊断工具（都是本轮加的，别删）
+## 4. 当时的诊断工具（采样探针已移除）
 
 - `GpuReadback::ProbeMip0Tiles`（`gpu_readback.cpp`）：采样探针。日志
   `texture sample probe ... both-zero= copy-zero-but-sampled= sampled-zero-but-copy= both-data= losses=[...]`；
@@ -146,6 +168,6 @@ paint.net 打不开它们是因为同时是 texture array 且 t17 是 BC6H；Ble
 - 先证明来源覆盖和像素正确，再宣称修复；不要用快照稳定、导出文件存在或上传成功代替内容验收。
 - 对不确定来源、旧资源复用、缺失 mip 和无法映射的 SRV，明确报告，不要静默生成貌似可用的 Mod。
 - 不修改 `LooseFileLoader`、`AppearanceRefreshHotkey`，不恢复旧的整 VB 匹配。
-- 贴图是否完整以 `mapped-mip0-tiles` 为准；导出的 DDS 不完整时 HUD 会提示，不要当完整资产交付。
+- 当时的 `mapped-mip0-tiles` 仅反映 GPU 驻留，不能判断归档补全后的内容是否正确。
 - **不要用 PowerShell 的 `Get-Content`/`Set-Content` 改本文件**（会用 ANSI 编解码把中文写坏）；
   用编辑器或 `[System.IO.File]::ReadAllText/WriteAllText` 显式指定 UTF-8。

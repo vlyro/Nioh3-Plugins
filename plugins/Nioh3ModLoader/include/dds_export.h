@@ -19,6 +19,7 @@ struct DdsImage {
 
 struct DdsExportCoverage {
   uint32_t issues = 0;
+  uint32_t unverified = 0;
   uint64_t resource = 0;
   uint32_t totalTiles = 0;
   uint64_t zeroResource = 0;

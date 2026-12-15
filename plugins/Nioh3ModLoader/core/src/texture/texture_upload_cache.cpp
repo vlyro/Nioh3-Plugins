@@ -4,10 +4,6 @@
 #include <atomic>
 #include <map>
 #include <mutex>
-#include <unordered_map>
-#include <unordered_set>
-
-bool IsSwizzledTextureLayout(uint32_t layout);
 
 namespace {
 
@@ -38,43 +34,7 @@ struct CacheEntry {
 std::mutex g_mutex;
 std::map<std::pair<uintptr_t, uint32_t>, CacheEntry> g_cache;
 uint64_t g_cachedBytes = 0;
-std::atomic<uint32_t> g_logCount{0};
-std::atomic<uint32_t> g_rejectedCount{0};
-std::atomic<uint32_t> g_sourceLogCount{0};
-std::atomic<uint32_t> g_probeLogCount{0};
-std::atomic<uint32_t> g_sourceRejectCount{0};
 std::map<std::pair<uintptr_t, uint32_t>, ID3D12Resource*> g_sources;
-
-// Diagnostics. The last export showed mip 0 of a 2048x2048 BC7 texture with 39 of its 64 tiles
-// reading back as pure zeros while mips 1-9 were byte exact, and moving the camera close did not
-// change a single tile. Two explanations remain - the tiles were never uploaded, or the copy out
-// of a 64KB swizzled tiled resource drops them - so both sides are measured here instead of the
-// log being rate limited to the first handful of messages.
-std::atomic<uintptr_t> g_diagnosticResource{0};
-std::atomic<uint64_t> g_statUploadCalls{0};
-std::atomic<uint64_t> g_statUploadFiltered{0};
-std::atomic<uint64_t> g_statPlacedCalls{0};
-std::atomic<uint64_t> g_statPlacedAccepted{0};
-std::atomic<uint64_t> g_statPlacedRejected{0};
-std::atomic<uint64_t> g_statPlacedWrongShape{0};
-std::atomic<uint64_t> g_statSubresourceCalls{0};
-std::atomic<uint64_t> g_statSubresourceAccepted{0};
-std::atomic<uint64_t> g_statSubresourceRejected{0};
-
-std::mutex g_tileMutex;
-std::unordered_map<uintptr_t, std::unordered_set<uint32_t>> g_mappedTiles;
-std::atomic<uint32_t> g_tileLogCount{0};
-
-bool IsDiagnostic(uintptr_t resource) {
-  const uintptr_t target = g_diagnosticResource.load(std::memory_order_relaxed);
-  return target != 0 && target == resource;
-}
-
-// Packs a tile coordinate into one key so a resource's mapped tiles can be counted without
-// assuming any particular tile ordering.
-uint32_t TileKey(uint32_t subresource, uint32_t x, uint32_t y) {
-  return ((subresource & 0xFFu) << 24) | ((y & 0xFFFu) << 12) | (x & 0xFFFu);
-}
 
 uint32_t BlockBytes(uint32_t format) {
   switch (static_cast<DXGI_FORMAT>(format)) {
@@ -124,22 +84,12 @@ bool SameCompressionFamily(uint32_t a, uint32_t b) {
 void RecordSource(uintptr_t destination, uint32_t subresource, ID3D12Resource* source,
                   const TextureInfo& info) {
   if (source == nullptr || reinterpret_cast<uintptr_t>(source) == destination) return;
-  const bool diagnostic = IsDiagnostic(destination);
   const D3D12_RESOURCE_DESC desc = source->GetDesc();
   if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Width != info.width ||
       desc.Height != info.height || desc.MipLevels != info.mips ||
       desc.DepthOrArraySize != info.arraySize || !SameCompressionFamily(desc.Format, info.format)) {
-    g_statSubresourceRejected.fetch_add(1, std::memory_order_relaxed);
-    if (diagnostic || g_sourceRejectCount.fetch_add(1, std::memory_order_relaxed) < 16) {
-      _MESSAGE("%s: texture source rejected dst=0x%llX sub=%u src=0x%llX desc=%llux%u fmt=%u mips=%u array=%u | expected=%ux%u fmt=%u mips=%u array=%u",
-               kPluginName, static_cast<unsigned long long>(destination), subresource,
-               static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(source)), desc.Width,
-               desc.Height, desc.Format, desc.MipLevels, desc.DepthOrArraySize, info.width,
-               info.height, info.format, info.mips, info.arraySize);
-    }
     return;
   }
-  g_statSubresourceAccepted.fetch_add(1, std::memory_order_relaxed);
   {
     std::lock_guard lock(g_mutex);
     const auto key = std::make_pair(destination, subresource);
@@ -152,14 +102,6 @@ void RecordSource(uintptr_t destination, uint32_t subresource, ID3D12Resource* s
     } else {
       g_sources.emplace(key, source);
     }
-  }
-  const uint32_t index = g_sourceLogCount.fetch_add(1, std::memory_order_relaxed);
-  const uint32_t hash = 0;
-  if (index < 16 || hash == 0xC671A7F1 || diagnostic) {
-    _MESSAGE("%s: texture source resource dst=0x%llX sub=%u <- src=0x%llX %ux%u fmt=%u mips=%u layout=%u hash=0x%08X",
-             kPluginName, static_cast<unsigned long long>(destination), subresource,
-             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(source)), desc.Width,
-             desc.Height, desc.Format, desc.MipLevels, desc.Layout, hash);
   }
 }
 
@@ -202,18 +144,6 @@ void RemoveOldest(uint64_t needed) {
   }
 }
 
-void LogUpload(uintptr_t destination, uint32_t subresource, uint32_t x, uint32_t y,
-               const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& source, const UploadRegion& region,
-               const TextureInfo& info, uint32_t mipWidth, uint32_t mipHeight, bool diagnostic) {
-  const uint32_t index = g_logCount.fetch_add(1, std::memory_order_relaxed);
-  const uint32_t hash = 0;
-  if (index >= 16 && hash != 0xC671A7F1 && !diagnostic) return;
-  _MESSAGE("%s: texture upload cache dst=0x%llX sub=%u xy=%u,%u source=%ux%u pitch=%u -> blocks=%u,%u+%ux%u mip=%ux%u layout=%u hash=0x%08X",
-           kPluginName, static_cast<unsigned long long>(destination), subresource, x, y,
-           source.Footprint.Width, source.Footprint.Height, source.Footprint.RowPitch, region.x,
-           region.y, region.width, region.height, mipWidth, mipHeight, info.layout, hash);
-}
-
 }  // namespace
 
 void CaptureTextureResourceCopy(uintptr_t destination, ID3D12Resource* source,
@@ -226,33 +156,15 @@ void CaptureTextureResourceCopy(uintptr_t destination, ID3D12Resource* source,
 
 void CaptureTextureUpload(uintptr_t destination, uint32_t subresource, uint32_t x, uint32_t y,
                           const D3D12_TEXTURE_COPY_LOCATION& source, const TextureInfo& info) {
-  const bool diagnostic = IsDiagnostic(destination);
-  g_statUploadCalls.fetch_add(1, std::memory_order_relaxed);
-  const uint32_t probe = g_probeLogCount.fetch_add(1, std::memory_order_relaxed);
-  if (probe < 32 || diagnostic) {
-    _MESSAGE("%s: texture upload probe dst=0x%llX sub=%u type=%u layout=%u heap=%u fmt=%u src=0x%llX",
-             kPluginName, static_cast<unsigned long long>(destination), subresource, source.Type,
-             info.layout, info.heapType, info.format,
-             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(source.pResource)));
-  }
   if (destination == 0 || source.pResource == nullptr || info.mips == 0 ||
       info.heapType != 4 && !IsSwizzledTextureLayout(info.layout)) {
-    g_statUploadFiltered.fetch_add(1, std::memory_order_relaxed);
-    if (diagnostic) {
-      _MESSAGE("%s: texture upload filtered dst=0x%llX sub=%u heap=%u layout=%u mips=%u (filtered count %llu)",
-               kPluginName, static_cast<unsigned long long>(destination), subresource,
-               info.heapType, info.layout, info.mips,
-               static_cast<unsigned long long>(g_statUploadFiltered.load()));
-    }
     return;
   }
   if (source.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
-    g_statSubresourceCalls.fetch_add(1, std::memory_order_relaxed);
     RecordSource(destination, subresource, source.pResource, info);
     return;
   }
   if (source.Type != D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) return;
-  g_statPlacedCalls.fetch_add(1, std::memory_order_relaxed);
   const uint32_t blockBytes = BlockBytes(info.format);
   if (blockBytes == 0) return;
   const uint32_t mip = subresource % info.mips;
@@ -264,13 +176,6 @@ void CaptureTextureUpload(uintptr_t destination, uint32_t subresource, uint32_t 
   UploadRegion region;
   if (!Region(source.PlacedFootprint.Footprint, x, y, columns, rows, blockBytes, true, region) &&
       !Region(source.PlacedFootprint.Footprint, x, y, columns, rows, blockBytes, false, region)) {
-    g_statPlacedRejected.fetch_add(1, std::memory_order_relaxed);
-    if (diagnostic || g_rejectedCount.fetch_add(1, std::memory_order_relaxed) < 12) {
-      _MESSAGE("%s: texture upload cache rejected dst=0x%llX sub=%u xy=%u,%u source=%ux%u pitch=%u mip=%ux%u blocks=%ux%u",
-               kPluginName, static_cast<unsigned long long>(destination), subresource, x, y,
-               source.PlacedFootprint.Footprint.Width, source.PlacedFootprint.Footprint.Height,
-               source.PlacedFootprint.Footprint.RowPitch, width, height, columns, rows);
-    }
     return;
   }
 
@@ -288,15 +193,6 @@ void CaptureTextureUpload(uintptr_t destination, uint32_t subresource, uint32_t 
       source.PlacedFootprint.Offset > sourceDesc.Width ||
       span > sourceDesc.Width - source.PlacedFootprint.Offset ||
       region.width * blockBytes > source.PlacedFootprint.Footprint.RowPitch) {
-    g_statPlacedWrongShape.fetch_add(1, std::memory_order_relaxed);
-    if (diagnostic) {
-      _MESSAGE("%s: texture upload cache not a buffer dst=0x%llX sub=%u dim=%u offset=0x%llX span=0x%llX bufWidth=0x%llX",
-               kPluginName, static_cast<unsigned long long>(destination), subresource,
-               static_cast<unsigned>(sourceDesc.Dimension),
-               static_cast<unsigned long long>(source.PlacedFootprint.Offset),
-               static_cast<unsigned long long>(span),
-               static_cast<unsigned long long>(sourceDesc.Width));
-    }
     return;
   }
   void** vtable = *reinterpret_cast<void***>(resource);
@@ -348,9 +244,6 @@ void CaptureTextureUpload(uintptr_t destination, uint32_t subresource, uint32_t 
       std::fill_n(entry.coverage.begin() + (region.y + row) * columns + region.x, region.width, 1);
     }
     entry.tick = GetTickCount64();
-    g_statPlacedAccepted.fetch_add(1, std::memory_order_relaxed);
-    LogUpload(destination, subresource, x, y, source.PlacedFootprint, region, info, width, height,
-              diagnostic);
   }
   unmap(resource, 0, nullptr);
 }
@@ -360,14 +253,8 @@ TextureUploadRestoreResult RestoreTextureUploads(uintptr_t resource, const D3D12
                                                  std::vector<uint8_t>& pixels) {
   TextureUploadRestoreResult result;
   const uint32_t blockBytes = BlockBytes(format);
-  const bool diagnostic = IsDiagnostic(resource);
   if (!IsSwizzledTextureLayout(desc.Layout) || blockBytes == 0 ||
       desc.MipLevels == 0 || desc.DepthOrArraySize == 0) {
-    if (diagnostic) {
-      _MESSAGE("%s: texture upload restore skipped resource=0x%llX layout=%u blockBytes=%u mips=%u array=%u",
-               kPluginName, static_cast<unsigned long long>(resource), desc.Layout, blockBytes,
-               desc.MipLevels, desc.DepthOrArraySize);
-    }
     return result;
   }
   const uint32_t tileWidth = 1024 / blockBytes;
@@ -384,19 +271,6 @@ TextureUploadRestoreResult RestoreTextureUploads(uintptr_t resource, const D3D12
       const size_t mipBytes = static_cast<size_t>(rowBytes) * rows;
       if (mipOffset > pixels.size() || mipBytes > pixels.size() - mipOffset) return result;
       const auto found = g_cache.find({resource, mip + layer * desc.MipLevels});
-      if (diagnostic) {
-        if (found == g_cache.end()) {
-          _MESSAGE("%s: texture upload restore resource=0x%llX mip=%u has no captured upload bytes",
-                   kPluginName, static_cast<unsigned long long>(resource), mip);
-        } else {
-          const CacheEntry& entry = found->second;
-          const size_t covered =
-              std::count(entry.coverage.begin(), entry.coverage.end(), static_cast<uint8_t>(1));
-          _MESSAGE("%s: texture upload restore resource=0x%llX mip=%u cached=%ux%u blocks rows=%u coverage=%zu/%zu fmt=%u",
-                   kPluginName, static_cast<unsigned long long>(resource), mip, entry.columns,
-                   entry.rows, entry.rows, covered, entry.coverage.size(), entry.format);
-        }
-      }
       if (found != g_cache.end() && found->second.rowBytes == rowBytes &&
           found->second.columns == columns && found->second.rows == rows) {
         const CacheEntry& entry = found->second;
@@ -430,11 +304,6 @@ TextureUploadRestoreResult RestoreTextureUploads(uintptr_t resource, const D3D12
       mipOffset += mipBytes;
     }
   }
-  if (result.restoredTiles != 0 || result.emptyTiles != 0) {
-    _MESSAGE("%s: texture upload restore resource=0x%llX restored=%u remaining-empty=%u",
-             kPluginName, static_cast<unsigned long long>(resource), result.restoredTiles,
-             result.emptyTiles);
-  }
   return result;
 }
 
@@ -449,17 +318,15 @@ uintptr_t FindTextureUploadSource(uintptr_t destination, uint32_t subresource) {
 // Walks a readback image and copies every 64KB tile that carries data into the per-texture cache.
 // A tile that reads as zeros is either transparent or not resident; both cases leave the cache
 // untouched, so a later view that does have it resident still wins.
-uint32_t AccumulateTextureReadback(uintptr_t resource, const D3D12_RESOURCE_DESC& desc,
-                                   uint32_t format, bool cube,
-                                   const std::vector<uint8_t>& pixels) {
+void AccumulateTextureReadback(uintptr_t resource, const D3D12_RESOURCE_DESC& desc,
+                               uint32_t format, bool cube, const std::vector<uint8_t>& pixels) {
   const uint32_t blockBytes = BlockBytes(format);
   if (!IsSwizzledTextureLayout(desc.Layout) || blockBytes == 0 || desc.MipLevels == 0 ||
       desc.DepthOrArraySize == 0) {
-    return 0;
+    return;
   }
   const uint32_t tileWidth = 1024 / blockBytes;
   constexpr uint32_t kTileHeight = 64;
-  uint32_t added = 0;
   size_t mipOffset = 0;
   std::lock_guard lock(g_mutex);
   for (uint32_t layer = 0; layer < desc.DepthOrArraySize / (cube ? 6 : 1); ++layer) {
@@ -470,7 +337,7 @@ uint32_t AccumulateTextureReadback(uintptr_t resource, const D3D12_RESOURCE_DESC
       const uint32_t rows = (height + 3) / 4;
       const uint32_t rowBytes = columns * blockBytes;
       const size_t mipBytes = static_cast<size_t>(rowBytes) * rows;
-      if (mipOffset > pixels.size() || mipBytes > pixels.size() - mipOffset) return added;
+      if (mipOffset > pixels.size() || mipBytes > pixels.size() - mipOffset) return;
       const uint32_t subresource = mip + layer * desc.MipLevels;
       for (uint32_t ty = 0; ty < (rows + kTileHeight - 1) / kTileHeight; ++ty) {
         for (uint32_t tx = 0; tx < (columns + tileWidth - 1) / tileWidth; ++tx) {
@@ -519,45 +386,11 @@ uint32_t AccumulateTextureReadback(uintptr_t resource, const D3D12_RESOURCE_DESC
             std::fill_n(entry.coverage.begin() + (y + row) * columns + x, tileColumns, 1);
           }
           entry.tick = GetTickCount64();
-          ++added;
         }
       }
       mipOffset += mipBytes;
     }
   }
-  return added;
-}
-
-uint32_t TextureCacheCoveredTiles(uintptr_t resource, const D3D12_RESOURCE_DESC& desc,
-                                  uint32_t format, bool cube) {
-  const uint32_t blockBytes = BlockBytes(format);
-  if (blockBytes == 0) return 0;
-  const uint32_t tileWidth = 1024 / blockBytes;
-  constexpr uint32_t kTileHeight = 64;
-  uint32_t covered = 0;
-  std::lock_guard lock(g_mutex);
-  for (uint32_t layer = 0; layer < desc.DepthOrArraySize / (cube ? 6 : 1); ++layer) {
-    for (uint32_t mip = 0; mip < desc.MipLevels; ++mip) {
-      const uint32_t width = (std::max)(1u, static_cast<uint32_t>(desc.Width) >> mip);
-      const uint32_t height = (std::max)(1u, desc.Height >> mip);
-      const uint32_t columns = (width + 3) / 4;
-      const uint32_t rows = (height + 3) / 4;
-      const auto found = g_cache.find({resource, mip + layer * desc.MipLevels});
-      if (found == g_cache.end()) continue;
-      const CacheEntry& entry = found->second;
-      for (uint32_t ty = 0; ty < (rows + kTileHeight - 1) / kTileHeight; ++ty) {
-        for (uint32_t tx = 0; tx < (columns + tileWidth - 1) / tileWidth; ++tx) {
-          const uint32_t x = tx * tileWidth;
-          const uint32_t y = ty * kTileHeight;
-          if (entry.Complete(x, y, (std::min)(tileWidth, columns - x),
-                             (std::min)(kTileHeight, rows - y))) {
-            ++covered;
-          }
-        }
-      }
-    }
-  }
-  return covered;
 }
 
 uint32_t MergeTextureTiles(const D3D12_RESOURCE_DESC& desc, uint32_t format, bool cube,
@@ -610,52 +443,6 @@ uint32_t MergeTextureTiles(const D3D12_RESOURCE_DESC& desc, uint32_t format, boo
     }
   }
   return restored;
-}
-
-void SetDiagnosticTextureResource(uintptr_t resource) {
-  g_diagnosticResource.store(resource, std::memory_order_relaxed);
-  _MESSAGE("%s: texture diagnostics now follow resource=0x%llX", kPluginName,
-           static_cast<unsigned long long>(resource));
-}
-
-void RecordTiledResourceMapping(uintptr_t resource, uint32_t subresource, uint32_t x, uint32_t y,
-                                uint32_t width, uint32_t height, bool map) {
-  if (resource == 0 || width == 0 || height == 0 || width * height > 4096) return;
-  uint32_t distinct = 0;
-  {
-    std::lock_guard lock(g_tileMutex);
-    if (!map) return;
-    if (g_mappedTiles.size() > 8192) g_mappedTiles.clear();
-    auto& tiles = g_mappedTiles[resource];
-    for (uint32_t row = 0; row < height; ++row) {
-      for (uint32_t column = 0; column < width; ++column) {
-        tiles.insert(TileKey(subresource, x + column, y + row));
-      }
-    }
-    distinct = static_cast<uint32_t>(tiles.size());
-  }
-  const uint32_t index = g_tileLogCount.fetch_add(1, std::memory_order_relaxed);
-  if (index < 16 || IsDiagnostic(resource)) {
-    _MESSAGE("%s: tile mapping resource=0x%llX sub=%u tile=%u,%u %ux%u distinct=%u", kPluginName,
-             static_cast<unsigned long long>(resource), subresource, x, y, width, height, distinct);
-  }
-}
-
-uint32_t TiledResourceMappedTiles(uintptr_t resource) {
-  std::lock_guard lock(g_tileMutex);
-  const auto found = g_mappedTiles.find(resource);
-  return found == g_mappedTiles.end() ? 0 : static_cast<uint32_t>(found->second.size());
-}
-
-uint32_t TiledResourceMappedMip0Tiles(uintptr_t resource) {
-  std::lock_guard lock(g_tileMutex);
-  const auto found = g_mappedTiles.find(resource);
-  if (found == g_mappedTiles.end()) return 0;
-  uint32_t count = 0;
-  for (const uint32_t key : found->second) {
-    if ((key >> 24) == 0) ++count;
-  }
-  return count;
 }
 
 bool IsSwizzledTextureLayout(uint32_t layout) {
@@ -826,30 +613,4 @@ void DrainTextureSnapshots() {
   _MESSAGE("%s: texture snapshots drained %zu entr(ies), %u merged, %llu dropped", kPluginName,
            pending.size(), merged,
            static_cast<unsigned long long>(g_snapshotDropped.load()));
-}
-
-void LogTextureUploadStats(uintptr_t resource) {
-  uint32_t cachedSubresources = 0;
-  uint64_t cachedBytes = 0;
-  {
-    std::lock_guard lock(g_mutex);
-    for (const auto& item : g_cache) {
-      if (item.first.first != resource) continue;
-      ++cachedSubresources;
-      cachedBytes += item.second.bytes.size();
-    }
-  }
-  _MESSAGE("%s: texture upload stats resource=0x%llX calls=%llu filtered=%llu placed=%llu placed-ok=%llu placed-rejected=%llu placed-not-buffer=%llu subres=%llu subres-ok=%llu subres-rejected=%llu cached-subresources=%u cached-bytes=%llu mapped-tiles=%u mapped-mip0-tiles=%u",
-           kPluginName, static_cast<unsigned long long>(resource),
-           static_cast<unsigned long long>(g_statUploadCalls.load()),
-           static_cast<unsigned long long>(g_statUploadFiltered.load()),
-           static_cast<unsigned long long>(g_statPlacedCalls.load()),
-           static_cast<unsigned long long>(g_statPlacedAccepted.load()),
-           static_cast<unsigned long long>(g_statPlacedRejected.load()),
-           static_cast<unsigned long long>(g_statPlacedWrongShape.load()),
-           static_cast<unsigned long long>(g_statSubresourceCalls.load()),
-           static_cast<unsigned long long>(g_statSubresourceAccepted.load()),
-           static_cast<unsigned long long>(g_statSubresourceRejected.load()), cachedSubresources,
-           static_cast<unsigned long long>(cachedBytes),
-           TiledResourceMappedTiles(resource), TiledResourceMappedMip0Tiles(resource));
 }

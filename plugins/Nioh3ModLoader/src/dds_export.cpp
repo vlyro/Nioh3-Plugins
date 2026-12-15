@@ -61,6 +61,7 @@ void DdsExportCoverage::Add(uint64_t textureResource, const DdsImage& image) {
   resource = textureResource;
   totalTiles = image.mip0TileCount;
   if (image.zeroMip0Tiles == 0) return;
+  ++unverified;
   zeroResource = textureResource;
   zeroTiles = image.zeroMip0Tiles;
   zeroTotalTiles = image.mip0TileCount;

@@ -1,6 +1,6 @@
 # Nioh3ModLoader
 
-单 draw 的 KTGL 模型/贴图替换插件。不再依赖 `MeshTokenProbe`，也不再使用 ModelData、RDB、G1M/G1T 或资产 hash。整个流程四步：
+单 draw 的 KTGL 模型/贴图替换插件。日常替换不依赖 `MeshTokenProbe`、ModelData 或 RDB。仅 F12 补全流式贴图时由插件直接读取游戏归档，无需安装 RDBExplorer 或 Python。整个流程四步：
 
 1. **点选**：F7/F8 在当前场景最近绘制的 draw 之间切换；F5 决定批量（1 / 10 / 25 个连续 draw），
    闪烁、隐藏（F6）和导出（F12）都按这个批量走。
@@ -35,6 +35,14 @@
 - **F12**：导出所选内容。按 PS 反射和根签名定位 SRV，沿引擎原始描述符追踪，不读替换用的临时表。
 
 没有点选时不会导出。mip0 出现全零 tile 时，HUD 显示 `ZERO TILES (unverified)`，只提示全零事实，不据此断定原始像素缺失；普通 2D 贴图读回失败或 DDS 写入失败才显示 `INCOMPLETE`。非 2D buffer 和持续变化的小辅助纹理会跳过，不计为导出失败。只有导出前后键唯一且相同、装配代号一致、几何读回稳定时才写入键并设 `Enabled = 1`，否则留空键并设为 `0`。文件会保留用于检查，需要完整贴图时可换到近景、等待流式加载完成后重新导出。`stable texture readback` 只表示读回稳定，不代表内容完整。
+
+### 流式贴图补全
+
+F12 在 GPU 读回发现 mip0 全零块时，尝试从游戏 `package` 只读补全。首次需要时建立 `root.rdb` / `root.rdx` 和 `.fdata` 索引，可能增加导出耗时。支持已验证布局的单层 BC 流式贴图，以及 1024×1024、2 或 3 层、3 mip 的 BC5/BC7 数组。数组要求每层 mip2 非空且完全一致，仅补回 mip0、mip1 的全零块，不追加归档中额外的低分辨率 mip。不会改写游戏归档或以前的导出。
+
+日志 `DDS archive` 中 `matched` 表示已核对归档，`restored` 为所有 mip 合计补回的 64 KiB 块数。`ambiguous` 或 `unverified` 时保留 GPU 读回和原有提示。未触发补全的文件不代表已经逐字节验证。详见[归档验证记录](analysis/gpu_texture_export_handoff.md)。
+
+批量导出结束时，HUD 优先提示 `INCOMPLETE`，其次是 `ZERO TILES (unverified)`。日志 `batch export finished` 的 `failed` 只统计 draw 写出失败，`texture-issues` 统计贴图读写失败，`unverified` 统计仍有未核实全零块的贴图数。即使全部 draw 写出成功，也应检查后两项。
 
 ## 导出包格式
 
@@ -128,6 +136,7 @@ cmake --build build --config Release --target Nioh3ModLoaderConfigTests Nioh3Mod
 
 ## 逆向记录
 
+- [F12 贴图归档补全与逐字节复核](analysis/gpu_texture_export_handoff.md)
 - [材质表路由与实测数据](analysis/texture-table-routing.md)
 - [GeometryKey v4：模型装配、共享缓冲与实测](analysis/geometry-identity.md)
 - [历史：KTGL 与旧包几何绑定](analysis/ktgl-geometry.md)

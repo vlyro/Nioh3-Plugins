@@ -20,6 +20,7 @@
 #include "plugin.h"
 #include "root_signature_capture.h"
 #include "selection_overlay.h"
+#include "texture_archive.h"
 
 namespace {
 
@@ -128,14 +129,14 @@ bool ReadViewBuffer(GpuReadback& reader, uintptr_t view, bool vertex, uint64_t r
 uint32_t ExportBoundTextures(const std::filesystem::path& directory,
                              const std::string& textureFolder,
                              const std::vector<DrawBoundTexture>& textures,
-                             std::vector<ExportedTextureBinding>& bindings) {
-  ResetTextureCoverageReport();
-  DdsExportCoverage coverage;
+                             std::vector<ExportedTextureBinding>& bindings,
+                             DdsExportCoverage& coverage) {
+  const auto previousIssues = coverage.issues;
   GpuReadback reader;
   std::string error;
   if (!reader.Initialize(error)) {
     _MESSAGE("%s: texture readback unavailable: %s", kPluginName, error.c_str());
-    SetTextureCoverageReport(0, 0, 0, true);
+    coverage.Fail();
     return 1;
   }
   std::unordered_map<uintptr_t, std::string> nameByResource;
@@ -172,6 +173,17 @@ uint32_t ExportBoundTextures(const std::filesystem::path& directory,
         }
         continue;
       }
+      if (image.zeroMip0Tiles) {
+        try {
+          static TextureArchive archive(PluginDirectory().parent_path() / "package");
+          const auto result = archive.Complete(image);
+          _MESSAGE("%s: DDS archive %s entries=%zu asset=0x%08X restored=%u status=%s", kPluginName,
+                   filename.c_str(), archive.Size(), result.asset, result.restored,
+                   result.ambiguous ? "ambiguous" : result.asset ? "matched" : "unverified");
+        } catch (...) {
+          _MESSAGE("%s: DDS archive unavailable for %s; retaining GPU readback", kPluginName, filename.c_str());
+        }
+      }
       coverage.Add(texture.resource, image);
       if (image.zeroMip0Tiles != 0) {
         _MESSAGE("%s: texture ZERO TILES ps=t%u space=%u: %u/%u mip0 tile(s) are zero; "
@@ -185,7 +197,7 @@ uint32_t ExportBoundTextures(const std::filesystem::path& directory,
         continue;
       }
       nameByResource.emplace(texture.resource, filename);
-      images.emplace(texture.resource, image);
+      images.emplace(texture.resource, std::move(image));
     } else {
       filename = named->second;
     }
@@ -219,15 +231,7 @@ uint32_t ExportBoundTextures(const std::filesystem::path& directory,
              kPluginName, binding.shaderRegister, binding.registerSpace, binding.width,
              binding.height, binding.format, binding.mips, binding.arraySize, filename.c_str());
   }
-  uint64_t reportResource = 0;
-  uint32_t reportZeroTiles = 0;
-  uint32_t reportTotal = 0;
-  bool reportFailed = false;
-  coverage.OverlayReport(reportResource, reportZeroTiles, reportTotal, reportFailed);
-  if (reportFailed || reportZeroTiles != 0 || reportTotal != 0) {
-    SetTextureCoverageReport(reportResource, reportZeroTiles, reportTotal, reportFailed);
-  }
-  return coverage.issues;
+  return coverage.issues - previousIssues;
 }
 
 }  // namespace
@@ -243,7 +247,7 @@ namespace {
 // log lines so a batch export says which draw a message belongs to.
 bool ExportOneDraw(const SelectedDraw& draw, const std::vector<DrawBoundTexture>& textures,
                    const std::string& label, const std::filesystem::path& directory,
-                   const std::string& prefix) {
+                   const std::string& prefix, DdsExportCoverage& coverage) {
   const auto identity = geometry_probe::Identify({draw.vb[0], draw.ib}, draw.count, draw.start, draw.stride);
   const uint32_t indexBytes = ReadValue<uint32_t>(draw.ib + 0x4C) == 42 ? 4 : 2;
   const bool index32 = indexBytes == 4;
@@ -305,7 +309,7 @@ bool ExportOneDraw(const SelectedDraw& draw, const std::vector<DrawBoundTexture>
 
   std::vector<ExportedTextureBinding> bindings;
   const uint32_t textureIssues =
-      ExportBoundTextures(directory, prefix + "_textures", textures, bindings);
+      ExportBoundTextures(directory, prefix + "_textures", textures, bindings, coverage);
 
   // The same geometry row is drawn by the depth, shadow and main passes; keep the pass that
   // bound the most textures and record its pixel shader hash so F9 can tell them apart.
@@ -451,6 +455,8 @@ void ExportSelectedDraw() {
   }
   uint32_t written = 0;
   uint32_t failed = 0;
+  ResetTextureCoverageReport();
+  DdsExportCoverage coverage;
   for (size_t n = 0; n < exportable.size(); ++n) {
     const SelectedDraw& draw = batch[exportable[n]];
     std::vector<DrawBoundTexture> textures;
@@ -475,12 +481,18 @@ void ExportSelectedDraw() {
       ++failed;
       continue;
     }
-    if (ExportOneDraw(draw, textures, label, root, prefix)) {
+    if (ExportOneDraw(draw, textures, label, root, prefix, coverage)) {
       ++written;
     } else {
       ++failed;
     }
   }
-  _MESSAGE("%s: batch export finished: %u of %zu draw(s) written, %u failed (batch=%u) -> %s",
-           kPluginName, written, exportable.size(), failed, selected, root.string().c_str());
+  uint64_t resource = 0;
+  uint32_t zeroTiles = 0, total = 0;
+  bool incomplete = false;
+  coverage.OverlayReport(resource, zeroTiles, total, incomplete);
+  SetTextureCoverageReport(resource, zeroTiles, total, incomplete);
+  _MESSAGE("%s: batch export finished: %u of %zu draw(s) written, %u failed (batch=%u) texture-issues=%u unverified=%u -> %s",
+           kPluginName, written, exportable.size(), failed, selected, coverage.issues,
+           coverage.unverified, root.string().c_str());
 }

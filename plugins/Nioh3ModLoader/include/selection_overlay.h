@@ -4,7 +4,7 @@
 
 void InitializeSelectionOverlay();
 void UpdateSelectionOverlay();
-void CopySelectedMatchToClipboard();
+void CopySelectedKeyToClipboard();
 
 // Clears the previous export's result before a new texture export starts.
 void ResetTextureCoverageReport();

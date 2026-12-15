@@ -8,7 +8,6 @@
 #include "draw_selection.h"
 #include "draw_table.h"
 #include "mod_loader.h"
-#include "ktgl_views.h"
 #include "texture_content.h"
 
 namespace {
@@ -23,9 +22,6 @@ constexpr uint32_t kTokenEntries = 185;
 // Fallback rvas, verified on game 2.0.2.0.
 constexpr uintptr_t kRvaTokDraw = 0x6BE12C;           // tok 69  non-indexed draw
 constexpr uintptr_t kRvaTokDrawIndexed = 0x1167D4;    // tok 6A  indexed draw
-constexpr uintptr_t kRvaTokSetVb = 0x116260;          // tok 3C  vertex buffer bind
-constexpr uintptr_t kRvaTokSetIb = 0x114A20;          // tok 3D  index buffer bind
-
 // Signatures come first because they survive a rebuild that moves the handler; the token table
 // and the rvas above are the fallbacks. Taken from the live process: the exe ships .text
 // encrypted, so these bytes can not be read from the file. The two draw handlers differ by one
@@ -37,51 +33,14 @@ constexpr const char* kSigTokDrawIndexed =
 constexpr const char* kSigTokDraw =
     "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 30 48 8B 02 4C 8B C2 48 8B D9 8B 10 "
     "48 83 C0 04 49 89 00 C1 EA 10 8B 38 48 83 C0 04 49 89 00 8B 30";
-constexpr const char* kSigTokSetVb =
-    "48 89 5C 24 18 55 56 57 41 56 41 57 48 83 EC 50 48 8B 05 ? ? ? ? 48 33 C4 "
-    "48 89 44 24 40 48 8B 02 48 8B D9 8B 28 4C 8D 40 04 4C 89 02";
-constexpr const char* kSigTokSetIb =
-    "48 89 5C 24 08 48 89 74 24 10 48 89 7C 24 18 41 56 48 83 EC 40 48 83 02 04 48 8B F9 "
-    "48 8B 02 8B 58 04 44 8B 00 48 83 C0 08 48 C1 E3 20 49 0B D8 48 89 02 48 39 59 30";
-
 // Opcode bytes as observed in the stream; a wrong function fails this test.
 constexpr uint32_t kOpDraw = 0x69;
 constexpr uint32_t kOpDrawIndexed = 0x6A;
-constexpr uint32_t kOpSetVb = 0x3C;
-constexpr uint32_t kOpSetIb = 0x3D;
-
 using FnTok = void (*)(void* ctx, void** stream);
 FnTok g_origDraw = nullptr;
 FnTok g_origDrawIndexed = nullptr;
-FnTok g_origSetVb = nullptr;
-FnTok g_origSetIb = nullptr;
-
 SafetyHookInline g_hookDraw;
 SafetyHookInline g_hookDrawIndexed;
-SafetyHookInline g_hookSetVb;
-SafetyHookInline g_hookSetIb;
-
-// tok 3C {hdr(slot<<16), u32 offset, u64 vb}: redirect the "from" vertex buffer.
-// Layout confirmed by disassembling the handler: it assembles the 64-bit buffer from
-// [payload+8] (low dword) and [payload+12] (high dword) and compares it with
-// ctx->vb[(hdr>>16)&0x1F] at +260h.
-void HookSetVertexBuffer(void* ctx, void** stream) {
-  try {
-    ApplyModVertexBinding(reinterpret_cast<uint32_t*>(*stream));
-  } catch (...) {
-  }
-  g_origSetVb(ctx, stream);
-}
-
-// tok 3D {hdr, u64 ib}: redirect the "from" index buffer.
-void HookSetIndexBuffer(void* ctx, void** stream) {
-  try {
-    ApplyModIndexBinding(reinterpret_cast<uint32_t*>(*stream));
-  } catch (...) {
-  }
-  g_origSetIb(ctx, stream);
-}
-
 void HookDraw(void* ctx, void** stream) {
   if (g_config.enabled && g_config.probeNonIndexed) {
     try {
@@ -120,19 +79,18 @@ void HookDrawIndexed(void* ctx, void** stream) {
         savedCount = indexCount;
         const DrawSample sample = RecordDraw(1, ctx, startIndex, indexCount);
         ArmDrawTextureCapture(sample, indexCount, startIndex);
-        if (g_config.geometryKeyRouting) ArmGeometryKey(sample, indexCount, startIndex, ctx);
-        ArmTextureOverrides(sample, indexCount, startIndex);
+        ArmGeometryKey(sample, indexCount, startIndex, ctx);
+        ArmTextureOverrides();
         if (g_config.textureTableRouting && HasArmedTextures()) ResetTableCandidate();
-        ApplyModDraw(sample, indexCount, startIndex, payload, ctx);
         SkipSelectedDraw(sample, indexCount, startIndex, payload);
-        SkipModDraws(sample, indexCount, startIndex, payload);
+        SkipModDraws(payload);
         payloadChanged = payload[3] != savedStart || payload[4] != savedCount;
       }
     } catch (...) {
     }
   }
   g_origDrawIndexed(ctx, stream);
-  if (g_config.geometryKeyRouting) DisarmGeometryKey();
+  DisarmGeometryKey();
   DisarmTextureOverrides();
   // The token stream is the engine's recorded data: leave it exactly as it was, or a later
   // replay of the same token sees a rewritten pointer/count and the engine's "already bound"
@@ -160,10 +118,6 @@ TokenTarget g_targets[] = {
     {"SynTokDrawIndexed (tok 6A)", kSigTokDrawIndexed, kOpDrawIndexed, kRvaTokDrawIndexed,
      &HookDrawIndexed, &g_origDrawIndexed, &g_hookDrawIndexed},
     {"SynTokDraw (tok 69)", kSigTokDraw, kOpDraw, kRvaTokDraw, &HookDraw, &g_origDraw, &g_hookDraw},
-    {"SynTokSetVertexBufferTracked (tok 3C)", kSigTokSetVb, kOpSetVb, kRvaTokSetVb,
-     &HookSetVertexBuffer, &g_origSetVb, &g_hookSetVb},
-    {"SynTokSetIndexBuffer (tok 3D)", kSigTokSetIb, kOpSetIb, kRvaTokSetIb, &HookSetIndexBuffer,
-     &g_origSetIb, &g_hookSetIb},
 };
 
 uintptr_t FromTokenTable(const TokenTarget& t) {
@@ -232,9 +186,8 @@ bool InstallTokenHooks() {
       return false;
     }
 
-    _MESSAGE("%s: hooked %d handler(s); 6A=%s 69=%s 3C=%s 3D=%s", kPluginName, hooked,
-             g_origDrawIndexed ? "yes" : "no", g_origDraw ? "yes" : "no",
-             g_origSetVb ? "yes" : "no", g_origSetIb ? "yes" : "no");
+    _MESSAGE("%s: hooked %d handler(s); 6A=%s 69=%s", kPluginName, hooked,
+             g_origDrawIndexed ? "yes" : "no", g_origDraw ? "yes" : "no");
     return true;
   } catch (const std::exception& exception) {
     _MESSAGE("%s: install failed: %s", kPluginName, exception.what());

@@ -1,5 +1,7 @@
 # KTGL 与 D3D12 几何绑定实测
 
+历史记录：旧 3C/3D 绑定替换已移除。当前仅使用 [GeometryKey v4](geometry-identity.md)。
+
 历史样本，地址、调用形式与计数仅适用于当时捕获。当前材质路由由直接 indexed draw 验证，不能将早期 ExecuteIndirect 观察外推到全部 draw。
 
 ## D3D12 命令列表内部接口（实测逆向）

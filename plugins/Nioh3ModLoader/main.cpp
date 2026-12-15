@@ -11,7 +11,6 @@
 #include "draw_table.h"
 #include "frame_stats.h"
 #include "geometry_probe.h"
-#include "ktgl_views.h"
 #include "mod_loader.h"
 #include "own_mesh.h"
 #include "resource_export.h"
@@ -53,7 +52,7 @@ void WorkerThread() {
   bool nextWasDown = false;
   bool batchWasDown = false;
   bool hideWasDown = false;
-  bool copyMatchWasDown = false;
+  bool copyKeyWasDown = false;
   uint32_t consecutiveFailures = 0;
   while (g_running.load(std::memory_order_relaxed)) {
     try {
@@ -68,7 +67,7 @@ void WorkerThread() {
       const bool nextDown = (GetAsyncKeyState(g_config.selectNextHotkey) & 0x8000) != 0;
       const bool batchDown = (GetAsyncKeyState(g_config.cycleBatchHotkey) & 0x8000) != 0;
       const bool hideDown = (GetAsyncKeyState(g_config.toggleSelectedHotkey) & 0x8000) != 0;
-      const bool copyMatchDown = (GetAsyncKeyState(g_config.copyMatchHotkey) & 0x8000) != 0;
+      const bool copyKeyDown = (GetAsyncKeyState(g_config.copyKeyHotkey) & 0x8000) != 0;
       const ULONGLONG now = GetTickCount64();
       if (previousDown && (!previousWasDown || now >= previousRepeatAt)) {
         SelectPreviousDraw();
@@ -82,7 +81,7 @@ void WorkerThread() {
       if (!nextDown) nextRepeatAt = 0;
       if (batchDown && !batchWasDown) CycleSelectionBatchSize();
       if (hideDown && !hideWasDown) ToggleSelectedDraw();
-      if (copyMatchDown && !copyMatchWasDown) CopySelectedMatchToClipboard();
+      if (copyKeyDown && !copyKeyWasDown) CopySelectedKeyToClipboard();
       if (reloadDown && !reloadWasDown) {
         try {
           ReloadMods();
@@ -112,7 +111,7 @@ void WorkerThread() {
       nextWasDown = nextDown;
       batchWasDown = batchDown;
       hideWasDown = hideDown;
-      copyMatchWasDown = copyMatchDown;
+      copyKeyWasDown = copyKeyDown;
       UpdateSelectionFlash();
       UpdateSelectionOverlay();
       consecutiveFailures = 0;
@@ -183,11 +182,10 @@ extern "C" __declspec(dllexport) bool nioh3_plugin_initialize(
       return true;
     }
     InitializeDiagnostics(g_module);
-    if (g_config.geometryIdentityProbe || g_config.geometryKeyRouting) geometry_probe::Install();
+    geometry_probe::Install();
     InitializeModLoader();
     InstallBufferHooks();
     InstallTextureContentAtDeviceCreation();
-    InstallKtglViews();
     if (!InstallTokenHooks()) return false;
 
     g_running.store(true, std::memory_order_release);

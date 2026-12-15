@@ -65,9 +65,9 @@ void LoadConfig(const char* pluginsDirectory) {
   GetPrivateProfileStringA(kSection, "ToggleSelectedHotkey", "F6", value, sizeof(value), g_iniPath);
   const int toggleSelected = ParseHotkey(Trim(value));
   if (toggleSelected != 0) g_config.toggleSelectedHotkey = toggleSelected;
-  GetPrivateProfileStringA(kSection, "CopyMatchHotkey", "F10", value, sizeof(value), g_iniPath);
-  const int copyMatch = ParseHotkey(Trim(value));
-  if (copyMatch != 0) g_config.copyMatchHotkey = copyMatch;
+  GetPrivateProfileStringA(kSection, "CopyKeyHotkey", "F10", value, sizeof(value), g_iniPath);
+  const int copyKey = ParseHotkey(Trim(value));
+  if (copyKey != 0) g_config.copyKeyHotkey = copyKey;
   g_config.probeIndexed = GetPrivateProfileIntA(kSection, "ProbeIndexed", 1, g_iniPath) != 0;
   g_config.probeNonIndexed =
       GetPrivateProfileIntA(kSection, "ProbeNonIndexed", 0, g_iniPath) != 0;
@@ -75,22 +75,15 @@ void LoadConfig(const char* pluginsDirectory) {
       std::max<int>(0, GetPrivateProfileIntA(kSection, "MinCount", 64, g_iniPath)));
 
   g_config.applyGeometry = GetPrivateProfileIntA(kSection, "ApplyGeometry", 1, g_iniPath) != 0;
-  g_config.hideUnverifiedDraw =
-      GetPrivateProfileIntA(kSection, "HideUnverifiedDraw", 1, g_iniPath) != 0;
   g_config.applyTextures = GetPrivateProfileIntA(kSection, "ApplyTextures", 1, g_iniPath) != 0;
   g_config.textureTableRouting = GetPrivateProfileIntA(kSection, "TextureTableRouting", 1, g_iniPath) != 0;
   g_config.frameStats = GetPrivateProfileIntA(kSection, "FrameStats", 0, g_iniPath) != 0;
-  g_config.geometryIdentityProbe =
-      GetPrivateProfileIntA(kSection, "GeometryIdentityProbe", 0, g_iniPath) != 0;
-  g_config.geometryKeyRouting =
-      GetPrivateProfileIntA(kSection, "GeometryKeyRouting", Config{}.geometryKeyRouting, g_iniPath) != 0;
-  g_config.geometryKeyAudit = GetPrivateProfileIntA(kSection, "GeometryKeyAudit", 0, g_iniPath) != 0;
 
-  _MESSAGE("%s: config flags geometry=%d GeometryKeyRouting=%d legacyHideUnverified=%d textures=%d TextureTableRouting=%d FrameStats=%d",
-           kPluginName, g_config.applyGeometry, g_config.geometryKeyRouting, g_config.hideUnverifiedDraw, g_config.applyTextures,
+  _MESSAGE("%s: config flags geometry=%d textures=%d TextureTableRouting=%d FrameStats=%d",
+           kPluginName, g_config.applyGeometry, g_config.applyTextures,
            g_config.textureTableRouting, g_config.frameStats);
   _MESSAGE("%s: config %s | F9=%d F12=%d F7=%d F8=%d F5=%d F6=%d F10=%d", kPluginName, g_iniPath,
            g_config.hotkey, g_config.exportHotkey, g_config.selectPreviousHotkey,
            g_config.selectNextHotkey, g_config.cycleBatchHotkey, g_config.toggleSelectedHotkey,
-           g_config.copyMatchHotkey);
+           g_config.copyKeyHotkey);
 }

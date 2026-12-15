@@ -17,6 +17,5 @@
 
 #include "plugin.h"
 
-// Hooks 3C/3D/69/6A. Returns false when no draw token could be hooked - the probe would report
-// nothing in that case.
+// Only hook draw tokens (69/6A). The engine owns both binding tokens.
 bool InstallTokenHooks();

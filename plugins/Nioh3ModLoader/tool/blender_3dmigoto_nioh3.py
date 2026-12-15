@@ -3302,61 +3302,7 @@ def nioh3_set_ini_value(lines, key, value):
         lines.append('\n[Mod]\n%s = %s\n' % (key, value))
 
 
-def nioh3_fnv1a64(data):
-    h = 0xCBF29CE484222325
-    for b in data:
-        h ^= b
-        h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
-    return h
-
-
-def nioh3_compute_match(obj):
-    """Recompute the loader's match string from the original dump buffers."""
-    vb_path = obj.get('3DMigoto:Nioh3SourceVB')
-    ib_path = obj.get('3DMigoto:Nioh3SourceIB')
-    # Older imports stored the (bin, txt) pair instead of the bin path.
-    while isinstance(vb_path, (list, tuple)) and vb_path:
-        vb_path = vb_path[0]
-    while isinstance(ib_path, (list, tuple)) and ib_path:
-        ib_path = ib_path[0]
-    if not vb_path or not ib_path or not os.path.isfile(vb_path) or not os.path.isfile(ib_path):
-        return None
-    stride = int(obj.get('3DMigoto:VB0Stride', obj.get('3DMigoto:VBStride', 0)) or 0)
-    if stride <= 0:
-        return None
-    ib_format = obj.get('3DMigoto:IBFormat', 'DXGI_FORMAT_R16_UINT')
-    index32 = 'R32' in ib_format
-    ib = open(ib_path, 'rb').read()
-    if not ib:
-        return None
-    count = len(ib) // (4 if index32 else 2)
-    if count == 0:
-        return None
-    fmt = '<%d%s' % (count, 'I' if index32 else 'H')
-    indices = struct.unpack(fmt, ib[:count * (4 if index32 else 2)])
-    restart = 0xFFFFFFFF if index32 else 0xFFFF
-    used = [i for i in indices if i != restart]
-    if not used:
-        return None
-    first = min(used)
-    last = max(used)
-    vertex_count = last - first + 1
-    vb = open(vb_path, 'rb').read()
-    offset = first * stride
-    size = vertex_count * stride
-    if offset + size > len(vb):
-        return None
-    vb_hash = nioh3_fnv1a64(vb[offset:offset + size])
-    ib_hash = nioh3_fnv1a64(ib)
-    return '%d:%d:%d:0x%016X:0x%016X:%d:%d' % (
-        count, stride, 0, vb_hash, ib_hash, first, vertex_count)
-
-
-
-# ---------------------------------------------------------------------------
 # NVIDIA Texture Tools Exporter integration
-# ---------------------------------------------------------------------------
-
 NIOH3_NVTT_DEFAULT = r'C:\Program Files\NVIDIA Corporation\NVIDIA Texture Tools\nvtt_export.exe'
 
 
@@ -3871,18 +3817,19 @@ class MIGOTO_OT_Nioh3ExportMod(bpy.types.Operator):
             if os.path.exists(ini_path):
                 lines = io.open(ini_path, encoding='utf-8').readlines()
             else:
-                lines = ['[Mod]\n', 'Enabled = 1\n',
-                         'match = 0:0:0:0x0:0x0:0:0\n',
-                         '; hide = <count:stride:start:VBhash:IBhash:firstVertex:vertexCount>  (optional; F10 in game copies a draw\'s match)\n']
-            nioh3_set_ini_value(lines, 'Enabled', '1')
+                lines = ['[Mod]\n', 'Enabled = 0\n', 'GeometryKey = \n']
+            if not any(re.match(r'^\s*GeometryKey\s*=\s*(?:0x)?(?!0+\s*$)[0-9a-f]{1,16}\s*$', line, re.I)
+                       for line in lines):
+                nioh3_set_ini_value(lines, 'Enabled', '0')
+                self.report({'WARNING'}, 'No GeometryKey. Copy it with F10 before enabling the package.')
             nioh3_set_ini_value(lines, 'vb', rel_vb)
             nioh3_set_ini_value(lines, 'ib', rel_ib)
             nioh3_set_ini_value(lines, 'fmt', rel_fmt)
-            if not any(line.strip().lower().startswith('; hide') for line in lines):
+            if not any(line.strip().lower().startswith('; hidegeometrykey') for line in lines):
                 for i, line in enumerate(lines):
                     if line.split('=', 1)[0].strip().lower() == 'fmt':
                         lines.insert(i + 1,
-                                     "; hide = <count:stride:start:VBhash:IBhash:firstVertex:vertexCount>  (optional; F10 in game copies a draw's match)\n")
+                                     '; HideGeometryKey = <0x...>  (F10)\n')
                         break
             with io.open(ini_path, 'w', encoding='utf-8', newline='') as f:
                 f.writelines(lines)

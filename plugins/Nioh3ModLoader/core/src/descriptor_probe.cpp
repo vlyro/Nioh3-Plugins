@@ -310,7 +310,7 @@ void HookDrawIndexed(void* self, uint32_t count, uint32_t instances, uint32_t st
     DisarmTextureOverrides();
   }
   if (g_origDrawIndexed != nullptr) {
-    const bool direct = g_config.geometryKeyRouting && BeginGeometryKeyDraw(self, count, start, baseVertex);
+    const bool direct = BeginGeometryKeyDraw(self, count, start, baseVertex);
     g_origDrawIndexed(self, count, instances, start, baseVertex, startInstance);
     if (direct) EndGeometryKeyDraw(self);
   }

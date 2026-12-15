@@ -1,12 +1,12 @@
 // Shared constants and module helpers for the single-draw mod loader.
 //
-// The plugin only needs three things:
+// Core modules:
 //   module_utils.cpp      address resolution and .text validation
 //   config.*              Nioh3ModLoader.ini entry points
 //   draw_table.*          the aggregated draw table used by F7/F8
-//   ktgl_views.*          KTGL vertex / index views built around our own buffers
+//   geometry_probe.*      model and packet identity registry
 //   own_mesh.*            GpuBufferCreate/MapMode hooks and our buffer upload
-//   tokens.*              the token handler hooks (3C/3D/6A/69)
+//   tokens.*              the draw token hooks (6A/69)
 //   main.cpp              plugin entry point and the background worker
 #pragma once
 

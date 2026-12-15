@@ -8,7 +8,6 @@
 #include "draw_selection.h"
 #include "geometry_probe.h"
 #include "plugin.h"
-#include "resource_export.h"
 
 namespace {
 
@@ -17,8 +16,6 @@ HWND g_window = nullptr;
 HFONT g_font = nullptr;
 std::wstring g_text;
 ULONGLONG g_lastUpdate = 0;
-uint32_t g_matchRow = UINT32_MAX;
-std::string g_matchText;
 
 // Aggregate result of the most recent export, so one texture's report cannot be hidden by a
 // later one.
@@ -57,13 +54,6 @@ std::wstring CurrentText() {
   SelectedDraw draw;
   if (!GetSelectedDraw(draw)) return L"Nioh3 ModLoader | no valid selection";
   const auto identity = geometry_probe::Identify({draw.vb[0], draw.ib}, draw.count, draw.start, draw.stride);
-  if (identity.key) {
-    g_matchRow = draw.rowIndex;
-    g_matchText.clear();
-  } else if (draw.rowIndex != g_matchRow) {
-    g_matchRow = draw.rowIndex;
-    if (!BuildSelectedDrawMatch(g_matchText)) g_matchText.clear();
-  }
   const uint32_t zeroTiles = g_coverageZeroTiles.load(std::memory_order_relaxed);
   const uint32_t total = g_coverageTotal.load(std::memory_order_relaxed);
   const bool exportFailed = g_coverageFailed.load(std::memory_order_relaxed);
@@ -81,13 +71,9 @@ std::wstring CurrentText() {
                 draw.rowIndex, static_cast<unsigned long long>(draw.hits), draw.count, draw.start,
                 draw.stride);
   std::wstring combined = text;
-  if (identity.key || !g_matchText.empty()) {
-    wchar_t matchLine[256] = {};
-    std::swprintf(matchLine, sizeof(matchLine) / sizeof(matchLine[0]),
-                  identity.key ? L"\nGeometryKey = %hs" : L"\nmatch = %hs",
-                  identity.key ? geometry_probe::KeyText(identity.key).c_str() : g_matchText.c_str());
-    combined += matchLine;
-  }
+  const auto key = geometry_probe::KeyText(identity.key);
+  combined += L"\nGeometryKey = ";
+  combined += key.empty() ? L"unavailable" : std::wstring(key.begin(), key.end());
   if (total != 0) {
     const uint64_t hash = g_coverageHash.load(std::memory_order_relaxed);
     wchar_t coverage[192] = {};
@@ -125,23 +111,20 @@ void SetTextureCoverageReport(uint64_t resource, uint32_t zeroTiles, uint32_t to
   g_coverageStamp = GetTickCount64();
 }
 
-void CopySelectedMatchToClipboard() {
-  std::string match;
+void CopySelectedKeyToClipboard() {
   SelectedDraw draw;
   if (!GetSelectedDraw(draw) || draw.kind != 1) return;
-  if (!(GetAsyncKeyState(VK_SHIFT) & 0x8000)) {
-    match = geometry_probe::KeyText(geometry_probe::Identify(
-        {draw.vb[0], draw.ib}, draw.count, draw.start, draw.stride).key);
-  }
-  if (match.empty() && !BuildSelectedDrawMatch(match)) return;
+  const auto key = geometry_probe::KeyText(geometry_probe::Identify(
+      {draw.vb[0], draw.ib}, draw.count, draw.start, draw.stride).key);
+  if (key.empty()) return;
   if (!OpenClipboard(g_window)) return;
   EmptyClipboard();
-  const SIZE_T bytes = match.size() + 1;
+  const SIZE_T bytes = key.size() + 1;
   HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
   if (memory != nullptr) {
     void* data = GlobalLock(memory);
     if (data != nullptr) {
-      std::memcpy(data, match.c_str(), bytes);
+      std::memcpy(data, key.c_str(), bytes);
       GlobalUnlock(memory);
       if (SetClipboardData(CF_TEXT, memory)) memory = nullptr;
     }

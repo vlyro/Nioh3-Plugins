@@ -1,8 +1,6 @@
 #include "plugin.h"
-#include "config.h"
 #include "geometry_probe.h"
 #include "geometry_signature.h"
-#include <array>
 #include <mutex>
 #include <safetyhook.hpp>
 
@@ -14,10 +12,6 @@ std::mutex guard;
 std::atomic<bool> active{false};
 std::atomic<uint64_t> faults{}, built{}, released{}, skipped{}, failed{};
 SafetyHookMid assembled, cleanup;
-constexpr const char* names[] = {"missing", "ambiguous", "learned", "match", "changed",
-                                 "conflict", "different", "untrained"};
-uint64_t results[std::size(names)]{};
-
 template<class T = uintptr_t> T Read(uintptr_t address) {
   T value;
   std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(value));
@@ -58,7 +52,7 @@ std::vector<Record> Capture(uintptr_t model) {
       const uint64_t words[] = {tag, j, k, raw, group, vbSize, ibSize};
       rows.push_back({{vb, ib}, GeometryHashBytes(words, sizeof(words)), tag, j, k,
                       Read<uint32_t>(p + 0x20), Read<uint32_t>(p + 0x1C),
-                      SourceSet::Capture(vb, ib), 0});
+                      Fingerprint::Capture({vb, ib}), 0});
     }
   }
   return rows;
@@ -100,12 +94,12 @@ void Watch(Listener listener) {
 }
 
 Identity Identify(Pair pair, uint32_t count, uint32_t start, uint32_t stride) noexcept {
-  if (!active.load() || !g_config.geometryKeyRouting) return {};
+  if (!active.load()) return {};
   try {
     std::lock_guard lock(guard);
     const auto* r = index.Lookup({pair, start, count});
-    if (r && r->Allows(count, start, stride, 0) && SourceSet::VbStillLive(r->source) &&
-        SourceSet::IbStillLive(r->source)) return {r->key, r->generation};
+    if (r && r->Allows(count, start, stride, 0) && Fingerprint::Capture(pair) == r->source)
+      return {r->key, r->generation};
   } catch (...) { ++faults; }
   return {};
 }
@@ -122,36 +116,16 @@ void Install() noexcept {
       if (cleanup) assembled = safetyhook::create_mid(finish, OnAssembly);
       active.store(assembled && cleanup);
     }
-    _MESSAGE("%s: geometry probe active=%d GeometryKeyRouting=%d GeometryKeyAudit=%d", kPluginName,
-             active.load(), g_config.geometryKeyRouting, g_config.geometryKeyAudit);
-  } catch (...) { ++faults; }
-}
-
-void Compare(PacketBinding binding, Signature expected, bool accepted) noexcept {
-  if (!active.load() || !expected.vb || !expected.ib) return;
-  try {
-    Record r{};
-    Result result;
-    uint64_t n;
-    {
-      std::lock_guard lock(guard);
-      result = index.Compare(binding, expected, accepted, r);
-      n = ++results[static_cast<size_t>(result)];
-    }
-    if (n <= 16 || result == Result::Learned || result == Result::Changed)
-      _MESSAGE("%s: geometry probe %s accepted=%d tag=%08X:%u:%u key=%016llX vb=%llX ib=%llX expected=%llX:%llX",
-               kPluginName, names[static_cast<size_t>(result)], accepted, r.tag, r.object, r.packet,
-               r.key, binding.pair.vb, binding.pair.ib, expected.vb, expected.ib);
+    _MESSAGE("%s: GeometryKey registry active=%d", kPluginName, active.load());
   } catch (...) { ++faults; }
 }
 
 void Log() noexcept {
   try {
     std::lock_guard lock(guard);
-    _MESSAGE("%s: geometry probe active=%d built=%llu removed=%llu live=%zu records=%zu skipped=%llu failed=%llu faults=%llu missing=%llu ambiguous=%llu learned=%llu match=%llu changed=%llu conflict=%llu different=%llu untrained=%llu",
+    _MESSAGE("%s: GeometryKey registry active=%d built=%llu removed=%llu live=%zu records=%zu skipped=%llu failed=%llu faults=%llu",
              kPluginName, active.load(), built.load(), released.load(), index.Size(), index.Records(),
-             skipped.load(), failed.load(), faults.load(), results[0], results[1], results[2], results[3],
-             results[4], results[5], results[6], results[7]);
+             skipped.load(), failed.load(), faults.load());
   } catch (...) { ++faults; }
 }
 }  // namespace geometry_probe

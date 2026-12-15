@@ -33,6 +33,13 @@ static void RunBatchCaptureTests() {
 static void RunSharedPacketTests() {
   using namespace geometry_probe;
   const Pair pair{0x1000, 0x2000};
+  if (!MatchesListSwitch(2, 2, pair, pair, 32, 32, 0) ||
+      MatchesListSwitch(2, 1, pair, pair, 32, 32, 0) ||
+      MatchesListSwitch(0, 0, pair, pair, 32, 32, 0) ||
+      MatchesListSwitch(2, 2, pair, {1, pair.ib}, 32, 32, 0) ||
+      MatchesListSwitch(2, 2, pair, {pair.vb, 1}, 32, 32, 0) ||
+      MatchesListSwitch(2, 2, pair, pair, 32, 16, 0) ||
+      MatchesListSwitch(2, 2, pair, pair, 32, 32, 4)) std::abort();
   const Record a{pair, 0xBDD211FE2838412Bull, 0x653FF1CB, 0, 0, 264, 0};
   const Record b{pair, 0x3859C51BE8AB811Aull, 0xC6928E6A, 1, 0, 234, 264};
   const Record c{pair, 0x836C1C6EB757E89Dull, 0x27E52B09, 2, 0, 126, 498};
@@ -72,9 +79,6 @@ static void RunSharedPacketTests() {
 
 static void RunGeometryProbeTests() {
   using namespace geometry_probe;
-  static_assert(!Config{}.geometryIdentityProbe);
-  static_assert(Config{}.geometryKeyRouting && Config{}.applyGeometry);
-  static_assert(!Config{}.geometryKeyAudit);
   if (!IsStrideField("vb0stride") || !IsStrideField("stride") || IsStrideField("vb1stride")) std::abort();
   if (KeyText(0) != "" || KeyText(1) != "0x0000000000000001" ||
       ParseKey(KeyText(0x55103588237F4F35ull)) != 0x55103588237F4F35ull) std::abort();
@@ -82,51 +86,29 @@ static void RunGeometryProbeTests() {
       CanHide(2,2,4,3) || CanHide(2,2,0,0)) std::abort();
   if (ParseKey("0xB4D09E2DED2A6812") != 0xB4D09E2DED2A6812ull || ParseKey("ff") != 255 ||
       ParseKey("0x") || ParseKey("1z") || ParseKey("-1") || ParseKey("10000000000000000")) std::abort();
-  Index index;
-  Record out{};
-  const Signature expected{11, 12};
-  const Pair a{1, 2}, b{3, 4};
-  auto check = [&](Pair p, bool accepted, Result wanted) {
-    if (index.Compare({p,0,0}, expected, accepted, out) != wanted) std::abort();
-  };
-  check(a, true, Result::Missing);
-  index.Publish(1, {{a, 42}});
-  if (index.Lookup({a,0,0}) != index.Unique(42) || index.Lookup({b,0,0})) std::abort();
-  if (!index.Unique(42) || index.Unique(42)->pair != a) std::abort();
-  const auto generation = index.Unique(42)->generation;
-  check(a, false, Result::Untrained);
-  check(a, true, Result::Learned);
-  index.Publish(2, {{b, 42}});
-  if (index.Lookup({a,0,0}) || index.Lookup({b,0,0})) std::abort();
-  if (index.Unique(42)) std::abort();
-  check(b, true, Result::Ambiguous);
-  index.Remove(1);
-  check(b, true, Result::Match);
-  check(b, false, Result::Conflict);
-  if (index.Compare({b,0,0}, {11, 13}, true, out) != Result::Conflict) std::abort();
-  index.Publish(2, {{b, 43}, {b, 44}});
-  if (index.Lookup({b,0,0})) std::abort();
-  if (index.Unique(43) || index.Unique(44)) std::abort();
-  check(b, true, Result::Ambiguous);
-  index.Publish(2, {{a, 45}});
-  if (index.Unique(42) || !index.Unique(45) || index.Unique(45)->generation == generation) std::abort();
-  Record r = *index.Unique(45);
+  static_assert(Config{}.applyGeometry && Config{}.copyKeyHotkey == VK_F10);
+  if (ParseKey("") || ParseKey("0") || ParseKey("468:32:0") ||
+      Exportable({}, {}, true) || Exportable({1,2}, {1,3}, true) ||
+      Exportable({1,2}, {1,2}, false) || !Exportable({1,2}, {1,2}, true)) std::abort();
+  uint64_t vb[12]{}, ib[10]{};
+  vb[2] = 3;
+  vb[11] = 96;
+  ib[2] = 4;
+  ib[9] = (57ull << 32) | 8;
+  Record r{};
+  r.pair = {reinterpret_cast<uintptr_t>(vb), reinterpret_cast<uintptr_t>(ib)};
+  r.source = Fingerprint::Capture(r.pair);
+  if (r.source != Fingerprint{3,96,4,8,57}) std::abort();
+  ++vb[2];
+  if (r.source == Fingerprint::Capture(r.pair)) std::abort();
   r.count = 3;
   r.start = 1;
-  if (!r.FitsPackage(32,0,0,32) || !r.FitsPackage(32,3,1,32) || r.FitsPackage(32,0,0,116) ||
-      r.FitsPackage(32,3,0,32) || r.FitsPackage(32,1,1,32)) std::abort();
-  r.source = {1, 2, 3, 96, 4, 8, 57};
   if (!r.Allows(3, 1, 32, 0) || r.Allows(3, 1, 32, 4) || r.Allows(3, 0, 32, 0) ||
       r.Allows(4, 1, 32, 0) || r.Allows(3, 1, 0, 0)) std::abort();
   r.source.ibFormat = 42;
   if (r.Allows(3, 1, 32, 0)) std::abort();
   r.start = UINT32_MAX;
   if (r.Allows(3, UINT32_MAX, 32, 0)) std::abort();
-  check(b, true, Result::Missing);
-  check(a, false, Result::Different);
-  check(a, true, Result::Changed);
-  index.Remove(2);
-  if (index.Size() || index.Records()) std::abort();
 }
 
 static void RunTableRouteTests() {
@@ -235,7 +217,6 @@ static void RunTableRouteTests() {
 
 void RunDrawSelectionTests();
 void RunDdsExportCoverageTests();
-void RunSourceSetTests();
 
 int main() {
   RunSharedPacketTests();
@@ -244,6 +225,5 @@ int main() {
   RunTableRouteTests();
   RunDrawSelectionTests();
   RunDdsExportCoverageTests();
-  RunSourceSetTests();
   return 0;
 }

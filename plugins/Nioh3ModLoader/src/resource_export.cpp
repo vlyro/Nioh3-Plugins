@@ -232,43 +232,6 @@ uint32_t ExportBoundTextures(const std::filesystem::path& directory,
 
 }  // namespace
 
-bool BuildSelectedDrawMatch(std::string& out) {
-  out.clear();
-  SelectedDraw draw;
-  if (!GetSelectedDraw(draw) || draw.kind != 1 || draw.ib == 0 || draw.vb[0] == 0 ||
-      draw.count == 0 || draw.stride == 0) {
-    return false;
-  }
-  const uint32_t indexFormat = ReadValue<uint32_t>(draw.ib + 0x4C);
-  if (indexFormat != 42 && indexFormat != 57) return false;
-  const bool index32 = indexFormat == 42;
-  const uint32_t indexBytes = index32 ? 4 : 2;
-  GpuReadback reader;
-  std::string error;
-  if (!reader.Initialize(error)) return false;
-  std::vector<uint8_t> indices;
-  if (!ReadViewBuffer(reader, draw.ib, false, static_cast<uint64_t>(draw.start) * indexBytes,
-                      static_cast<uint64_t>(draw.count) * indexBytes, indices, error)) {
-    return false;
-  }
-  uint32_t first = 0;
-  uint32_t last = 0;
-  if (!GeometryIndexRange(indices.data(), draw.count, index32, first, last)) return false;
-  const uint32_t vertexCount = last - first + 1;
-  uint64_t vbHash = 0;
-  uint64_t ibHash = 0;
-  if (!ReadGeometrySignatures(draw.vb[0], draw.ib, draw.count, draw.stride, draw.start, first,
-                              vertexCount, vbHash, ibHash, error)) {
-    return false;
-  }
-  char text[160] = {};
-  std::snprintf(text, sizeof(text), "%u:%u:%u:0x%016llX:0x%016llX:%u:%u", draw.count,
-                draw.stride, draw.start, static_cast<unsigned long long>(vbHash),
-                static_cast<unsigned long long>(ibHash), first, vertexCount);
-  out = text;
-  return true;
-}
-
 namespace {
 
 // One draw -> one mesh set inside `directory`, which the caller has already created:
@@ -374,24 +337,17 @@ bool ExportOneDraw(const SelectedDraw& draw, const std::vector<DrawBoundTexture>
     if (!duplicate) selectedBindings.push_back(binding);
   }
 
-  char match[256] = {};
-  std::snprintf(match, sizeof(match), "%u:%u:%u:0x%016llX:0x%016llX:%u:%u", draw.count,
-                draw.stride, draw.start, static_cast<unsigned long long>(vbHash),
-                static_cast<unsigned long long>(ibHash), firstVertex, vertexCount);
-  const bool identified = stable && currentVbHash == vbHash && currentIbHash == ibHash &&
-                          vbHash != 0 && ibHash != 0;
+  const bool stableBuffers = stable && currentVbHash == vbHash && currentIbHash == ibHash &&
+                             vbHash != 0 && ibHash != 0;
+  const auto current = geometry_probe::Identify({draw.vb[0], draw.ib}, draw.count, draw.start, draw.stride);
+  const bool identified = geometry_probe::Exportable(identity, current, stableBuffers);
   std::ostringstream config;
   config << "[Mod]\nEnabled = " << (identified ? 1 : 0) << "\n";
-  if (identified && identity.key && identity == geometry_probe::Identify(
-          {draw.vb[0], draw.ib}, draw.count, draw.start, draw.stride)) {
-    config << "GeometryKey = " << geometry_probe::KeyText(identity.key) << "\n";
-  }
-  config << "match = " << match << "\n"
+  config << "GeometryKey = " << geometry_probe::KeyText(identified ? identity.key : 0) << "\n"
          << "vb = " << prefix << ".vb\n"
          << "ib = " << prefix << ".ib\n"
          << "fmt = " << prefix << ".fmt\n"
-         << "; HideGeometryKey = <0x...>  (F10)\n"
-         << "; hide = <count:stride:start:VBhash:IBhash:firstVertex:vertexCount>  (Shift+F10)\n";
+         << "; HideGeometryKey = <0x...>  (F10)\n";
   if (chosenPsHash != 0) {
     char hash[32] = {};
     std::snprintf(hash, sizeof(hash), "0x%016llX", static_cast<unsigned long long>(chosenPsHash));
@@ -425,8 +381,8 @@ bool ExportOneDraw(const SelectedDraw& draw, const std::vector<DrawBoundTexture>
     return false;
   }
   if (!identified) {
-    _MESSAGE("%s: export %s: signature is not stable (%s); package is disabled", kPluginName,
-             label.c_str(), stabilityError.c_str());
+    _MESSAGE("%s: export %s disabled: %s (%s)", kPluginName, label.c_str(),
+             stableBuffers ? "GeometryKey unavailable or changed" : "unstable buffers", stabilityError.c_str());
   } else if (textureIssues != 0) {
     _MESSAGE("%s: export %s INCOMPLETE: texture-issues=%u; "
              "package remains enabled for modder review -> %s",

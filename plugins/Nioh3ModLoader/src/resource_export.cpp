@@ -15,6 +15,7 @@
 #include "descriptor_probe.h"
 #include "draw_selection.h"
 #include "geometry_signature.h"
+#include "geometry_probe.h"
 #include "gpu_readback.h"
 #include "plugin.h"
 #include "root_signature_capture.h"
@@ -280,6 +281,7 @@ namespace {
 bool ExportOneDraw(const SelectedDraw& draw, const std::vector<DrawBoundTexture>& textures,
                    const std::string& label, const std::filesystem::path& directory,
                    const std::string& prefix) {
+  const auto identity = geometry_probe::Identify({draw.vb[0], draw.ib}, draw.count, draw.start, draw.stride);
   const uint32_t indexBytes = ReadValue<uint32_t>(draw.ib + 0x4C) == 42 ? 4 : 2;
   const bool index32 = indexBytes == 4;
   const uint64_t vbSize = ReadValue<uint64_t>(draw.vb[0] + 0x58);
@@ -379,12 +381,17 @@ bool ExportOneDraw(const SelectedDraw& draw, const std::vector<DrawBoundTexture>
   const bool identified = stable && currentVbHash == vbHash && currentIbHash == ibHash &&
                           vbHash != 0 && ibHash != 0;
   std::ostringstream config;
-  config << "[Mod]\nEnabled = " << (identified ? 1 : 0) << "\n"
-         << "match = " << match << "\n"
+  config << "[Mod]\nEnabled = " << (identified ? 1 : 0) << "\n";
+  if (identified && identity.key && identity == geometry_probe::Identify(
+          {draw.vb[0], draw.ib}, draw.count, draw.start, draw.stride)) {
+    config << "GeometryKey = " << geometry_probe::KeyText(identity.key) << "\n";
+  }
+  config << "match = " << match << "\n"
          << "vb = " << prefix << ".vb\n"
          << "ib = " << prefix << ".ib\n"
          << "fmt = " << prefix << ".fmt\n"
-         << "; hide = <count:stride:start:VBhash:IBhash:firstVertex:vertexCount>  (optional; F10 in game copies a draw's match)\n";
+         << "; HideGeometryKey = <0x...>  (F10)\n"
+         << "; hide = <count:stride:start:VBhash:IBhash:firstVertex:vertexCount>  (Shift+F10)\n";
   if (chosenPsHash != 0) {
     char hash[32] = {};
     std::snprintf(hash, sizeof(hash), "0x%016llX", static_cast<unsigned long long>(chosenPsHash));

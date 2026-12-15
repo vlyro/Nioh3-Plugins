@@ -35,6 +35,14 @@ struct DrawBoundTexture {
   std::string resourceName;
   bool cube = false;
   bool pixelShaderExact = false;
+
+  // Each exported draw needs its own binding, even when two parts share a material.
+  bool SameCapture(const DrawBoundTexture& other) const {
+    return drawCount == other.drawCount && drawStart == other.drawStart &&
+           drawVb == other.drawVb && drawIb == other.drawIb && modelPart == other.modelPart &&
+           resource == other.resource && shaderRegister == other.shaderRegister &&
+           registerSpace == other.registerSpace && pipeline == other.pipeline;
+  }
 };
 
 void ObserveDrawBindingCommandList(void* commandList);

@@ -22,6 +22,13 @@ void InitializeModLoader();
 void PollMods(bool force);
 void LogMods();
 
+// Keyed draws resolve the original packet at token replay. Only the matching
+// DrawIndexedInstanced call binds our buffers, then restores the engine views.
+void ArmGeometryKey(const DrawSample& sample, uint32_t count, uint32_t start, void* ctx);
+void DisarmGeometryKey();
+bool BeginGeometryKeyDraw(void* list, uint32_t& count, uint32_t& start, int32_t baseVertex);
+void EndGeometryKeyDraw(void* list);
+
 // Called on the replay thread from the draw token, consumed by descriptor_probe in the
 // D3D12 DrawIndexedInstanced hook on the same thread.
 void ArmTextureOverrides(const DrawSample& sample, uint32_t count, uint32_t start);
@@ -29,7 +36,7 @@ uint32_t ArmedTextureOverrides(TextureOverrideArm* arms, uint32_t capacity);
 void DisarmTextureOverrides();
 bool HasArmedTextures();
 
-// Token-layer replacement for the draws that match a package.
+// Legacy match-only packages use token-layer replacement.
 //
 // The 3C/3D payload's view pointer is replaced with our own KTGL view, so the engine's own bind
 // handler issues the D3D12 call and the draw token only rewrites the index range. The rewritten

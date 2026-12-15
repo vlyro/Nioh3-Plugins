@@ -80,9 +80,14 @@ void LoadConfig(const char* pluginsDirectory) {
   g_config.applyTextures = GetPrivateProfileIntA(kSection, "ApplyTextures", 1, g_iniPath) != 0;
   g_config.textureTableRouting = GetPrivateProfileIntA(kSection, "TextureTableRouting", 1, g_iniPath) != 0;
   g_config.frameStats = GetPrivateProfileIntA(kSection, "FrameStats", 0, g_iniPath) != 0;
+  g_config.geometryIdentityProbe =
+      GetPrivateProfileIntA(kSection, "GeometryIdentityProbe", 0, g_iniPath) != 0;
+  g_config.geometryKeyRouting =
+      GetPrivateProfileIntA(kSection, "GeometryKeyRouting", Config{}.geometryKeyRouting, g_iniPath) != 0;
+  g_config.geometryKeyAudit = GetPrivateProfileIntA(kSection, "GeometryKeyAudit", 0, g_iniPath) != 0;
 
-  _MESSAGE("%s: config flags geometry=%d hideUnverified=%d textures=%d TextureTableRouting=%d FrameStats=%d",
-           kPluginName, g_config.applyGeometry, g_config.hideUnverifiedDraw, g_config.applyTextures,
+  _MESSAGE("%s: config flags geometry=%d GeometryKeyRouting=%d legacyHideUnverified=%d textures=%d TextureTableRouting=%d FrameStats=%d",
+           kPluginName, g_config.applyGeometry, g_config.geometryKeyRouting, g_config.hideUnverifiedDraw, g_config.applyTextures,
            g_config.textureTableRouting, g_config.frameStats);
   _MESSAGE("%s: config %s | F9=%d F12=%d F7=%d F8=%d F5=%d F6=%d F10=%d", kPluginName, g_iniPath,
            g_config.hotkey, g_config.exportHotkey, g_config.selectPreviousHotkey,

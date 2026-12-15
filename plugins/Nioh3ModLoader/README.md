@@ -6,20 +6,23 @@
    闪烁、隐藏（F6）和导出（F12）都按这个批量走。
 2. **导出**：F12 把当前批量导出到 `<游戏>/Nioh3ModLoader_exports/Export_<时间戳>/`。每个 draw 一套
    `0.vb` / `0.ib` / `0.fmt` / `0.ini` / `0_textures/`（`1.*`、`2.*` … 依次编号），贴图是原始的
-   DDS，`.ini` 里带 draw 签名和每个 `ps-tN` 的贴图属性。
+   DDS，`.ini` 里带可用的 `GeometryKey`、兼容签名和每个 `ps-tN` 的贴图属性。
 3. **改模型**：把 `Export_<时间戳>` 目录用 Blender 的
    `tool/blender_3dmigoto_nioh3.py` 导入（`3DMigoto raw buffers (.vb + .ib)`，选中目录里的 `*.vb`
    可一次批量导入），编辑网格/UV 后，用同一插件的 `Nioh 3 Mod Geometry (.vb/.ib/.fmt)` 导出回
    同一个包（它会写 `meshes/<编号>.vb` 并就地更新对应 `<编号>.ini`）；需要替换贴图时用
    `Encode Object Textures (NVTT)` 或直接替换 `<编号>_textures/` 里的 DDS。
-4. **加载**：把 `Export_<时间戳>` 目录（或改好的整个包）放进 `<游戏>/mods`，按 F9 重载；插件按
-   draw 签名匹配后替换 VB/IB，并按 `ps-tN` 覆盖该 draw 的贴图。
+4. **加载**：把改好的包放进 `<游戏>/mods`，按 F9 重载。默认按 `GeometryKey` 匹配并替换 VB/IB，按 `ps-tN` 覆盖贴图。不要同时启用相同键的两份包。
 
 ## 安装与配置
 
 将 DLL 和 [Nioh3ModLoader.ini](Nioh3ModLoader.ini) 放入游戏的 `plugins` 目录。不要与 `MeshTokenProbe` 同时启用，两者使用同一批 token handler。配置使用无 BOM 文本，不加行内注释。修改插件配置后重启，检查 `logs/Nioh3ModLoader.log` 中的 `config flags`；F9 只重新扫描 mod 包。
 
-默认 `Enabled=1`、`ApplyGeometry=1`、`HideUnverifiedDraw=1`、`ApplyTextures=1`、`TextureTableRouting=1`。将后两项中的任一项设为 `0` 会停用替换 DDS 的上传与绑定，仍保留 F12 的原图追踪。旧版原地写入、Tile Rewrite、拦截上传和格式重编码已删除，没有旧路径回退。
+默认 `Enabled=1`、`ApplyGeometry=1`、`GeometryKeyRouting=1`、`ApplyTextures=1`、`TextureTableRouting=1`。旧配置缺少 `GeometryKeyRouting` 时默认开启；显式设为 `0` 时只加载带 `match` 的包。将 `ApplyTextures` 或 `TextureTableRouting` 设为 `0` 会停用替换 DDS 的上传与绑定，仍保留 F12 的原图追踪。
+
+带键包按模型装配和注销更新绑定，不等待 GPU 内容回读。键缺失、冲突或范围不符时保留原绘制，不自动切回签名匹配。`HideUnverifiedDraw=1` 仅影响旧 `match` 路径。`GeometryIdentityProbe=0` 和 `GeometryKeyAudit=0` 默认关闭旧包身份探测和带键包签名对照。
+
+日志 `geometry v4` 中，`active/configured` 是当前关联数和配置键数，`directApplied` 是实际替换次数。`hideActive` 表示隐藏目标的关联情况，`directHide` 才是实际隐藏次数。`ambiguous` 是当前无法唯一解析的配置键数，`guarded` 是累计保护拒绝次数。
 
 ## 热键
 
@@ -27,7 +30,7 @@
 - **F6**：停止闪烁，并隐藏/恢复当前批量（隐藏时 draw 的索引数被置 0，只影响当前帧）。
 - **F7 / F8**：上一个 / 下一个候选 draw，按住连发。
 - **F9**：重新扫描 `mods` 并清除当前点选，未改动的 DDS 复用已有上传。
-- **F10**：复制当前 draw 的 `match` 到剪贴板。
+- **F10**：复制 HUD 显示的 `GeometryKey` 值（含 `0x`），无唯一键时复制旧 `match`。**Shift+F10** 强制复制旧 `match`。
 - **F11**：仅 `FrameStats=1` 时运行或取消性能对照。
 - **F12**：导出所选内容。按 PS 反射和根签名定位 SRV，沿引擎原始描述符追踪，不读替换用的临时表。
 
@@ -84,7 +87,21 @@ array = 1
 cube = 0
 ```
 
-- `match` 是 `count:stride:start:VB签名:IB签名:首顶点:顶点数`；加载时先回读当前 draw 的 VB/IB 校验签名，稳定匹配后才替换。
+- `match` 是 `count:stride:start:VB签名:IB签名:首顶点:顶点数`。无键的旧包按此签名校验；带键包保留它可增加范围校验并兼容旧版。
+- 默认 F12 对导出前后同代、唯一且签名稳定的 draw 同时写入 `GeometryKey` 和 `match`。使用键时可省略 `match`，但必须提供含 `stride` 或 `vb0 stride` 的 `fmt`，仍需 `vb` 和 `ib`。
+- `GeometryKeyAudit=0` 默认不回读带键包。设为 `1` 后，含完整 `match` 的带键包按装配代号后台对照，不阻塞替换。无键包仍走旧流程。详见[几何身份记录](analysis/geometry-identity.md)。
+- v4 支持多个子网格共享同一对 VB/IB。运行时用视图对和索引区间区分它们，不改变已有 `GeometryKey`，也不要求填写 `count:stride:start`。同键多记录或同视图同区间对应多条记录时拒绝键路由，F10/F12 保留旧格式。
+- 带键包可添加 `HideGeometryKey`、`HideGeometryKey2` 至 `HideGeometryKey8`。每项优先于同编号 `hide`，只有主包本代已替换、隐藏目标唯一且仍有效才隐藏。键失效时不退回三元组。例：
+
+```ini
+[Mod]
+GeometryKey = 0x107662DF7B80332B
+HideGeometryKey = 0x55103588237F4F35
+vb = meshes/1.vb
+ib = meshes/1.ib
+fmt = meshes/1.fmt
+```
+
 - `hide = count:stride:start` 可以隐藏同模型的重复/合并 draw（例如 28584:32:0），避免原版几何和替换后的几何重叠闪烁；可写 `hide2`、`hide3`。
 - 每条 `[TextureN]` 可以带自己的 `ps_hash`；没有则用 `[Mod]` 的，用来区分同一几何的深度/阴影/主 pass。
 - `format/width/height/mips/array/cube` 是导出记录。替换时按 DDS 头和实时 SRV 判断兼容性。保留格式族、颜色空间和数组层数；一层数组仍按数组绑定。不兼容的槽位保留原图。
@@ -114,6 +131,7 @@ cmake --build build --config Release --target Nioh3ModLoaderConfigTests Nioh3Mod
 ## 逆向记录
 
 - [材质表路由与实测数据](analysis/texture-table-routing.md)
-- [KTGL 与几何绑定](analysis/ktgl-geometry.md)
+- [GeometryKey v4：模型装配、共享缓冲与实测](analysis/geometry-identity.md)
+- [历史：KTGL 与旧包几何绑定](analysis/ktgl-geometry.md)
 - [历史：贴图 token 实验](analysis/texture-token-binding-notes.md)
 - [历史：资源重载和原地写入](analysis/resource-reload-overwrite.md)

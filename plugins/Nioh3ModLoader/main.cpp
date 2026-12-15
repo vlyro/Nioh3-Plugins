@@ -10,6 +10,7 @@
 #include "draw_selection.h"
 #include "draw_table.h"
 #include "frame_stats.h"
+#include "geometry_probe.h"
 #include "ktgl_views.h"
 #include "mod_loader.h"
 #include "own_mesh.h"
@@ -182,6 +183,7 @@ extern "C" __declspec(dllexport) bool nioh3_plugin_initialize(
       return true;
     }
     InitializeDiagnostics(g_module);
+    if (g_config.geometryIdentityProbe || g_config.geometryKeyRouting) geometry_probe::Install();
     InitializeModLoader();
     InstallBufferHooks();
     InstallTextureContentAtDeviceCreation();

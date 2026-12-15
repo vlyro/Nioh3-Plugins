@@ -251,9 +251,7 @@ void CaptureDraw(void* list) {
     if (newCapture) {
       for (const DrawBoundTexture& texture : captured) {
         const auto found = std::find_if(g_captured.begin(), g_captured.end(), [&](const DrawBoundTexture& item) {
-          return item.resource == texture.resource && item.shaderRegister == texture.shaderRegister &&
-                 item.registerSpace == texture.registerSpace && item.modelPart == texture.modelPart &&
-                 item.pipeline == texture.pipeline;
+          return item.SameCapture(texture);
         });
         if (found == g_captured.end()) g_captured.push_back(texture);
       }
@@ -312,7 +310,9 @@ void HookDrawIndexed(void* self, uint32_t count, uint32_t instances, uint32_t st
     DisarmTextureOverrides();
   }
   if (g_origDrawIndexed != nullptr) {
+    const bool direct = g_config.geometryKeyRouting && BeginGeometryKeyDraw(self, count, start, baseVertex);
     g_origDrawIndexed(self, count, instances, start, baseVertex, startInstance);
+    if (direct) EndGeometryKeyDraw(self);
   }
 }
 

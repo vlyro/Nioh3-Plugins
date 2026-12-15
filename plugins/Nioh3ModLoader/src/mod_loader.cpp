@@ -1,6 +1,7 @@
 #include "mod_loader.h"
 
 #include <d3d12.h>
+#include <wrl/client.h>
 
 #include <algorithm>
 #include <atomic>
@@ -16,6 +17,7 @@
 #include "config.h"
 #include "d3d12_texture.h"
 #include "geometry_signature.h"
+#include "geometry_probe.h"
 #include "frame_stats.h"
 #include "ktgl_views.h"
 #include "own_mesh.h"
@@ -47,14 +49,11 @@ struct TextureRule {
   LoadedTexture loaded;
 };
 
-// One hide rule: the duplicate/merged draw that has to be suppressed once the package's replacement
-// geometry is drawn.
-//
-// Which view pair the engine uses for that duplicate changes on a resource reload, so the rule is
-// verified against the *content* of the pair, exactly like ModSlot::sources. The verification used
-// to run inline in the draw hook, on the replay thread, and a readback there is a GPU round trip in
-// the middle of a frame; the draw hook now only asks, and the worker answers.
+// Keyed hides use the current assembly generation. Only legacy hide rules need
+// the range, accepted sources and asynchronous signature probes below.
 struct HideSpec {
+  uint64_t geometryKey = 0;
+  std::atomic<uint64_t> generation{};
   uint32_t count = 0;
   uint32_t stride = 0;
   uint32_t start = 0;
@@ -62,11 +61,7 @@ struct HideSpec {
   uint64_t ibHash = 0;
   uint32_t firstVertex = 0;
   uint32_t vertexCount = 0;
-  // Pairs whose bytes were hashed and matched. `verified` stays as the "has ever matched" flag the
-  // diagnostics report; the accepted set is what the draw hook tests.
   std::atomic<SourceSetPtr> sources{std::shared_ptr<const SourceSet>()};
-  std::atomic<bool> verified{false};
-  std::atomic<bool> everAccepted{false};
   // Probe handoff: the replay thread publishes the pair it just saw, the worker validates it.
   // requestThrottle is replay-thread-only, probeSeen/validateNotBefore are worker-only, so no
   // field here is written by both threads.
@@ -95,9 +90,14 @@ struct HideSpec {
     const bool added = next->Add(SourceSet::Capture(vb, ib));
     if (!added) return false;
     sources.store(SourceSetPtr(next), std::memory_order_release);
-    verified.store(true, std::memory_order_release);
     return true;
   }
+};
+
+struct GeometryAudit {
+  uint64_t generation;
+  uint8_t vb[0x60], ib[0x50];
+  Microsoft::WRL::ComPtr<ID3D12Resource> vertex, index;
 };
 
 struct ModSlot {
@@ -108,11 +108,15 @@ struct ModSlot {
   };
 
   std::string key;
-  std::filesystem::path iniPath;
   std::filesystem::path vbPath;
   std::filesystem::path ibPath;
   std::filesystem::path fmtPath;
   bool enabled = true;
+  uint64_t geometryKey = 0;
+  std::atomic<uint64_t> generation{}, audited{}, appliedGeneration{};
+  std::atomic<std::shared_ptr<GeometryAudit>> audit;
+  D3D12_VERTEX_BUFFER_VIEW directVb{};
+  D3D12_INDEX_BUFFER_VIEW directIb{};
 
   uint32_t count = 0;
   uint32_t stride = 0;
@@ -127,10 +131,7 @@ struct ModSlot {
   std::atomic<bool> ready{false};
   std::atomic<bool> configured{false};
   std::atomic<bool> appliedLogged{false};
-  // The engine hands the same mesh through view objects that change on a resource reload, so the
-  // package is identified by the content hash of the pair that is being drawn and every accepted
-  // pair is remembered here. `Contains` is the whole test: a pair the probe never accepted is not
-  // the mesh this package replaces.
+  // Legacy packages retain accepted view pairs across resource reloads.
   std::atomic<SourceSetPtr> sources{std::shared_ptr<const SourceSet>()};
   std::atomic<uintptr_t> vb{0};
   std::atomic<uintptr_t> ib{0};
@@ -138,17 +139,9 @@ struct ModSlot {
   std::atomic<uint64_t> ibBytes{0};
   std::atomic<uint32_t> indexCount{0};
   std::atomic<bool> index32{false};
-  uint64_t stamp = 0;
   bool buildFailed = false;
   MeshView vbView;
   MeshView ibView;
-  // The reference view used to construct ours is pinned after the first build: the engine may
-  // alternate its own view object per frame, and rebuilding on every switch overwrote a view that
-  // the GPU could still be reading (visible as frame-to-frame flicker).
-  uintptr_t vbViewRef = 0;
-  uintptr_t ibViewRef = 0;
-  // A reload replaces the engine's buffers but not their content. Re-adopting the pair keeps the
-  // views alive without rebuilding them from scratch: the old view object is still valid.
   // deque, not vector: HideSpec holds atomics (no copy/move), and the set is only ever appended to
   // while the package is being parsed.
   std::deque<HideSpec> hides;
@@ -168,7 +161,7 @@ struct ModSlot {
   // readback with a fence wait, so an unverifiable package used to cost frames continuously.
   uint64_t verifyNotBefore = 0;
   uint32_t verifyRounds = 0;
-  uint64_t lastAdoptTick = 0;
+  std::atomic<uint64_t> lastAdoptTick{0};
   uint32_t rejectionNext = 0;
   ProbeRejection rejections[8];
   uint32_t mismatchLogs = 0;
@@ -179,7 +172,18 @@ struct ModSlot {
 
 std::mutex g_mutex;
 std::deque<std::unique_ptr<ModSlot>> g_storage;
-using ModSnapshot = std::vector<ModSlot*>;
+struct ModSnapshot : std::vector<ModSlot*> {
+  std::vector<ModSlot*> legacy, hides;
+  std::unordered_map<uint64_t, ModSlot*> keyed;
+  std::unordered_map<uint64_t, std::pair<ModSlot*, HideSpec*>> keyedHides;
+};
+struct Route { ModSlot* slot; geometry_probe::Record record; HideSpec* hide = nullptr; };
+using Routes = std::unordered_map<geometry_probe::PacketBinding, Route, geometry_probe::Hash>;
+std::atomic<std::shared_ptr<const Routes>> g_routes;
+std::atomic<uint64_t> g_direct{}, g_guarded{}, g_auditOk{}, g_auditFailed{}, g_auditMismatch{};
+std::atomic<size_t> g_ambiguous{};
+std::atomic<uint64_t> g_directHides{};
+std::atomic<size_t> g_activeHides{};
 std::atomic<std::shared_ptr<const ModSnapshot>> g_snapshot{
     std::make_shared<const ModSnapshot>()};
 bool g_initialized = false;
@@ -230,12 +234,72 @@ std::shared_ptr<const ModSnapshot> GetSnapshot() {
   return g_snapshot.load(std::memory_order_acquire);
 }
 
+// Serialized by the model registry. Rebuild only when a configured binding changes.
+void RefreshRoutes(const geometry_probe::Index& index) {
+  const auto mods = GetSnapshot();
+  size_t ambiguous = 0;
+  bool dirty = !g_routes.load();
+  for (auto [key, slot] : mods->keyed) {
+    const auto* r = index.Unique(key);
+    if (!r && index.Present(key)) ++ambiguous;
+    const auto generation = r ? r->generation : 0;
+    if (slot->generation.load() != generation) {
+      slot->generation.store(generation);
+      slot->verified.store(r != nullptr);
+      dirty = true;
+    }
+  }
+  size_t activeHides = 0;
+  for (const auto& [key, target] : mods->keyedHides) {
+    const auto* r = index.Unique(key);
+    if (!r && index.Present(key)) ++ambiguous;
+    if (r) ++activeHides;
+    const auto generation = r ? r->generation : 0;
+    if (target.second->generation.exchange(generation) != generation) dirty = true;
+  }
+  g_activeHides.store(activeHides);
+  g_ambiguous.store(ambiguous);
+  if (!dirty) return;
+  auto routes = std::make_shared<Routes>();
+  for (auto [key, slot] : mods->keyed) {
+    if (const auto* r = index.Unique(key)) routes->emplace(r->Binding(), Route{slot, *r});
+  }
+  for (const auto& [key, target] : mods->keyedHides) {
+    if (const auto* r = index.Unique(key)) routes->emplace(r->Binding(), Route{target.first, *r, target.second});
+  }
+  g_routes.store(routes);
+}
+
 void Publish() {
   auto next = std::make_shared<ModSnapshot>();
   for (auto& slot : g_storage) {
-    if (slot->configured.load(std::memory_order_acquire)) next->push_back(slot.get());
+    if (!slot->configured.load()) continue;
+    next->push_back(slot.get());
+    if (!slot->enabled) continue;
+    bool legacyHide = false;
+    for (auto& hide : slot->hides) {
+      if (!hide.geometryKey) legacyHide = true;
+      else if (!next->keyedHides.try_emplace(hide.geometryKey, slot.get(), &hide).second) {
+        next->keyedHides[hide.geometryKey] = {};
+        _MESSAGE("%s: duplicate HideGeometryKey=%016llX disabled", kPluginName, hide.geometryKey);
+      }
+    }
+    if (legacyHide) next->hides.push_back(slot.get());
+    if (!slot->geometryKey) next->legacy.push_back(slot.get());
+    else if (!next->keyed.emplace(slot->geometryKey, slot.get()).second) {
+      next->keyed[slot->geometryKey] = nullptr;
+      _MESSAGE("%s: duplicate GeometryKey=%016llX disabled", kPluginName, slot->geometryKey);
+    }
   }
+  std::erase_if(next->keyedHides, [&](const auto& entry) {
+    return !entry.second.first || next->keyed.contains(entry.first);
+  });
+  std::erase_if(next->keyed, [](const auto& entry) { return !entry.second; });
   g_snapshot.store(next, std::memory_order_release);
+  if (g_config.geometryKeyRouting) {
+    g_routes.store(nullptr);
+    geometry_probe::Watch(RefreshRoutes);
+  }
 }
 
 uint64_t FileStamp(const std::filesystem::path& path) {
@@ -746,7 +810,7 @@ bool ParseFmt(const std::filesystem::path& path, uint32_t& stride, bool& index32
                              [](unsigned char ch) { return std::isspace(ch) != 0; }),
               key.end());
     value.erase(0, value.find_first_not_of(" \t"));
-    if (key == "stride") {
+    if (geometry_probe::IsStrideField(key)) {
       stride = static_cast<uint32_t>(ParseNumber64(value));
     } else if (key == "format" || key == "index_format") {
       if (value.find("R32") != std::string::npos || value == "42") index32 = true;
@@ -764,23 +828,53 @@ bool ParseModIni(const std::filesystem::path& ini, std::unique_ptr<ModSlot>& out
   if (ReadIni(ini, "Mod", "match").empty() && ReadIni(ini, "Mod", "vb").empty()) return false;
   auto slot = std::make_unique<ModSlot>();
   slot->key = ini.string();
-  slot->iniPath = ini;
   slot->enabled = ReadIni(ini, "Mod", "Enabled") != "0";
-  if (!ParseMatch(ReadIni(ini, "Mod", "match"), slot->count, slot->stride, slot->start,
-                  slot->vbHash, slot->ibHash, slot->firstVertex, slot->vertexCount)) {
-    return false;
+  if (g_config.geometryKeyRouting) {
+    char value[64]{};
+    GetPrivateProfileStringA("Mod", "GeometryKey", "!missing!", value, sizeof(value), slot->key.c_str());
+    if (std::string_view(value) != "!missing!") {
+      slot->geometryKey = geometry_probe::ParseKey(value);
+      if (!slot->geometryKey) {
+        _MESSAGE("%s: invalid GeometryKey: %s", kPluginName, slot->key.c_str());
+        return false;
+      }
+      _MESSAGE("%s: GeometryKey=%016llX package=%s", kPluginName, slot->geometryKey, slot->key.c_str());
+    }
   }
+  const auto match = ReadIni(ini, "Mod", "match");
   slot->vbPath = Resolve(ini.parent_path(), ReadIni(ini, "Mod", "vb"));
   slot->ibPath = Resolve(ini.parent_path(), ReadIni(ini, "Mod", "ib"));
   slot->fmtPath = Resolve(ini.parent_path(), ReadIni(ini, "Mod", "fmt"));
+  if (slot->geometryKey && match.empty()) {
+    bool index32 = false;
+    if (!ParseFmt(slot->fmtPath, slot->stride, index32)) {
+      _MESSAGE("%s: GeometryKey without match requires fmt stride: %s", kPluginName, slot->key.c_str());
+      return false;
+    }
+    _MESSAGE("%s: geometry key-only=%016llX fmtStride=%u", kPluginName, slot->geometryKey, slot->stride);
+  } else if (!ParseMatch(match, slot->count, slot->stride, slot->start, slot->vbHash,
+                         slot->ibHash, slot->firstVertex, slot->vertexCount)) return false;
   slot->psHash = ParseNumber64(ReadIni(ini, "Mod", "ps_hash"));
   for (uint32_t i = 0; i < 8; ++i) {
-    const std::string key = i == 0 ? "hide" : "hide" + std::to_string(i + 1);
-    const std::string value = ReadIni(ini, "Mod", key.c_str());
-    if (value.empty()) {
-      if (i == 0) continue;
-      break;
+    const std::string suffix = i == 0 ? "" : std::to_string(i + 1);
+    const std::string key = "hide" + suffix;
+    if (slot->geometryKey) {
+      const auto name = "HideGeometryKey" + suffix;
+      char text[64]{};
+      GetPrivateProfileStringA("Mod", name.c_str(), "!missing!", text, sizeof(text), slot->key.c_str());
+      if (std::string_view(text) != "!missing!") {
+        const auto hideKey = geometry_probe::ParseKey(text);
+        if (!hideKey || hideKey == slot->geometryKey) {
+          _MESSAGE("%s: invalid %s: %s", kPluginName, name.c_str(), slot->key.c_str());
+          continue;
+        }
+        slot->hides.emplace_back().geometryKey = hideKey;
+        _MESSAGE("%s: %s=%016llX owner=%016llX", kPluginName, name.c_str(), hideKey, slot->geometryKey);
+        continue;
+      }
     }
+    const std::string value = ReadIni(ini, "Mod", key.c_str());
+    if (value.empty()) continue;
     slot->hides.emplace_back();
     HideSpec& spec = slot->hides.back();
     unsigned long long vbHash = 0;
@@ -794,7 +888,6 @@ bool ParseModIni(const std::filesystem::path& ini, std::unique_ptr<ModSlot>& out
     }
     if (fields < 3) slot->hides.pop_back();
   }
-  slot->stamp = FileStamp(slot->iniPath);
   if (slot->vbPath.empty() || slot->ibPath.empty()) return false;
 
   for (uint32_t i = 0; i < kMaxTextureRules; ++i) {
@@ -820,7 +913,7 @@ bool IsModsRoot(const std::filesystem::path& root) {
   return std::filesystem::exists(root, error) && std::filesystem::is_directory(root, error);
 }
 
-// --- source probes ---------------------------------------------------------
+// --- legacy source probes --------------------------------------------------
 //
 // A package replaces one mesh. The engine hands that mesh to the GPU through view objects that are
 // replaced on a resource reload (a glamour switch), so "the view I saw when the package was
@@ -836,17 +929,6 @@ struct RecentProbe {
 thread_local RecentProbe g_recentProbes[8];
 thread_local uint32_t g_recentProbeNext = 0;
 
-uint64_t HashSourcePair(const ModSlot& slot, uintptr_t vb, uintptr_t ib, uint64_t& vbHash,
-                        uint64_t& ibHash, std::string& error) {
-  vbHash = 0;
-  ibHash = 0;
-  if (!ReadGeometrySignatures(vb, ib, slot.count, slot.stride, slot.start, slot.firstVertex,
-                              slot.vertexCount, vbHash, ibHash, error)) {
-    return 0;
-  }
-  return vbHash ^ ibHash;
-}
-
 void AdoptSourcePair(ModSlot& slot, uintptr_t vb, uintptr_t ib) {
   auto previous = slot.sources.load(std::memory_order_acquire);
   auto next = std::make_shared<SourceSet>();
@@ -857,6 +939,8 @@ void AdoptSourcePair(ModSlot& slot, uintptr_t vb, uintptr_t ib) {
   slot.sources.store(SourceSetPtr(next), std::memory_order_release);
   const bool first = !slot.verified.exchange(true, std::memory_order_acq_rel);
   if (!first && !added) return;
+  if (g_config.geometryIdentityProbe)
+    geometry_probe::Compare({{vb, ib}, slot.start, slot.count}, {slot.vbHash, slot.ibHash}, true);
   slot.lastAdoptTick = GetTickCount64();
   g_diagAdopted.fetch_add(1, std::memory_order_relaxed);
   if (first) {
@@ -904,7 +988,7 @@ bool ProbeAllowed(const ModSlot& slot, uintptr_t vb, uintptr_t ib, uint64_t now,
 void ProcessSourceProbes() {
   const auto snapshot = GetSnapshot();
   const uint64_t now = GetTickCount64();
-  for (ModSlot* slot : *snapshot) {
+  for (ModSlot* slot : snapshot->legacy) {
     if (!slot->enabled) continue;
     const uint32_t seq = slot->probeSeq.load(std::memory_order_acquire);
     if (seq == slot->probeSeen) continue;
@@ -922,7 +1006,8 @@ void ProcessSourceProbes() {
     uint64_t vbHash = 0;
     uint64_t ibHash = 0;
     std::string error;
-    HashSourcePair(*slot, vb, ib, vbHash, ibHash, error);
+    ReadGeometrySignatures(vb, ib, slot->count, slot->stride, slot->start, slot->firstVertex,
+                           slot->vertexCount, vbHash, ibHash, error);
     if (vbHash == 0 && ibHash == 0) {
       g_diagProbeMisses.fetch_add(1, std::memory_order_relaxed);
       if (slot->probeLogs++ < 8) {
@@ -934,6 +1019,8 @@ void ProcessSourceProbes() {
       continue;
     }
     if (vbHash != slot->vbHash || ibHash != slot->ibHash) {
+      if (g_config.geometryIdentityProbe && (ibHash != slot->ibHash || vbHash != 0))
+        geometry_probe::Compare({{vb, ib}, slot->start, slot->count}, {slot->vbHash, slot->ibHash}, false);
       g_diagProbeMisses.fetch_add(1, std::memory_order_relaxed);
       if (slot->probeLogs++ < 8) {
         _MESSAGE("%s: mod source probe rejected: %s | vb=0x%llX ib=0x%llX vbHash=0x%llX (want 0x%llX) ibHash=0x%llX (want 0x%llX)",
@@ -967,8 +1054,7 @@ void RequestSourceProbe(ModSlot& slot, const DrawSample& sample) {
 void ProcessHideProbes() {
   const auto snapshot = GetSnapshot();
   const uint64_t now = GetTickCount64();
-  for (ModSlot* slot : *snapshot) {
-    if (!slot->enabled) continue;
+  for (ModSlot* slot : snapshot->hides) {
     for (HideSpec& hide : slot->hides) {
       if (hide.vbHash == 0 || hide.ibHash == 0) continue;
       const uint32_t seq = hide.probeSeq.load(std::memory_order_acquire);
@@ -990,9 +1076,8 @@ void ProcessHideProbes() {
         continue;
       }
       if (vbHash != hide.vbHash || ibHash != hide.ibHash) continue;
-      const bool wasAccepted = hide.everAccepted.load(std::memory_order_acquire);
+      const bool wasAccepted = hide.sources.load(std::memory_order_acquire) != nullptr;
       if (!hide.AddAccepted(vb, ib)) continue;
-      hide.everAccepted.store(true, std::memory_order_release);
       if (wasAccepted) {
         g_diagHideReverified.fetch_add(1, std::memory_order_relaxed);
         _MESSAGE("%s: mod hide re-verified after a resource change: %s | count=%u stride=%u vb=0x%llX ib=0x%llX",
@@ -1060,7 +1145,7 @@ constexpr uint64_t kVerifyBackoffMaxMs = 2000;
 void VerifyPending() {
   const auto snapshot = GetSnapshot();
   bool any = false;
-  for (ModSlot* slot : *snapshot) {
+  for (ModSlot* slot : snapshot->legacy) {
     if (slot->enabled && slot->vbHash != 0 && slot->ibHash != 0 &&
         !slot->verified.load(std::memory_order_acquire)) {
       any = true;
@@ -1069,7 +1154,7 @@ void VerifyPending() {
   }
   if (!any) return;
   const uint64_t now = GetTickCount64();
-  for (ModSlot* slot : *snapshot) {
+  for (ModSlot* slot : snapshot->legacy) {
     if (!slot->enabled || slot->verified.load(std::memory_order_acquire)) continue;
     if (slot->vbHash == 0 || slot->ibHash == 0) {
       slot->verified.store(true, std::memory_order_release);
@@ -1101,6 +1186,8 @@ void VerifyPending() {
         continue;
       }
       if (vbHash != slot->vbHash || ibHash != slot->ibHash) {
+        if (g_config.geometryIdentityProbe)
+          geometry_probe::Compare({{row.vb[0], row.ib}, row.start, row.count}, {slot->vbHash, slot->ibHash}, false);
         RememberProbeRejection(*slot, row.vb[0], row.ib, now);
         continue;
       }
@@ -1138,6 +1225,12 @@ void BuildPending() {
       if (ParseFmt(slot->fmtPath, fmtStride, index32) && fmtStride != 0) stride = fmtStride;
     }
     const uint32_t indexBytes = index32 ? 4 : 2;
+    if (slot->geometryKey && (!stride || stride != slot->stride || vb.empty() || ib.empty() ||
+        vb.size() > UINT32_MAX || ib.size() > UINT32_MAX || vb.size() % stride || ib.size() % indexBytes)) {
+      slot->buildFailed = true;
+      _MESSAGE("%s: incompatible geometry buffers: %s", kPluginName, slot->key.c_str());
+      continue;
+    }
     void* vertexBuffer = UploadMeshBuffer(vb.data(), vb.size(), stride);
     void* indexBuffer = UploadMeshBuffer(ib.data(), ib.size(), indexBytes);
     if (vertexBuffer == nullptr || indexBuffer == nullptr) {
@@ -1152,6 +1245,19 @@ void BuildPending() {
     slot->indexCount.store(static_cast<uint32_t>(ib.size() / indexBytes),
                            std::memory_order_release);
     slot->index32.store(index32, std::memory_order_release);
+    if (slot->geometryKey) {
+      auto address = [](uintptr_t buffer) -> uint64_t {
+        auto* resource = reinterpret_cast<ID3D12Resource*>(source_detail::Field(buffer, kGpuBufferResourceOffset, 8));
+        return resource ? resource->GetGPUVirtualAddress() : 0;
+      };
+      slot->directVb = {address(slot->vb.load()), static_cast<UINT>(vb.size()), stride};
+      slot->directIb = {address(slot->ib.load()), static_cast<UINT>(ib.size()),
+                        index32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT};
+      if (!slot->directVb.BufferLocation || !slot->directIb.BufferLocation) {
+        slot->buildFailed = true;
+        continue;
+      }
+    }
     slot->ready.store(true, std::memory_order_release);
     _MESSAGE("%s: mod buffers ready: %s | stride=%u index32=%d indices=%u", kPluginName,
              slot->key.c_str(), stride, index32 ? 1 : 0, slot->indexCount.load());
@@ -1210,6 +1316,28 @@ void InitializeModLoader() {
   ScanMods();
 }
 
+// The worker owns copies of the view fields and COM references, never a model pointer.
+void AuditGeometryKeys() {
+  const auto mods = GetSnapshot();
+  for (auto [key, slot] : mods->keyed) {
+    auto request = slot->audit.exchange(nullptr);
+    if (!request || request->generation != slot->generation.load()) continue;
+    uint64_t vb = 0, ib = 0;
+    std::string error;
+    const bool ok = ReadGeometrySignatures(reinterpret_cast<uintptr_t>(request->vb),
+        reinterpret_cast<uintptr_t>(request->ib), slot->count, slot->stride, slot->start,
+        slot->firstVertex, slot->vertexCount, vb, ib, error);
+    if (request->generation != slot->generation.load()) continue;
+    const bool mismatch = (ib && ib != slot->ibHash) || (ok && vb != slot->vbHash);
+    if (mismatch) ++g_auditMismatch;
+    else if (ok) ++g_auditOk;
+    else ++g_auditFailed;
+    _MESSAGE("%s: geometry audit key=%016llX generation=%llu result=%s vb=%llX ib=%llX %s",
+             kPluginName, key, request->generation, mismatch ? "mismatch" : ok ? "ok" : "failed",
+             vb, ib, error.c_str());
+  }
+}
+
 void PollMods(bool force) {
   if (force || !g_initialized) {
     g_initialized = true;
@@ -1219,10 +1347,22 @@ void PollMods(bool force) {
   ProcessHideProbes();
   VerifyPending();
   BuildPending();
+  if (g_config.geometryKeyRouting && g_config.geometryKeyAudit) AuditGeometryKeys();
   const uint64_t now = GetTickCount64();
   if (now - g_lastDiagLog < 5000) return;
   g_lastDiagLog = now;
   if (g_config.textureTableRouting) LogTableRouting();
+  if (g_config.geometryIdentityProbe || g_config.geometryKeyRouting) geometry_probe::Log();
+  if (g_config.geometryKeyRouting) {
+    const auto routes = g_routes.load();
+    const auto mods = GetSnapshot();
+    const auto active = routes ? std::count_if(routes->begin(), routes->end(),
+        [](const auto& entry) { return !entry.second.hide; }) : size_t{0};
+    _MESSAGE("%s: geometry v4 active=%zu configured=%zu ambiguous=%zu directApplied=%llu guarded=%llu auditOK=%llu auditMismatch=%llu auditFailed=%llu hideActive=%zu/%zu directHide=%llu",
+             kPluginName, active, mods->keyed.size(), g_ambiguous.load(), g_direct.load(), g_guarded.load(),
+             g_auditOk.load(), g_auditMismatch.load(), g_auditFailed.load(), g_activeHides.load(),
+             mods->keyedHides.size(), g_directHides.load());
+  }
   _MESSAGE("%s: mod diag: drawApplied=%llu drawMissed=%llu hideUnverified=%llu adopt=%llu probe=%llu probeMiss=%llu hide=%llu hideVerify=%llu gpuSubmit=%llu gpuWaitUs=%llu bindGuard=%llu nativeMiss=%llu wrongBind=%llu foreignView=%llu",
            kPluginName, static_cast<unsigned long long>(g_diagDrawApplied.load(std::memory_order_relaxed)),
            static_cast<unsigned long long>(g_diagDrawMissed.load(std::memory_order_relaxed)),
@@ -1263,12 +1403,6 @@ void LogMods() {
   }
 }
 
-// Declared in core/include/ktgl_views.h; repeated here so this file does not have to pull the
-// header in for these symbols.
-uintptr_t EnsureMeshView(MeshView& state, uintptr_t buffer, uintptr_t reference, uint64_t size);
-uintptr_t EnsureMeshIbView(MeshView& state, uintptr_t buffer, uintptr_t reference, uint64_t size,
-                           uint32_t format);
-
 // The engine's 3C handler builds BufferLocation from the token, not from our view object:
 //   BufferLocation = [our view +40] + [our view +50] + token offset   (our +50 is 0)
 // so a non-zero token offset shifts the whole replacement mesh, and our view has no way to express
@@ -1298,7 +1432,7 @@ bool VertexBindOffsetOk(const ModSlot& slot, uint32_t offset) {
 uintptr_t SubstituteBindView(uintptr_t object, bool indexBuffer, uint32_t offset) {
   if (object == 0) return 0;
   const auto snapshot = GetSnapshot();
-  for (ModSlot* slot : *snapshot) {
+  for (ModSlot* slot : snapshot->legacy) {
     if (!slot->enabled || !slot->ready.load(std::memory_order_acquire)) continue;
     const auto sources = slot->sources.load(std::memory_order_acquire);
     if (sources == nullptr) continue;
@@ -1377,13 +1511,100 @@ bool IsOwnViewPointer(uintptr_t pointer) {
   return false;
 }
 
+struct KeyDraw {
+  ModSlot* slot = nullptr;
+  uint64_t generation;
+  void* list;
+  uint32_t count, start;
+  D3D12_VERTEX_BUFFER_VIEW vb;
+  D3D12_INDEX_BUFFER_VIEW ib;
+};
+thread_local KeyDraw g_keyDraw{};
+thread_local HideSpec* g_keyHide = nullptr;
+thread_local ModSlot* g_hideOwner = nullptr;
+thread_local uint64_t g_hideGeneration = 0;
+
+void DisarmGeometryKey() {
+  g_keyDraw.slot = nullptr;
+  g_keyHide = nullptr;
+}
+
+void ArmGeometryKey(const DrawSample& sample, uint32_t count, uint32_t start, void* ctx) {
+  DisarmGeometryKey();
+  if (!sample.ok || !sample.vb0 || !sample.ib || !ctx) return;
+  const auto routes = g_routes.load();
+  if (!routes || routes->empty()) return;
+  const auto it = routes->find({{sample.vb0, sample.ib}, start, count});
+  if (it == routes->end()) return;
+  const auto& [slot, r, hide] = it->second;
+  if (!slot->configured.load() || !slot->ready.load()) return;
+  if (!hide && slot->generation.load() != r.generation) return;
+  using source_detail::Field;
+  const auto context = reinterpret_cast<uintptr_t>(ctx);
+  if (!r.Allows(count, start, sample.stride, static_cast<uint32_t>(Field(context, kCtxVbOffset, 4))) ||
+      (!hide && !r.FitsPackage(slot->stride, slot->count, slot->start, sample.stride)) ||
+      !SourceSet::VbStillLive(r.source) ||
+      !SourceSet::IbStillLive(r.source)) {
+    ++g_guarded;
+    return;
+  }
+  if (hide) {
+    g_keyHide = hide;
+    g_hideOwner = slot;
+    g_hideGeneration = r.generation;
+    return;
+  }
+  KeyDraw draw{slot, r.generation, reinterpret_cast<void*>(Field(context, kCtxCommandList, 8)), count, start};
+  draw.vb = {Field(sample.vb0, 0x40, 8) + Field(sample.vb0, 0x50, 4),
+             static_cast<UINT>(r.source.vbSize), sample.stride};
+  std::memcpy(&draw.ib, reinterpret_cast<const void*>(sample.ib + 0x40), sizeof(draw.ib));
+  if (!draw.list || !draw.vb.BufferLocation || !draw.ib.BufferLocation) return;
+  g_keyDraw = draw;
+  if (g_config.geometryKeyAudit && slot->vbHash && slot->ibHash && slot->audited.load() != r.generation &&
+      slot->audited.exchange(r.generation) != r.generation) {
+    try {
+      auto request = std::make_shared<GeometryAudit>();
+      request->generation = r.generation;
+      request->vertex = reinterpret_cast<ID3D12Resource*>(r.source.vbResource);
+      request->index = reinterpret_cast<ID3D12Resource*>(r.source.ibResource);
+      std::memcpy(request->vb, reinterpret_cast<const void*>(sample.vb0), sizeof(request->vb));
+      std::memcpy(request->ib, reinterpret_cast<const void*>(sample.ib), sizeof(request->ib));
+      slot->audit.store(request);
+    } catch (...) { ++g_auditFailed; }
+  }
+}
+
+// Bind only for this D3D12 call. Neither engine bind token nor context is modified.
+bool BeginGeometryKeyDraw(void* list, uint32_t& count, uint32_t& start, int32_t baseVertex) {
+  auto* slot = g_keyDraw.slot;
+  if (!slot || !g_config.applyGeometry || list != g_keyDraw.list || baseVertex ||
+      !slot->configured.load() || slot->generation.load() != g_keyDraw.generation ||
+      count != g_keyDraw.count || start != g_keyDraw.start) return false;
+  auto* cmd = static_cast<ID3D12GraphicsCommandList*>(list);
+  cmd->IASetVertexBuffers(0, 1, &slot->directVb);
+  cmd->IASetIndexBuffer(&slot->directIb);
+  count = slot->indexCount.load();
+  start = 0;
+  slot->appliedGeneration.store(g_keyDraw.generation);
+  ++g_direct;
+  ++g_diagDrawApplied;
+  return true;
+}
+
+void EndGeometryKeyDraw(void* list) {
+  auto* cmd = static_cast<ID3D12GraphicsCommandList*>(list);
+  cmd->IASetVertexBuffers(0, 1, &g_keyDraw.vb);
+  cmd->IASetIndexBuffer(&g_keyDraw.ib);
+}
+
 bool ApplyModDraw(const DrawSample& sample, uint32_t count, uint32_t start, uint32_t* payload,
                   void* ctx) {
   if (!g_config.applyGeometry) return false;
+  if (g_keyDraw.slot || g_keyHide) return false;
   if (payload == nullptr || ctx == nullptr) return false;
   if (sample.vb0 == 0 || sample.ib == 0) return false;
   const auto snapshot = GetSnapshot();
-  for (ModSlot* slot : *snapshot) {
+  for (ModSlot* slot : snapshot->legacy) {
     if (!slot->enabled) continue;
     if (!MatchesDraw(*slot, sample, count, start)) {
       // The one state this path cannot back out of: the bind token was substituted, so the draw is
@@ -1501,10 +1722,21 @@ void RequestHideProbe(HideSpec& hide, const DrawSample& sample) {
 bool SkipModDraws(const DrawSample& sample, uint32_t count, uint32_t start, uint32_t* payload) {
   if (!g_config.applyGeometry) return false;
   if (payload == nullptr || !sample.ok) return false;
+  if (g_keyHide) {
+    if (!g_hideOwner->configured.load() || !geometry_probe::CanHide(g_hideOwner->generation.load(),
+        g_hideOwner->appliedGeneration.load(), g_keyHide->generation.load(), g_hideGeneration)) return false;
+    payload[3] = payload[4] = 0;
+    ++g_directHides;
+    ++g_diagHides;
+    return true;
+  }
   const auto snapshot = GetSnapshot();
-  for (ModSlot* slot : *snapshot) {
+  for (ModSlot* slot : snapshot->hides) {
     if (!slot->enabled || !slot->verified.load(std::memory_order_acquire)) continue;
+    if (slot->geometryKey && (!slot->ready.load() || !slot->generation.load() ||
+        slot->generation.load() != slot->appliedGeneration.load())) continue;
     for (HideSpec& hide : slot->hides) {
+      if (hide.geometryKey) continue;
       if (!hide.Matches(count, sample.stride, start)) continue;
       if (hide.vbHash != 0 && hide.ibHash != 0) {
         // The recorded pair identifies the duplicate after a reload too, so a pair that is not in
@@ -1535,15 +1767,7 @@ void ArmTextureOverrides(const DrawSample& sample, uint32_t count, uint32_t star
       !BenchTextures(g_benchMode.load(std::memory_order_relaxed))) return;
   const auto snapshot = GetSnapshot();
   if (snapshot->empty() || !sample.ok) return;
-  for (ModSlot* slot : *snapshot) {
-    if (!MatchesDraw(*slot, sample, count, start)) continue;
-    if (!slot->enabled || slot->textures.empty() || !sample.vb0 || !sample.ib) continue;
-    const bool own = sample.vb0 == slot->vbView.view.load(std::memory_order_acquire) &&
-                     sample.ib == slot->ibView.view.load(std::memory_order_acquire);
-    if (!own) {
-      const auto sources = slot->sources.load(std::memory_order_acquire);
-      if (!sources || !sources->Contains(sample.vb0, sample.ib)) continue;
-    }
+  auto armSlot = [](ModSlot* slot) {
     for (const auto& texture : slot->textures) {
       if (g_armedCount >= kMaxArmedOverrides) return;
       if (!texture->ready.load(std::memory_order_acquire)) continue;
@@ -1562,6 +1786,19 @@ void ArmTextureOverrides(const DrawSample& sample, uint32_t count, uint32_t star
       arm.replaceArraySize = texture->loaded.arraySize;
       arm.replaceCube = texture->loaded.cube;
     }
+  };
+  if (g_keyDraw.slot) return armSlot(g_keyDraw.slot);
+  if (g_keyHide) return;
+  for (ModSlot* slot : snapshot->legacy) {
+    if (!MatchesDraw(*slot, sample, count, start)) continue;
+    if (slot->textures.empty() || !sample.vb0 || !sample.ib) continue;
+    const bool own = sample.vb0 == slot->vbView.view.load(std::memory_order_acquire) &&
+                     sample.ib == slot->ibView.view.load(std::memory_order_acquire);
+    if (!own) {
+      const auto sources = slot->sources.load(std::memory_order_acquire);
+      if (!sources || !sources->Contains(sample.vb0, sample.ib)) continue;
+    }
+    armSlot(slot);
   }
 }
 

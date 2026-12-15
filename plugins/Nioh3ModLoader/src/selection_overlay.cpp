@@ -6,6 +6,7 @@
 #include <string>
 
 #include "draw_selection.h"
+#include "geometry_probe.h"
 #include "plugin.h"
 #include "resource_export.h"
 
@@ -55,7 +56,11 @@ LRESULT CALLBACK OverlayProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
 std::wstring CurrentText() {
   SelectedDraw draw;
   if (!GetSelectedDraw(draw)) return L"Nioh3 ModLoader | no valid selection";
-  if (draw.rowIndex != g_matchRow) {
+  const auto identity = geometry_probe::Identify({draw.vb[0], draw.ib}, draw.count, draw.start, draw.stride);
+  if (identity.key) {
+    g_matchRow = draw.rowIndex;
+    g_matchText.clear();
+  } else if (draw.rowIndex != g_matchRow) {
     g_matchRow = draw.rowIndex;
     if (!BuildSelectedDrawMatch(g_matchText)) g_matchText.clear();
   }
@@ -71,15 +76,16 @@ std::wstring CurrentText() {
                                                                        : L"[VISIBLE]")));
   wchar_t text[512] = {};
   std::swprintf(text, sizeof(text) / sizeof(text[0]),
-                L"Nioh3 ModLoader %ls  %u/%u x%u\nrow %u | hits %llu\ncount %u  start %u  stride %u\nF5 batch  F6 hide  F7/F8 switch  F10 copy match  F12 export",
+                L"Nioh3 ModLoader %ls  %u/%u x%u\nrow %u | hits %llu\ncount %u  start %u  stride %u\nF5 batch  F6 hide  F7/F8 switch  F10 copy  F12 export",
                 status, draw.selectionPosition + 1, draw.selectionCount, GetSelectedBatchSize(),
                 draw.rowIndex, static_cast<unsigned long long>(draw.hits), draw.count, draw.start,
                 draw.stride);
   std::wstring combined = text;
-  if (!g_matchText.empty()) {
+  if (identity.key || !g_matchText.empty()) {
     wchar_t matchLine[256] = {};
-    std::swprintf(matchLine, sizeof(matchLine) / sizeof(matchLine[0]), L"\nmatch = %hs",
-                  g_matchText.c_str());
+    std::swprintf(matchLine, sizeof(matchLine) / sizeof(matchLine[0]),
+                  identity.key ? L"\nGeometryKey = %hs" : L"\nmatch = %hs",
+                  identity.key ? geometry_probe::KeyText(identity.key).c_str() : g_matchText.c_str());
     combined += matchLine;
   }
   if (total != 0) {
@@ -121,8 +127,14 @@ void SetTextureCoverageReport(uint64_t resource, uint32_t zeroTiles, uint32_t to
 
 void CopySelectedMatchToClipboard() {
   std::string match;
-  if (!BuildSelectedDrawMatch(match) || match.empty()) return;
-  if (!OpenClipboard(nullptr)) return;
+  SelectedDraw draw;
+  if (!GetSelectedDraw(draw) || draw.kind != 1) return;
+  if (!(GetAsyncKeyState(VK_SHIFT) & 0x8000)) {
+    match = geometry_probe::KeyText(geometry_probe::Identify(
+        {draw.vb[0], draw.ib}, draw.count, draw.start, draw.stride).key);
+  }
+  if (match.empty() && !BuildSelectedDrawMatch(match)) return;
+  if (!OpenClipboard(g_window)) return;
   EmptyClipboard();
   const SIZE_T bytes = match.size() + 1;
   HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, bytes);
@@ -131,8 +143,7 @@ void CopySelectedMatchToClipboard() {
     if (data != nullptr) {
       std::memcpy(data, match.c_str(), bytes);
       GlobalUnlock(memory);
-      SetClipboardData(CF_TEXT, memory);
-      memory = nullptr;
+      if (SetClipboardData(CF_TEXT, memory)) memory = nullptr;
     }
   }
   if (memory != nullptr) GlobalFree(memory);

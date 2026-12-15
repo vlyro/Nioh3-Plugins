@@ -120,6 +120,7 @@ void HookDrawIndexed(void* ctx, void** stream) {
         savedCount = indexCount;
         const DrawSample sample = RecordDraw(1, ctx, startIndex, indexCount);
         ArmDrawTextureCapture(sample, indexCount, startIndex);
+        if (g_config.geometryKeyRouting) ArmGeometryKey(sample, indexCount, startIndex, ctx);
         ArmTextureOverrides(sample, indexCount, startIndex);
         if (g_config.textureTableRouting && HasArmedTextures()) ResetTableCandidate();
         ApplyModDraw(sample, indexCount, startIndex, payload, ctx);
@@ -131,6 +132,7 @@ void HookDrawIndexed(void* ctx, void** stream) {
     }
   }
   g_origDrawIndexed(ctx, stream);
+  if (g_config.geometryKeyRouting) DisarmGeometryKey();
   DisarmTextureOverrides();
   // The token stream is the engine's recorded data: leave it exactly as it was, or a later
   // replay of the same token sees a rewritten pointer/count and the engine's "already bound"

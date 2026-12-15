@@ -150,7 +150,9 @@ Stride         = token header >> 24
 > `D3D12Core.dll+238F60`（槽 43 `IASetIndexBuffer`，`RDX = pView`）下断点，看每帧
 > 引擎绑定 → 我们的绑定 → 恢复 这三段里的 `BufferLocation` 是否一致。
 
-## 几何替换：token 级真替换（默认路径）
+## 几何替换：token 级替换（旧 match 包）
+
+当前默认方案见 [GeometryKey v4](geometry-identity.md)。带键包在 DrawIndexedInstanced 调用前后成对绑定和恢复，不走下述 3C/3D 改写路径。
 
 3C/3D 绑定 token 的 payload 里存的就是视图对象指针，而我们的 buffer 被建成了同布局的
 KTGL view，所以可以**直接改写 token**：

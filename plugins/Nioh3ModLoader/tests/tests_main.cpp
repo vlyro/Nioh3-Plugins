@@ -2,6 +2,132 @@
 #include "config.h"
 #include "table_route.h"
 #include "frame_stats.h"
+#include "geometry_probe.h"
+#include "descriptor_probe.h"
+
+static void RunBatchCaptureTests() {
+  DrawBoundTexture a{};
+  a.drawCount = 9834;
+  a.drawVb = 1;
+  a.drawIb = 2;
+  a.resource = 3;
+  a.pipeline = 4;
+  auto b = a;
+  if (!a.SameCapture(b)) std::abort();
+  b.drawCount = 468;
+  if (a.SameCapture(b)) std::abort();
+  b = a;
+  b.drawStart = 192;
+  if (a.SameCapture(b)) std::abort();
+  b = a;
+  b.drawVb++;
+  if (a.SameCapture(b)) std::abort();
+  b = a;
+  b.drawIb++;
+  if (a.SameCapture(b)) std::abort();
+  b = a;
+  b.shaderRegister++;
+  if (a.SameCapture(b)) std::abort();
+}
+
+static void RunSharedPacketTests() {
+  using namespace geometry_probe;
+  const Pair pair{0x1000, 0x2000};
+  const Record a{pair, 0xBDD211FE2838412Bull, 0x653FF1CB, 0, 0, 264, 0};
+  const Record b{pair, 0x3859C51BE8AB811Aull, 0xC6928E6A, 1, 0, 234, 264};
+  const Record c{pair, 0x836C1C6EB757E89Dull, 0x27E52B09, 2, 0, 126, 498};
+  Index index;
+  index.Publish(1, {a, b, c});
+  auto check = [&](const Record& r) {
+    const auto* found = index.Lookup(r.Binding());
+    if (!found || found->key != r.key || index.Unique(r.key) != found) std::abort();
+    return found->generation;
+  };
+  check(a);
+  const auto generation = check(b);
+  check(c);
+  if (index.Lookup({pair, 264, 126}) || index.Lookup({pair, 0, 624}) ||
+      index.Lookup({{pair.vb, 0x3000}, 264, 234})) std::abort();
+  Record other = b;
+  other.key = 99;
+  index.Publish(2, {other});
+  if (index.Lookup(b.Binding()) || index.Unique(b.key) || index.Unique(other.key)) std::abort();
+  check(a);
+  check(c);
+  index.Remove(2);
+  if (check(b) != generation) std::abort();
+  other.start = 0;
+  index.Publish(2, {other});
+  check(a);
+  check(other);
+  other.key = a.key;
+  index.Publish(2, {other});
+  if (index.Lookup(a.Binding()) || index.Lookup(other.Binding())) std::abort();
+  index.Remove(2);
+  index.Publish(1, {b});
+  if (check(b) == generation || index.Lookup(a.Binding()) || index.Lookup(c.Binding())) std::abort();
+  index.Remove(1);
+  if (index.Records() || index.Present(b.key)) std::abort();
+}
+
+static void RunGeometryProbeTests() {
+  using namespace geometry_probe;
+  static_assert(!Config{}.geometryIdentityProbe);
+  static_assert(Config{}.geometryKeyRouting && Config{}.applyGeometry);
+  static_assert(!Config{}.geometryKeyAudit);
+  if (!IsStrideField("vb0stride") || !IsStrideField("stride") || IsStrideField("vb1stride")) std::abort();
+  if (KeyText(0) != "" || KeyText(1) != "0x0000000000000001" ||
+      ParseKey(KeyText(0x55103588237F4F35ull)) != 0x55103588237F4F35ull) std::abort();
+  if (!CanHide(1946,1946,1945,1945) || CanHide(0,0,1,1) || CanHide(2,1,3,3) ||
+      CanHide(2,2,4,3) || CanHide(2,2,0,0)) std::abort();
+  if (ParseKey("0xB4D09E2DED2A6812") != 0xB4D09E2DED2A6812ull || ParseKey("ff") != 255 ||
+      ParseKey("0x") || ParseKey("1z") || ParseKey("-1") || ParseKey("10000000000000000")) std::abort();
+  Index index;
+  Record out{};
+  const Signature expected{11, 12};
+  const Pair a{1, 2}, b{3, 4};
+  auto check = [&](Pair p, bool accepted, Result wanted) {
+    if (index.Compare({p,0,0}, expected, accepted, out) != wanted) std::abort();
+  };
+  check(a, true, Result::Missing);
+  index.Publish(1, {{a, 42}});
+  if (index.Lookup({a,0,0}) != index.Unique(42) || index.Lookup({b,0,0})) std::abort();
+  if (!index.Unique(42) || index.Unique(42)->pair != a) std::abort();
+  const auto generation = index.Unique(42)->generation;
+  check(a, false, Result::Untrained);
+  check(a, true, Result::Learned);
+  index.Publish(2, {{b, 42}});
+  if (index.Lookup({a,0,0}) || index.Lookup({b,0,0})) std::abort();
+  if (index.Unique(42)) std::abort();
+  check(b, true, Result::Ambiguous);
+  index.Remove(1);
+  check(b, true, Result::Match);
+  check(b, false, Result::Conflict);
+  if (index.Compare({b,0,0}, {11, 13}, true, out) != Result::Conflict) std::abort();
+  index.Publish(2, {{b, 43}, {b, 44}});
+  if (index.Lookup({b,0,0})) std::abort();
+  if (index.Unique(43) || index.Unique(44)) std::abort();
+  check(b, true, Result::Ambiguous);
+  index.Publish(2, {{a, 45}});
+  if (index.Unique(42) || !index.Unique(45) || index.Unique(45)->generation == generation) std::abort();
+  Record r = *index.Unique(45);
+  r.count = 3;
+  r.start = 1;
+  if (!r.FitsPackage(32,0,0,32) || !r.FitsPackage(32,3,1,32) || r.FitsPackage(32,0,0,116) ||
+      r.FitsPackage(32,3,0,32) || r.FitsPackage(32,1,1,32)) std::abort();
+  r.source = {1, 2, 3, 96, 4, 8, 57};
+  if (!r.Allows(3, 1, 32, 0) || r.Allows(3, 1, 32, 4) || r.Allows(3, 0, 32, 0) ||
+      r.Allows(4, 1, 32, 0) || r.Allows(3, 1, 0, 0)) std::abort();
+  r.source.ibFormat = 42;
+  if (r.Allows(3, 1, 32, 0)) std::abort();
+  r.start = UINT32_MAX;
+  if (r.Allows(3, UINT32_MAX, 32, 0)) std::abort();
+  check(b, true, Result::Missing);
+  check(a, false, Result::Different);
+  check(a, true, Result::Changed);
+  index.Remove(2);
+  if (index.Size() || index.Records()) std::abort();
+}
 
 static void RunTableRouteTests() {
   using namespace table_route;
@@ -112,6 +238,9 @@ void RunDdsExportCoverageTests();
 void RunSourceSetTests();
 
 int main() {
+  RunSharedPacketTests();
+  RunBatchCaptureTests();
+  RunGeometryProbeTests();
   RunTableRouteTests();
   RunDrawSelectionTests();
   RunDdsExportCoverageTests();

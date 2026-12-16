@@ -107,11 +107,19 @@ Identity Identify(Pair pair, uint32_t count, uint32_t start, uint32_t stride) no
 void Install() noexcept {
   try {
     const auto finish = ResolveFn("Model assembly result",
-        "BB 03 00 00 00 48 8D BD 10 01 00 00 49 2B FC 48 8B CF E8 ?? ?? ?? ?? 49", 0x68D445);
+        "BB 03 00 00 00 48 8D BD 10 01 00 00 49 2B FC 48 8B CF E8 ?? ?? ?? ?? 49", 0x374F59);
+    // RIP-relative addresses move between builds. The +0x270 member distinguishes
+    // this destructor from the other three with the same register saves.
     const auto destroy = ResolveFn("Model cleanup",
-        "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 BE 03 00 00 00 48 8D 05 38 8A 51 03", 0x68FFC8);
-    if (finish && destroy && PatternMatchesAt(finish - 8, "41 8A F4 EB 03 41 8A F2") &&
-        PatternMatchesAt(finish - 0x99, "E8 67 01 00 00 4C 8B 4D 18 48 8B D6")) {
+        "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 20 BE 03 00 00 00 "
+        "48 8D 05 ?? ?? ?? ?? 48 8B D9 48 89 01 48 8D 2D ?? ?? ?? ?? 48 81 C1 70 02 00 00", 0x6A1154);
+    const bool validAssembly = finish && InsideText(finish - 0x99) &&
+        PatternMatchesAt(finish - 8, "41 8A F4 EB 03 41 8A F2") &&
+        PatternMatchesAt(finish - 0x99, "E8 ?? ?? ?? ?? 4C 8B 4D 18 48 8B D6 4C 8B 45 C8 48 8B CF E8");
+    if (finish && !validAssembly) {
+      _MESSAGE("%s: Model assembly result context changed - skipped", kPluginName);
+    }
+    if (validAssembly && destroy) {
       cleanup = safetyhook::create_mid(destroy, OnCleanup);
       if (cleanup) assembled = safetyhook::create_mid(finish, OnAssembly);
       active.store(assembled && cleanup);

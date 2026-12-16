@@ -477,6 +477,7 @@ template handed to mod authors.
 | Key | Meaning |
 | --- | --- |
 | `Enabled` | master switch (plugin ini only) |
+| `Keys` | equipment appearance keys, **hex**, comma separated; stable across container reordering (preferred) |
 | `Indices` | container record indices, **hex**, comma separated; several allowed |
 | `HideRows` | rows to force hidden, **decimal**, comma separated |
 | `ShowRows` | rows to force shown, applied after `HideRows` |
@@ -488,14 +489,18 @@ Rules are read from:
 
 ```text
 <plugins>\BodyPartMask.ini
-<game>\mods\*-BodyPartMask.ini
-<game>\mods\<one subdirectory>\*-BodyPartMask.ini
+<game>\mods\*.ini                  (only files containing [BodyPartMask])
+<game>\mods\<one subdirectory>\*.ini (only files containing [BodyPartMask])
 ```
 
 The mod scan mirrors LooseFileLoader: mods root first, then subdirectories
-sorted by name.  A mod file needs only `Indices`; when it leaves
+sorted by name, and files within a directory sorted by name.  Every `.ini`
+file (case-insensitive) is inspected; only files that actually contain a
+`[BodyPartMask]` section are parsed, so a mod's ordinary configuration file
+can carry its rules without a special filename.  A mod file needs only
+`Indices` or `Keys`; when it leaves
 `HideRows`/`ShowRows` empty it inherits the plugin ini's values.  Rules naming
-the same index are merged by OR-ing their hide bits.
+the same target are merged by OR-ing their hide bits.
 
 `HideRows` accepts `0..31` but only `0..28` correspond to a part row; listing
 `29`/`30` is harmless and simply sets bits nothing reads.
@@ -511,7 +516,7 @@ accepts the optional prefix.
 | Container walk | `ResolveContainer`, `RecordMask` |
 | Per-index add/clear tracking | `TrackedIndex`, `FindTracked`, `ApplyOne` |
 | Rule merge from all config files | `AddRule`, `LoadRuleFile`, `LoadConfig` |
-| Mod rule discovery (`mods` + one subdirectory) | `CollectModConfigs` |
+| Mod rule discovery (`*.ini` with `[BodyPartMask]` in `mods` + one subdirectory) | `CollectModConfigs`, `HasIniExtension`, `HasConfigSection` |
 | F9 capture and the exact skip test | `CaptureSlots` |
 | F9 = reload + apply + capture | `WorkerThread` |
 | Own ini path | `ResolveOwnIni` |
@@ -535,3 +540,27 @@ Live revalidation in the 3.0.1.0 process (module base `0x7FF711240000`):
 - End to end: F9 reloaded the mod files, walked the live player slots and
   printed `paste into Indices: 3F2,36E,23B,1`; the corresponding container
   masks read back through CE matched the loaded configuration.
+
+## Keys vs. Indices (2026-12-16)
+
+Every container record stores its 32-bit equipment key at `record+0x08` (the
+same value the slot object carries at `+0x1F8`); the lookup map at
+`container+0x20` maps that key to the record's current array index.  The key
+travels with the record contents, while the index is only its position.
+
+Live evidence from the 3.0.1.0 container (1769 records):
+
+| Key | 2.0.2.0 index | 3.0.1.0 index |
+| --- | ---: | ---: |
+| `0xAD3BEE82` | `0x3C9` | `0x3E8` |
+| `0x54E3FB4F` | `0x3CB` | `0x3EA` |
+| `0xB9D6A41C` | `0x1` | `0x1` |
+
+After the update, index `0x3C9` holds a different key (`0x587B6492`), so an
+old `Indices = 3C9` rule writes to the wrong record.  The same equipment is
+now at `0x3E8` under the unchanged key `0xAD3BEE82`.
+
+The plugin now accepts `Keys = ...` in any rule file.  Key rules are resolved
+against the live container every poll by matching `record+0x08`, so they
+survive record reordering.  `Indices` remains supported as a legacy fallback.
+F9 prints both `paste into Keys: ...` and `paste into Indices: ...`.

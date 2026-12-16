@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cwctype>
 #include <filesystem>
+#include <fstream>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -42,10 +43,10 @@
 // the game itself reads.  Because a record belongs to the equipment, the effect
 // follows that equipment.
 //
-// Configuration comes from the plugin's own ini plus every
-// "*-BodyPartMask.ini" found in <game>\mods (root and ONE level of
-// subdirectories, the same convention LooseFileLoader uses), so a mod can ship
-// its own rules.
+// Configuration comes from the plugin's own ini plus every "*.ini" in
+// <game>\mods (root and ONE level of subdirectories, the same convention
+// LooseFileLoader uses) that contains a [BodyPartMask] section, so a mod can
+// ship its own rules in its normal configuration file.
 // ---------------------------------------------------------------------------
 
 namespace fs = std::filesystem;
@@ -54,7 +55,6 @@ namespace {
 
 constexpr const char* kPluginName = "BodyPartMask";
 constexpr const char* kConfigSection = "BodyPartMask";
-constexpr const char* kModConfigSuffix = "-BodyPartMask.ini";
 
 // --- resolved at load: signature first, hardcoded RVA as fallback ------------
 constexpr const char* kPlayerTablePattern =
@@ -90,6 +90,7 @@ constexpr std::uint32_t kSlotObjectOffset = 0x10;
 constexpr std::uint32_t kSlotKeyOffset = 0x1F8;
 
 constexpr std::uint32_t kRecordStride = 20;
+constexpr std::uint32_t kRecordKeyOffset = 0x08;
 constexpr std::uint32_t kRecordMaskOffset = 0x10;
 constexpr int kMaxTracked = 128;
 constexpr DWORD kPollIntervalMs = 200;
@@ -110,9 +111,14 @@ std::string g_pluginsDir;
 // it must not be used to locate this plugin's ini file.
 HMODULE g_selfModule = nullptr;
 
-// One rule per container index, merged from every configuration file.
+// One rule per target, merged from every configuration file.  A target is
+// either a container RECORD index, or an equipment key (the 32-bit value in
+// the slot object at +0x1F8 and in every container record at +0x08).  The key
+// stays with the equipment while the record index is only the record's
+// position in the container, which shifts when the game data changes.
 struct MergedRule {
-  std::uint32_t index = 0;
+  bool byKey = false;
+  std::uint32_t target = 0;
   std::uint32_t hide = 0;
   std::uint32_t show = 0;
   std::string sources;
@@ -196,10 +202,10 @@ std::int32_t ReadIniInt(const fs::path& ini, const char* key,
       kConfigSection, key, fallback, ini.string().c_str()));
 }
 
-void AddRule(std::uint32_t index, std::uint32_t hide, std::uint32_t show,
-             const std::string& source) {
+void AddRule(bool byKey, std::uint32_t target, std::uint32_t hide,
+             std::uint32_t show, const std::string& source) {
   for (MergedRule& rule : g_rules) {
-    if (rule.index != index) continue;
+    if (rule.byKey != byKey || rule.target != target) continue;
     rule.hide |= hide;
     rule.show |= show;
     if (rule.sources.find(source) == std::string::npos) {
@@ -208,7 +214,8 @@ void AddRule(std::uint32_t index, std::uint32_t hide, std::uint32_t show,
     return;
   }
   MergedRule rule;
-  rule.index = index;
+  rule.byKey = byKey;
+  rule.target = target;
   rule.hide = hide;
   rule.show = show;
   rule.sources = source;
@@ -217,21 +224,27 @@ void AddRule(std::uint32_t index, std::uint32_t hide, std::uint32_t show,
 
 // Load one ini (the plugin's own or a mod's) and fold it into g_rules.
 //
-// Only "Indices" is mandatory.  When a mod file leaves HideRows/ShowRows empty
-// it inherits the plugin's own values, so a mod can simply declare which
-// container indices it owns and let the main configuration decide what is
-// hidden.
+// Only "Indices" or "Keys" is mandatory (either or both).  When a mod file
+// leaves HideRows/ShowRows empty it inherits the plugin's own values, so a mod
+// can simply declare which equipment it owns and let the main configuration
+// decide what is hidden.
 int LoadRuleFile(const fs::path& ini, const char* label, bool inheritWhenEmpty,
                  std::uint32_t inheritedHide, std::uint32_t inheritedShow) {
   const std::string indices = ReadIniString(ini, "Indices", "");
-  std::uint32_t parsed[64] = {0};
-  const int count = ParseIndexList(indices, parsed, 64);
-  if (count == 0) {
+  const std::string keys = ReadIniString(ini, "Keys", "");
+  std::uint32_t parsedIndices[64] = {0};
+  std::uint32_t parsedKeys[64] = {0};
+  const int indexCount = ParseIndexList(indices, parsedIndices, 64);
+  const int keyCount = ParseIndexList(keys, parsedKeys, 64);
+  if (indexCount == 0 && keyCount == 0) {
     if (!inheritWhenEmpty) {
       // The plugin's own file may deliberately carry no rules at all, leaving
       // everything to the mod files.
-      _MESSAGE("%s: %s -> no Indices; all rules will come from mod files",
+      _MESSAGE("%s: %s -> no Indices/Keys; all rules will come from mod files",
                kPluginName, label);
+    } else {
+      _MESSAGE("%s: %s -> [%s] has no Indices/Keys; skipped", kPluginName,
+               label, kConfigSection);
     }
     return 0;
   }
@@ -245,35 +258,81 @@ int LoadRuleFile(const fs::path& ini, const char* label, bool inheritWhenEmpty,
     inherited = " (inherited)";
   }
   if (hide == 0 && show == 0) {
-    _MESSAGE("%s: %s -> %d index(es) but nothing to hide or show; skipped",
-             kPluginName, label, count);
+    _MESSAGE("%s: %s -> %d key(s) / %d index(es) but nothing to hide or show; skipped",
+             kPluginName, label, keyCount, indexCount);
     return 0;
   }
 
-  for (int i = 0; i < count; ++i) {
-    AddRule(parsed[i], hide, show, label);
+  for (int i = 0; i < indexCount; ++i) {
+    AddRule(false, parsedIndices[i], hide, show, label);
   }
-  _MESSAGE("%s: %s -> %d index(es), hide=0x%08X show=0x%08X%s", kPluginName,
-           label, count, hide, show, inherited);
-  return count;
+  for (int i = 0; i < keyCount; ++i) {
+    AddRule(true, parsedKeys[i], hide, show, label);
+  }
+  _MESSAGE("%s: %s -> %d key(s), %d index(es), hide=0x%08X show=0x%08X%s",
+           kPluginName, label, keyCount, indexCount, hide, show, inherited);
+  return indexCount + keyCount;
+}
+
+bool HasConfigSection(const fs::path& ini) {
+  std::ifstream in(ini, std::ios::binary);
+  if (!in) return false;
+  std::string line;
+  bool firstLine = true;
+  while (std::getline(in, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    if (firstLine) {
+      firstLine = false;
+      // Tolerate a UTF-8 BOM on the first line.
+      if (line.size() >= 3 &&
+          static_cast<unsigned char>(line[0]) == 0xEF &&
+          static_cast<unsigned char>(line[1]) == 0xBB &&
+          static_cast<unsigned char>(line[2]) == 0xBF) {
+        line.erase(0, 3);
+      }
+    }
+    const size_t begin = line.find_first_not_of(" \t");
+    if (begin == std::string::npos || line[begin] != '[') continue;
+    const size_t close = line.find(']', begin + 1);
+    if (close == std::string::npos) continue;
+    std::string name = line.substr(begin + 1, close - begin - 1);
+    const size_t nameBegin = name.find_first_not_of(" \t");
+    if (nameBegin == std::string::npos) continue;
+    const size_t nameEnd = name.find_last_not_of(" \t");
+    name = name.substr(nameBegin, nameEnd - nameBegin + 1);
+    if (_stricmp(name.c_str(), kConfigSection) == 0) return true;
+  }
+  return false;
+}
+
+bool HasIniExtension(const std::wstring& name) {
+  constexpr size_t kSuffixLength = 4;  // ".ini"
+  if (name.size() < kSuffixLength) return false;
+  std::wstring tail = name.substr(name.size() - kSuffixLength);
+  std::transform(tail.begin(), tail.end(), tail.begin(),
+                 [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+  return tail == L".ini";
 }
 
 void CollectModConfigs(const fs::path& dir, std::vector<fs::path>& out) {
   std::error_code ec;
   if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) return;
+  std::vector<fs::path> found;
   for (const auto& entry :
        fs::directory_iterator(dir, fs::directory_options::skip_permission_denied,
                               ec)) {
     if (ec) break;
     std::error_code fileEc;
     if (!entry.is_regular_file(fileEc)) continue;
-    std::wstring name = entry.path().filename().wstring();
-    if (name.size() < std::wcslen(L"-BodyPartMask.ini")) continue;
-    std::wstring tail = name.substr(name.size() - std::wcslen(L"-BodyPartMask.ini"));
-    std::transform(tail.begin(), tail.end(), tail.begin(),
-                   [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
-    if (tail == L"-bodypartmask.ini") out.push_back(entry.path());
+    if (!HasIniExtension(entry.path().filename().wstring())) continue;
+    if (!HasConfigSection(entry.path())) continue;
+    found.push_back(entry.path());
   }
+  std::sort(found.begin(), found.end(),
+            [](const fs::path& a, const fs::path& b) {
+              return a.filename().wstring() < b.filename().wstring();
+            });
+  out.insert(out.end(), found.begin(), found.end());
 }
 
 // Locate this plugin's own ini.  The loader hands us the plugins directory;
@@ -344,8 +403,13 @@ void LoadConfig() {
   _MESSAGE("%s: config loaded - %zu rule(s), enabled=%d", kPluginName,
            g_rules.size(), g_enabled.load() ? 1 : 0);
   for (const MergedRule& rule : g_rules) {
-    _MESSAGE("%s:   index 0x%X hide=0x%08X show=0x%08X  [%s]", kPluginName,
-             rule.index, rule.hide, rule.show, rule.sources.c_str());
+    if (rule.byKey) {
+      _MESSAGE("%s:   key 0x%08X hide=0x%08X show=0x%08X  [%s]", kPluginName,
+               rule.target, rule.hide, rule.show, rule.sources.c_str());
+    } else {
+      _MESSAGE("%s:   index 0x%X hide=0x%08X show=0x%08X  [%s]", kPluginName,
+               rule.target, rule.hide, rule.show, rule.sources.c_str());
+    }
   }
 }
 
@@ -473,15 +537,39 @@ void ApplyOne(std::uint8_t* base, std::uint32_t index, std::uint32_t hide,
   }
 }
 
-void ApplyMask(std::uint8_t* base) {
+// Resolve a rule to its current container record index.  Key rules scan the
+// container records for the record whose +0x08 key matches; the game itself
+// resolves the same key through the lookup map.
+bool ResolveRuleIndex(std::uint8_t* base, std::uint32_t count,
+                      const MergedRule& rule, std::uint32_t* outIndex) {
+  if (!rule.byKey) {
+    *outIndex = rule.target;
+    return true;
+  }
+  for (std::uint32_t i = 0; i < count; ++i) {
+    const std::uint32_t stored = *reinterpret_cast<const std::uint32_t*>(
+        base + i * kRecordStride + kRecordKeyOffset);
+    if (stored == rule.target) {
+      *outIndex = i;
+      return true;
+    }
+  }
+  return false;
+}
+
+void ApplyMask(std::uint8_t* base, std::uint32_t count) {
   for (const MergedRule& rule : g_rules) {
-    ApplyOne(base, rule.index, rule.hide, rule.show);
+    std::uint32_t index = 0;
+    if (!ResolveRuleIndex(base, count, rule, &index)) continue;
+    ApplyOne(base, index, rule.hide, rule.show);
   }
 }
 
-void RestoreMask(std::uint8_t* base) {
+void RestoreMask(std::uint8_t* base, std::uint32_t count) {
   for (const MergedRule& rule : g_rules) {
-    ApplyOne(base, rule.index, 0, 0);
+    std::uint32_t index = 0;
+    if (!ResolveRuleIndex(base, count, rule, &index)) continue;
+    ApplyOne(base, index, 0, 0);
   }
 }
 
@@ -500,7 +588,8 @@ void LogAllRecords(std::uint8_t* base, std::uint32_t count) {
            reported, count);
 }
 
-// F9: report the container indices the PLAYER's equipment slots currently use,
+// F9: report the equipment keys and container indices the PLAYER's equipment
+// slots currently use,
 // by walking the very structures the mask loop walks:
 //   wrapper   = playerObject + 0xA00
 //   slotBase  = GetBase(wrapper) + 0x57C0        (7 records, stride 0x340)
@@ -558,6 +647,7 @@ void CaptureSlots() {
 
     int found = 0;
     char pasteList[512] = {0};
+    char pasteKeyList[512] = {0};
     for (std::uint32_t i = 0; i < kSlotCount; ++i) {
       auto* slot = slotBase + kSlotArrayOffset + i * kSlotStride;
       auto* slotObject =
@@ -590,14 +680,19 @@ void CaptureSlots() {
       // Also emit the bare hex form, which is exactly what goes into Indices.
       if (pasteList[0] != '\0') {
         strncat_s(pasteList, sizeof(pasteList), ",", _TRUNCATE);
+        strncat_s(pasteKeyList, sizeof(pasteKeyList), ",", _TRUNCATE);
       }
       char one[32] = {0};
       sprintf_s(one, sizeof(one), "%llX",
                 static_cast<unsigned long long>(index));
       strncat_s(pasteList, sizeof(pasteList), one, _TRUNCATE);
+      char oneKey[32] = {0};
+      sprintf_s(oneKey, sizeof(oneKey), "%08X", key);
+      strncat_s(pasteKeyList, sizeof(pasteKeyList), oneKey, _TRUNCATE);
       ++found;
     }
     if (found > 0) {
+      _MESSAGE("%s: paste into Keys: %s", kPluginName, pasteKeyList);
       _MESSAGE("%s: paste into Indices: %s", kPluginName, pasteList);
     } else {
       _MESSAGE("%s: no usable slot right now", kPluginName);
@@ -636,6 +731,13 @@ DWORD WINAPI WorkerThread(LPVOID) {
     std::uint32_t count = 0;
     if (!ResolveContainer(&base, &count)) continue;
 
+    // A new container array invalidates every tracked edit from the old one.
+    static std::uint8_t* lastBase = nullptr;
+    if (base != lastBase) {
+      g_trackedCount = 0;
+      lastBase = base;
+    }
+
     if (g_captureRequested.exchange(false, std::memory_order_acq_rel)) {
       // F9 reloads every configuration file and applies it immediately.
       LoadConfig();
@@ -647,9 +749,9 @@ DWORD WINAPI WorkerThread(LPVOID) {
     }
 
     if (g_applyOn.load(std::memory_order_acquire)) {
-      ApplyMask(base);
+      ApplyMask(base, count);
     } else {
-      RestoreMask(base);
+      RestoreMask(base, count);
     }
   }
   return 0;

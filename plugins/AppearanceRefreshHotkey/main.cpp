@@ -26,21 +26,21 @@ constexpr const char* kConfigKeyToggleModsHotkey = "ToggleModsHotkey";
 constexpr const char* kDefaultHotkeyName = "F10";
 constexpr const char* kDefaultToggleModsHotkeyName = "F2";
 
-constexpr std::uintptr_t kUpdateContextThunkRva = 0x8437C;
-constexpr std::uintptr_t kUpdateSingleObjectRva = 0x84554;
+constexpr std::uintptr_t kUpdateContextThunkRva = 0x32A484;
+constexpr std::uintptr_t kUpdateSingleObjectRva = 0x32A65C;
 constexpr std::uintptr_t kCharacterParentOffset = 0x3A0;
-// +0x1E92B4, called by RefreshPlayerAppearance, reads the player object from
-// [module+0x473D318] + 0x1338 when invoked with selector zero.
+// +0x1A2234, called by RefreshPlayerAppearance, reads the player object from
+// [module+0x4EA7BB8] + 0x1360 when invoked with selector zero.
 // The data addresses below are also resolved from code patterns at load time
 // so that a game update which merely moves code does not require a rebuild.
-// The hardcoded values are the last verified ones (game 2.0.0.2) and act as
+// The hardcoded values are the last verified ones (game 3.0.1.0) and act as
 // fallbacks when a pattern no longer matches.
-constexpr std::uintptr_t kPlayerObjectTableGlobalRva = 0x473D318;
-constexpr std::uintptr_t kPlayerObjectTableEntryOffset = 0x1338;
+constexpr std::uintptr_t kPlayerObjectTableGlobalRva = 0x4EA7BB8;
+constexpr std::uintptr_t kPlayerObjectTableEntryOffset = 0x1360;
 
-constexpr std::uintptr_t kSetAppearanceStateWordRva = 0x10773F0;
-constexpr std::uintptr_t kRefreshPlayerAppearanceRva = 0x2351450;
-constexpr std::uintptr_t kAppearanceStateTableGlobalRva = 0x4749500;
+constexpr std::uintptr_t kSetAppearanceStateWordRva = 0x1149464;
+constexpr std::uintptr_t kRefreshPlayerAppearanceRva = 0x25D8CD8;
+constexpr std::uintptr_t kAppearanceStateTableGlobalRva = 0x4EB3DA0;
 constexpr std::uintptr_t kAppearanceStateTableOffset = 0x23F9F0;
 
 std::uintptr_t g_playerObjectTableGlobal = 0;
@@ -233,8 +233,11 @@ void ResolveDataAddresses() {
 
   // Player lookup prologue:
   //   mov rdx,[rip+global]; xor eax,eax; test rdx,rdx; je ..; cmp ecx,3;
-  //   ja ..; movsxd rax,ecx; add rax,entryBias; lea rax,[rax+rax*2]; ...
-  // The player table entry offset is entryBias * 24.
+  //   ja ..; movsxd rax,ecx; then either
+  //     2.0.x: add rax,entryBias; lea rax,[rax+rax*2]; mov rax,[rdx+rax*8]
+  //     3.0.x: lea rcx,[rax+rax*2]; mov rax,[rdx+rcx*8+entryOffset]
+  // The selector-zero player table entry offset is entryBias * 24 in the
+  // 2.0.x layout and the disp32 of the final mov in the 3.0.x layout.
   // (The pattern intentionally matches both identical lookup twins; either
   // one resolves the same global and bias.)
   if (const std::uintptr_t match = HookUtils::ScanIDAPattern(
@@ -244,9 +247,17 @@ void ResolveDataAddresses() {
     if (code[22] == 0x48 && code[23] == 0x05) {
       std::uint32_t entryBias = 0;
       std::memcpy(&entryBias, code + 24, sizeof(entryBias));
-      g_playerObjectTableEntryOffset = entryBias * 24;
+      g_playerObjectTableEntryOffset =
+          static_cast<std::uintptr_t>(entryBias) * 24;
+    } else if (code[22] == 0x48 && code[23] == 0x8D &&
+               code[24] == 0x0C && code[25] == 0x40 &&
+               code[26] == 0x48 && code[27] == 0x8B &&
+               code[28] == 0x84 && code[29] == 0xCA) {
+      std::uint32_t entryOffset = 0;
+      std::memcpy(&entryOffset, code + 30, sizeof(entryOffset));
+      g_playerObjectTableEntryOffset = entryOffset;
     } else {
-      _MESSAGE("%s: player entry bias not found; using 0x%zX", kPluginName,
+      _MESSAGE("%s: player entry offset not found; using 0x%zX", kPluginName,
                g_playerObjectTableEntryOffset);
     }
   } else {

@@ -742,3 +742,58 @@ stride, the `0xCD` player-entry bias, and both live pointer chains were
 verified in the running process.  F10 broke only because the two data globals
 are hardcoded RVA dereferences with no pattern fallback; the function
 addresses self-healed through `REL::Pattern`.
+
+## Revalidated RVA baseline (game 3.0.1.0, 2026-12-16)
+
+Module base in the verification session: `0x7FF6493C0000`.  The four function
+patterns still matched and self-healed, but the player lookup changed its
+entry addressing, so the old bias-parse branch failed and left the selector-0
+offset stale at `0x1338`.  That made the player-parent comparison fail and F10
+did nothing.
+
+| Purpose | 2.0.0.2 RVA | 3.0.1.0 RVA |
+| --- | ---: | ---: |
+| UpdateContextThunk | `0x8437C` | `0x32A484` |
+| UpdateSingleObject | `0x84554` | `0x32A65C` |
+| State bridge | `0x10773F0` | `0x1149464` |
+| Indexed state-word writer | `0x21776DC` | `0x240F134` |
+| RefreshPlayerAppearance | `0x2351450` | `0x25D8CD8` |
+| Player lookup | `0x1E92B4` | `0x1A2234` |
+| Player table global | `0x473D318` | `0x4EA7BB8` |
+| Appearance state global | `0x4749500` | `0x4EB3DA0` |
+| Appearance state offset | `0x23F9F0` | `0x23F9F0` (unchanged) |
+
+Verified in the live 3.0.1.0 process:
+
+- `RefreshPlayerAppearance` (`+0x25D8CD8`) still calls the player lookup with
+  `ECX=0`, tests RAX, and reads `[RAX+0x3A0]`.
+- Both player lookup twins (`+0x1A20D8`, `+0x1A2234`) now use:
+
+  ```asm
+  mov rdx,[rip+global]        ; global at +0x4EA7BB8
+  xor eax,eax
+  test rdx,rdx
+  je  short ret
+  cmp ecx,3
+  ja  short ret
+  movsxd rax,ecx
+  lea rcx,[rax+rax*2]         ; index * 3
+  mov rax,[rdx+rcx*8+00001360]
+  ret:
+  ret
+  ```
+
+  The selector-0 player-object entry is therefore at table `+0x1360`
+  (previously `+0x1338`).  `[table+0x1360]` resolved to a live player object
+  whose `+0x3A0` is non-null; the plugin now parses the `disp32` from the
+  final `mov` instead of the old `add rax, entryBias` form.
+- The state-bridge call site pattern still matches exactly once
+  (`+0x25CA0D0`): `mov rcx,[+0x4EB3DA0] ... mov rcx,[rcx];
+  add rcx,0x23F9F0; call bridge; call refresh`.
+- The bridge (`+0x1149464`) still computes `selector * 0x50` and tail-jumps
+  to the indexed writer (`+0x240F134`), whose body is still
+  `cmp edx,27; ja; movsxd rax,edx; mov [rcx+rax*2],r8w; ret`.
+- `[[+0x4EB3DA0] + 0x23F9F0]` resolved to a live state table.  Selector-0
+  words `0x20..0x24` read `FFFF, 5906, FFFF, 1CF2, 3271` and selector-1
+  words `0x20..0x24` read `FFFF, FC41, FFFF, 0C52, FFFF`, matching the
+  documented armor slot map.  Weapon words were `0x0000` in this session.

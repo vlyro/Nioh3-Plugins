@@ -26,14 +26,14 @@
 // The mask that drives rendering is assembled every frame from the equipped
 // equipment slots:
 //
-//   7FF6604EEB9F  or   esi,[rax+08]   ; one slot's mask, accumulated
-//   7FF6604EEC48  mov  rcx,r12        ; esi now final
-//   7FF6604EEC59  bt   esi,ebx        ; test bit i
-//   7FF6604EEC61  setae r8b           ; mode = !bit
-//   7FF6604EEC65  call 0x7FF6604EEC90 ; ApplyPart(obj, i+1, mode)
+//   2FF6A6  or   esi,[rax+08]   ; one slot's mask, accumulated
+//   2FF74F  mov  rcx,r12        ; esi now final
+//   2FF760  bt   esi,ebx        ; test bit i
+//   2FF768  setae r8b           ; mode = !bit
+//   2FF76C  call 2FF798         ; ApplyPart(obj, i+1, mode)
 //
 // Each slot's mask comes from a container record:
-//   container = [[module + 0x45B9E30] + 0x60]
+//   container = [[module + 0x48EB620] + 0x60]
 //   arrayBase = [container]
 //   mask      = *(u32*)(arrayBase + index*20 + 0x10)
 //
@@ -59,29 +59,29 @@ constexpr const char* kModConfigSuffix = "-BodyPartMask.ini";
 // --- resolved at load: signature first, hardcoded RVA as fallback ------------
 constexpr const char* kPlayerTablePattern =
     "48 8B 15 ? ? ? ? 33 C0 48 85 D2 74 ? 83 F9 03 77 ? 48 63 C1";
-constexpr std::uintptr_t kPlayerTableRvaFallback = 0x4745348;
+constexpr std::uintptr_t kPlayerTableRvaFallback = 0x4EA7BB8;
 
 constexpr const char* kGetBasePattern =
     "48 8B 81 60 9F 00 00 48 85 C0 75 05 48 8D 41 20 C3";
-constexpr std::uintptr_t kGetBaseRvaFallback = 0xF5358;
+constexpr std::uintptr_t kGetBaseRvaFallback = 0x3291DC;
 
 constexpr const char* kLookupPattern =
     "48 8D 04 80 48 8D 40 02 48 8D 04 82 48 83 C4 20 5B C3";
 constexpr std::int32_t kLookupTailToEntry = -0x1C;
-constexpr std::uintptr_t kLookupRvaFallback = 0x3FEDAC;
+constexpr std::uintptr_t kLookupRvaFallback = 0x300CF8;
 
 constexpr const char* kContainerGlobalPattern =
     "4C 8B 3D ? ? ? ? 41 8B 0E 83 E9 04 74";
-constexpr std::uintptr_t kContainerGlobalRvaFallback = 0x45B9E30;
+constexpr std::uintptr_t kContainerGlobalRvaFallback = 0x48EB620;
 
 std::uintptr_t g_playerTableGlobal = 0;
 std::uintptr_t g_getBase = 0;
 std::uintptr_t g_lookup = 0;
 std::uintptr_t g_containerGlobal = 0;
 
-// --- structural offsets (data layout, not code layout) ----------------------
-constexpr std::uintptr_t kPlayerObjectOffset = 0x1338;
-constexpr std::uintptr_t kWrapperOffset = 0x9F0;
+// --- structural offsets (data layout, not code layout; game 3.0.1.0) ---------
+constexpr std::uintptr_t kPlayerObjectOffset = 0x1360;
+constexpr std::uintptr_t kWrapperOffset = 0xA00;
 constexpr std::uintptr_t kContainerListOffset = 0x60;
 constexpr std::uintptr_t kSlotArrayOffset = 0x57C0;
 constexpr std::uint32_t kSlotStride = 0x340;
@@ -502,7 +502,7 @@ void LogAllRecords(std::uint8_t* base, std::uint32_t count) {
 
 // F9: report the container indices the PLAYER's equipment slots currently use,
 // by walking the very structures the mask loop walks:
-//   wrapper   = playerObject + 0x9F0
+//   wrapper   = playerObject + 0xA00
 //   slotBase  = GetBase(wrapper) + 0x57C0        (7 records, stride 0x340)
 //   slotObj   = [slotBase + i*0x340 + 0x10]
 //   key       = [slotObj + 0x1F8]

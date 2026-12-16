@@ -515,3 +515,23 @@ accepts the optional prefix.
 | F9 capture and the exact skip test | `CaptureSlots` |
 | F9 = reload + apply + capture | `WorkerThread` |
 | Own ini path | `ResolveOwnIni` |
+
+## Revalidated baseline (game 3.0.1.0, 2026-12-16)
+
+Live revalidation in the 3.0.1.0 process (module base `0x7FF711240000`):
+
+- All four signatures still match; no fallback was needed.  The new RVAs are
+  `0x4EA7BB8` (player table global), `0x3291DC` (`GetBase`), `0x300CF8`
+  (`Lookup`) and `0x48EB620` (container global).
+- The player-table entry offset moved from `0x1338` to `0x1360`
+  (matching the `AppearanceRefreshHotkey` 3.0.1.0 note), and the appearance
+  wrapper moved from `playerObject + 0x9F0` to `playerObject + 0xA00`
+  (caller `+0x9ACA`: `lea rdi,[rbx+0xA00]`, passed to `+0x2FF2D8` and then
+  to the mask loop at `+0x2FF574`).
+- `GetBase`, the slot array (`+0x57C0`, stride `0x340`, 7 slots), slot fields
+  (`+0x10` object, `+0x1F8` key, `+0x308` byte), the mask loop and the
+  container layout (`+0x60`, record stride `20`, mask at `+0x10`) are
+  unchanged; the container held 1769 records in this session.
+- End to end: F9 reloaded the mod files, walked the live player slots and
+  printed `paste into Indices: 3F2,36E,23B,1`; the corresponding container
+  masks read back through CE matched the loaded configuration.

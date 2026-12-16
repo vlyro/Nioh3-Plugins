@@ -74,6 +74,15 @@ struct ModSnapshot : std::vector<ModSlot*> {
 struct Route { ModSlot* slot; geometry_probe::Record record; HideSpec* hide = nullptr; };
 using Routes = std::unordered_map<geometry_probe::PacketBinding, Route, geometry_probe::Hash>;
 std::atomic<std::shared_ptr<const Routes>> g_routes;
+static std::atomic<bool> g_modsEnabled{true};
+
+bool ModsEnabled() { return g_modsEnabled.load(std::memory_order_relaxed); }
+
+void ToggleMods() {
+  const bool enabled = !ModsEnabled();
+  g_modsEnabled.store(enabled, std::memory_order_relaxed);
+  _MESSAGE("%s: F2 mods %s", kPluginName, enabled ? "ON" : "OFF");
+}
 std::atomic<uint64_t> g_diagDrawApplied{}, g_guarded{};
 std::atomic<size_t> g_ambiguous{};
 std::atomic<uint64_t> g_directHides{};
@@ -903,6 +912,8 @@ void DisarmGeometryKey() {
 
 void ArmGeometryKey(const DrawSample& sample, uint32_t count, uint32_t start, void* ctx) {
   DisarmGeometryKey();
+  // Sample once per draw so geometry, hide rules and textures switch together.
+  if (!ModsEnabled()) return;
   if (!sample.ok || !sample.vb0 || !sample.ib || !ctx) return;
   const auto routes = g_routes.load();
   if (!routes || routes->empty()) return;

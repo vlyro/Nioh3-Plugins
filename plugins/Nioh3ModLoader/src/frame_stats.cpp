@@ -1,6 +1,7 @@
 #include "plugin.h"
 #include "frame_stats.h"
 #include "config.h"
+#include "mod_loader.h"
 #include "texture_content.h"
 
 #include <dxgi1_3.h>
@@ -141,7 +142,7 @@ void PollBenchmark() {
     serial = g_chainSerial;
   }
   if (mode == BenchMode::Normal) {
-    if (!serial || !g_config.textureTableRouting || !g_config.applyGeometry ||
+    if (!ModsEnabled() || !serial || !g_config.textureTableRouting || !g_config.applyGeometry ||
         !g_config.applyTextures || !ConfirmedTextureDraws()) {
       _MESSAGE("%s: benchmark not ready: need Present and active geometry + textures", kPluginName);
       return;

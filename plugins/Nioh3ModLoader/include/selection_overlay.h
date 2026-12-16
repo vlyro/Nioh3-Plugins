@@ -3,6 +3,7 @@
 #include <cstdint>
 
 void InitializeSelectionOverlay();
+void ShowModToggleStatus();
 void UpdateSelectionOverlay();
 void CopySelectedKeyToClipboard();
 

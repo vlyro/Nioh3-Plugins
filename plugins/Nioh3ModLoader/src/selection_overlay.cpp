@@ -7,6 +7,7 @@
 
 #include "draw_selection.h"
 #include "geometry_probe.h"
+#include "mod_loader.h"
 #include "plugin.h"
 
 namespace {
@@ -16,6 +17,7 @@ HWND g_window = nullptr;
 HFONT g_font = nullptr;
 std::wstring g_text;
 ULONGLONG g_lastUpdate = 0;
+ULONGLONG g_toggleUntil = 0;
 
 // Aggregate result of the most recent export, so one texture's report cannot be hidden by a
 // later one.
@@ -50,6 +52,10 @@ LRESULT CALLBACK OverlayProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
   }
 }
 
+const wchar_t* ModStatus() {
+  return ModsEnabled() ? L"[F2 MODS ON]" : L"[F2 MODS OFF]";
+}
+
 std::wstring CurrentText() {
   SelectedDraw draw;
   if (!GetSelectedDraw(draw)) return L"Nioh3 ModLoader | no valid selection";
@@ -66,8 +72,8 @@ std::wstring CurrentText() {
                                                                        : L"[VISIBLE]")));
   wchar_t text[512] = {};
   std::swprintf(text, sizeof(text) / sizeof(text[0]),
-                L"Nioh3 ModLoader %ls  %u/%u x%u\nrow %u | hits %llu\ncount %u  start %u  stride %u\nF5 batch  F6 hide  F7/F8 switch  F10 copy  F12 export",
-                status, draw.selectionPosition + 1, draw.selectionCount, GetSelectedBatchSize(),
+                L"Nioh3 ModLoader %ls %ls  %u/%u x%u\nrow %u | hits %llu\ncount %u  start %u  stride %u\nF5 batch  F6 hide  F7/F8 switch  F10 copy  F12 export",
+                ModStatus(), status, draw.selectionPosition + 1, draw.selectionCount, GetSelectedBatchSize(),
                 draw.rowIndex, static_cast<unsigned long long>(draw.hits), draw.count, draw.start,
                 draw.stride);
   std::wstring combined = text;
@@ -153,6 +159,12 @@ void InitializeSelectionOverlay() {
   SetLayeredWindowAttributes(g_window, 0, 220, LWA_ALPHA);
 }
 
+void ShowModToggleStatus() {
+  g_toggleUntil = GetTickCount64() + 2000;
+  g_lastUpdate = 0;
+  UpdateSelectionOverlay();
+}
+
 void UpdateSelectionOverlay() {
   MSG message{};
   while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
@@ -164,11 +176,12 @@ void UpdateSelectionOverlay() {
   if (now - g_lastUpdate < 200) return;
   g_lastUpdate = now;
 
-  if (!HasSelectedDraw()) {
+  const bool selected = HasSelectedDraw();
+  if (!selected && now >= g_toggleUntil) {
     ShowWindow(g_window, SW_HIDE);
     return;
   }
-  const std::wstring text = CurrentText();
+  const std::wstring text = selected ? CurrentText() : std::wstring(L"Nioh3 ModLoader ") + ModStatus();
   if (text != g_text) {
     g_text = text;
     InvalidateRect(g_window, nullptr, TRUE);
@@ -182,6 +195,7 @@ void UpdateSelectionOverlay() {
   GetClientRect(game, &client);
   POINT origin{client.left, client.top};
   ClientToScreen(game, &origin);
-  SetWindowPos(g_window, HWND_TOPMOST, origin.x + 20, origin.y + 20, 780, 176,
+  SetWindowPos(g_window, HWND_TOPMOST, origin.x + 20, origin.y + 20,
+               selected ? 780 : 280, selected ? 176 : 24,
                SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }

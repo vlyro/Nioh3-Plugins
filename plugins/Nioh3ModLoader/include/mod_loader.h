@@ -19,6 +19,8 @@ struct TextureOverrideArm {
 };
 
 void InitializeModLoader();
+bool ModsEnabled();
+void ToggleMods();
 void PollMods(bool force);
 void LogMods();
 

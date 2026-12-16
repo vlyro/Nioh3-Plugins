@@ -47,6 +47,7 @@ void WorkerThread() {
   ULONGLONG previousRepeatAt = 0;
   ULONGLONG nextRepeatAt = 0;
   bool reloadWasDown = false;
+  bool toggleWasDown = false;
   bool exportWasDown = false;
   bool previousWasDown = false;
   bool nextWasDown = false;
@@ -58,6 +59,18 @@ void WorkerThread() {
     try {
       Sleep(50);
       PollMods(false);
+      const bool toggleDown = (GetAsyncKeyState(VK_F2) & 0x8000) != 0;
+      const bool togglePressed = toggleDown && !toggleWasDown;
+      toggleWasDown = toggleDown;
+      if (togglePressed) {
+        DWORD pid = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+        if (pid == GetCurrentProcessId()) {
+          CancelBenchmark("F2 mod toggle");
+          ToggleMods();
+          ShowModToggleStatus();
+        }
+      }
       if (g_config.frameStats) PollFrameStats();
       InstallDrawBindingHooks();
 

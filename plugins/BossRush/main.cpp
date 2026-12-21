@@ -94,6 +94,21 @@ constexpr const char kSpawnByIdPattern[] =
 constexpr std::size_t kSpawnGlobalDispOffset = 31;
 constexpr std::size_t kSpawnGlobalRipOffset = 35;
 
+// Mission::ShuraIkusaba::IsLevelBossMode script wrapper.  The wrapper checks
+// the record-manager's Shura-active byte, then compares *(*g_shuraGlobal+8)
+// byte +0x4D against 3.  The TARGET of the second RIP-relative load is the
+// Shura state global.
+constexpr const char kLevelBossModePattern[] =
+    "48 81 EC 58 01 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 "
+    "48 89 84 24 40 01 00 00 48 8B D1 48 8D 4C 24 30 E8 ?? ?? ?? ?? "
+    "48 8B 05 ?? ?? ?? ?? 32 D2 48 8B 08 38 91 26 30 00 00 74 13 "
+    "48 8B 05 ?? ?? ?? ?? 48 8B 48 08 80 79 4D 03 75 02 B2 01 88 54 24 20";
+constexpr std::size_t kShuraGlobalDispOffset = 0x3D;
+constexpr std::size_t kShuraGlobalRipOffset = 0x41;
+constexpr std::size_t kShuraActiveOffset = 0x3026;
+constexpr std::size_t kShuraLevelOffset = 0x4C;
+constexpr std::size_t kShuraModeOffset = 0x4D;
+
 // --- globals ----------------------------------------------------------------
 std::atomic_bool g_shutdown{false};
 std::atomic_bool g_enabled{false};
@@ -108,6 +123,13 @@ std::atomic<std::uint32_t> g_activeKeys[kMaxBossKeys];
 std::atomic<std::uint32_t> g_activeCount{0};
 std::atomic<std::uint32_t> g_randomPerRoom{0};
 std::atomic<std::uint64_t> g_rngState{0x9E3779B97F4A7C15ull};
+std::atomic_bool g_floorMasterOnly{true};
+// Address of the global that points to the ShuraIkusaba state block; resolved
+// from Mission::ShuraIkusaba::IsLevelBossMode.
+std::atomic<std::uintptr_t> g_shuraGlobal{0};
+// 0 = this record's role is not decided yet, 1 = randomize this room,
+// 2 = leave the room vanilla (a 阵将 room when FloorMasterOnly is on).
+std::atomic_int g_roomMode{0};
 
 std::atomic<std::uintptr_t> g_recordMgrGlobal{0};
 std::atomic<std::uintptr_t> g_activateRecordAddr{0};
@@ -314,6 +336,45 @@ bool IsKeyInBossPool(std::uint32_t key) {
     }
   }
   return false;
+}
+
+// Returns the game's own Shura room mode: 1 = open field, 2 = area boss
+// (阵将), 3 = level boss (楼层之主); -1 = unknown / not in a Shura mission.
+// This is the exact value checked by Mission::ShuraIkusaba::IsLevelBossMode.
+int GetShuraRoomMode(std::uint8_t* levelOut = nullptr) {
+  const std::uintptr_t recordGlobal =
+      g_recordMgrGlobal.load(std::memory_order_acquire);
+  const std::uintptr_t shuraGlobal =
+      g_shuraGlobal.load(std::memory_order_acquire);
+  if (recordGlobal == 0 || shuraGlobal == 0) {
+    return -1;
+  }
+  std::uintptr_t manager = 0;
+  std::uintptr_t table = 0;
+  if (!SafeRead(recordGlobal, manager) || manager == 0 ||
+      !SafeRead(manager, table) || table == 0) {
+    return -1;
+  }
+  std::uint8_t active = 0;
+  if (!SafeRead(table + kShuraActiveOffset, active) || active == 0) {
+    return -1;
+  }
+  std::uintptr_t outer = 0;
+  std::uintptr_t shura = 0;
+  if (!SafeRead(shuraGlobal, outer) || outer == 0 ||
+      !SafeRead(outer + 8, shura) || shura == 0) {
+    return -1;
+  }
+  std::uint8_t level = 0;
+  std::uint8_t mode = 0;
+  if (!SafeRead(shura + kShuraLevelOffset, level) ||
+      !SafeRead(shura + kShuraModeOffset, mode)) {
+    return -1;
+  }
+  if (levelOut != nullptr) {
+    *levelOut = level;
+  }
+  return static_cast<int>(mode);
 }
 
 std::uintptr_t FindTargetRecord() {
@@ -529,6 +590,7 @@ void RecordWorker() {
         g_transitioning.store(false, std::memory_order_release);
         g_finalLogged.store(false, std::memory_order_release);
         g_preloadAborted.store(false, std::memory_order_release);
+        g_roomMode.store(0, std::memory_order_release);
         lastRecord = 0;
         lastState = 0xFF;
         lastKey = 0;
@@ -555,6 +617,7 @@ void RecordWorker() {
         g_transitioning.store(false, std::memory_order_release);
         g_finalLogged.store(false, std::memory_order_release);
         g_preloadAborted.store(false, std::memory_order_release);
+        g_roomMode.store(0, std::memory_order_release);
         lastState = 0xFF;
         lastKey = 0;
         lastEntity = 0;
@@ -591,6 +654,7 @@ void RecordWorker() {
           g_phase.store(0, std::memory_order_release);
           g_transitioning.store(false, std::memory_order_release);
           g_finalLogged.store(false, std::memory_order_release);
+          g_roomMode.store(0, std::memory_order_release);
           lastState = 0xFF;
           lastKey = 0;
           lastEntity = 0;
@@ -621,6 +685,25 @@ void RecordWorker() {
 
       if (!g_preloaded.load(std::memory_order_acquire) &&
           !g_preloadAborted.load(std::memory_order_acquire)) {
+        if (g_roomMode.load(std::memory_order_acquire) == 0 && state == 0) {
+          std::uint8_t shuraLevel = 0;
+          const int shuraMode = GetShuraRoomMode(&shuraLevel);
+          if (g_floorMasterOnly.load(std::memory_order_acquire) &&
+              shuraMode != 3) {
+            g_roomMode.store(2, std::memory_order_release);
+            Log("floor-master filter: shura level %u mode %d "
+                "(3=floor master, 2=area boss); leaving key 0x%X vanilla",
+                static_cast<unsigned>(shuraLevel), shuraMode, key);
+          } else {
+            g_roomMode.store(1, std::memory_order_release);
+            Log("room filter accepted: shura level %u mode %d key 0x%X",
+                static_cast<unsigned>(shuraLevel), shuraMode, key);
+          }
+        }
+      }
+      if (!g_preloaded.load(std::memory_order_acquire) &&
+          !g_preloadAborted.load(std::memory_order_acquire) &&
+          g_roomMode.load(std::memory_order_acquire) == 1) {
         if (state == 0) {
           SelectActiveBosses();
           Log("starting preload of %u boss keys",
@@ -813,6 +896,29 @@ void InstallerThread() {
         }
       }
 
+      if (g_shuraGlobal.load(std::memory_order_acquire) == 0) {
+        const std::uintptr_t levelBossMode = ResolveUniquePattern(
+            "isLevelBossMode", kLevelBossModePattern, ambiguous);
+        if (ambiguous) {
+          Log("isLevelBossMode pattern ambiguous; stopping installer");
+          return;
+        }
+        if (levelBossMode != 0) {
+          std::int32_t disp = 0;
+          std::memcpy(&disp,
+                      reinterpret_cast<const void*>(levelBossMode +
+                                                    kShuraGlobalDispOffset),
+                      sizeof(disp));
+          const std::uintptr_t global =
+              levelBossMode + kShuraGlobalRipOffset +
+              static_cast<std::intptr_t>(disp);
+          g_shuraGlobal.store(global, std::memory_order_release);
+          Log("resolved isLevelBossMode=0x%llX -> shura state global 0x%llX",
+              static_cast<unsigned long long>(levelBossMode),
+              static_cast<unsigned long long>(global));
+        }
+      }
+
       if (g_activateRecordAddr.load(std::memory_order_acquire) == 0) {
         const std::uintptr_t activate =
             ResolveUniquePattern("activateRecord", kActivateRecordPattern, ambiguous);
@@ -867,6 +973,7 @@ void InstallerThread() {
 
       const bool allReady =
           g_recordMgrGlobal.load(std::memory_order_acquire) != 0 &&
+          g_shuraGlobal.load(std::memory_order_acquire) != 0 &&
           g_activateRecordAddr.load(std::memory_order_acquire) != 0 &&
           g_applyDamageHooked.load(std::memory_order_acquire);
       if (allReady) {
@@ -877,8 +984,9 @@ void InstallerThread() {
       }
 
       if (++missingLogs % 20 == 0) {
-        Log("still resolving patterns (global=%d activate=%d applyHooked=%d)",
+        Log("still resolving patterns (global=%d shura=%d activate=%d applyHooked=%d)",
             g_recordMgrGlobal.load(std::memory_order_acquire) != 0,
+            g_shuraGlobal.load(std::memory_order_acquire) != 0,
             g_activateRecordAddr.load(std::memory_order_acquire) != 0,
             g_applyDamageHooked.load(std::memory_order_acquire));
       }
@@ -955,6 +1063,13 @@ extern "C" __declspec(dllexport) bool nioh3_plugin_initialize(
                               randomPerRoom, kMaxBossKeys)),
                           std::memory_order_release);
 
+    char floorOnlyText[32]{};
+    GetPrivateProfileStringA(kConfigSection, "FloorMasterOnly", "1",
+                             floorOnlyText, static_cast<DWORD>(sizeof(floorOnlyText)),
+                             iniPath.c_str());
+    g_floorMasterOnly.store(std::strcmp(floorOnlyText, "0") != 0,
+                            std::memory_order_release);
+
     char keysText[16384]{};
     GetPrivateProfileStringA(kConfigSection, "BossKeys",
                              "0xA263C,0x782F6,0xC76B4", keysText,
@@ -998,10 +1113,12 @@ extern "C" __declspec(dllexport) bool nioh3_plugin_initialize(
     g_rngState.store(seed != 0 ? seed : 0x9E3779B97F4A7C15ull,
                      std::memory_order_release);
 
-    Log("config=%s enabled=%d recordId=0x%X bossKeys=%zu randomPerRoom=%u",
+    Log("config=%s enabled=%d recordId=0x%X bossKeys=%zu randomPerRoom=%u "
+        "floorMasterOnly=%d",
         iniPath.c_str(), enabled ? 1 : 0,
         g_recordId.load(std::memory_order_acquire), keys.size(),
-        g_randomPerRoom.load(std::memory_order_acquire));
+        g_randomPerRoom.load(std::memory_order_acquire),
+        g_floorMasterOnly.load(std::memory_order_acquire) ? 1 : 0);
 
     if (!enabled) {
       Log("disabled by config");

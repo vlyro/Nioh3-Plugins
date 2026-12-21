@@ -153,7 +153,7 @@ def find_game(arg):
 
 # --------------------------------------------------------------------------- table discovery
 def find_boss_table(L, log):
-    """Return [(key, flags)] from the uncompressed 28-byte boss roster table."""
+    """Return [(key, flags, cat14, cat18)] from the uncompressed 28-byte boss roster table."""
     best = None
     for p, us, h in L.heads(lambda h, us: h[:4] == MAGIC and 512 <= us <= 4 * 1024 * 1024):
         b = L.get(p)
@@ -168,10 +168,12 @@ def find_boss_table(L, log):
             key, flags = struct.unpack_from("<II", b, off + 4)
             val = struct.unpack_from("<f", b, off + 0xC)[0]
             if key and flags != 0xFFFFFFFF and abs(val - 4.0) < 1e-4:
-                bosses.append((key, flags))
+                p14 = struct.unpack_from("<I", b, off + 0x14)[0]
+                p18 = struct.unpack_from("<I", b, off + 0x18)[0]
+                bosses.append((key, flags, p14, p18))
         if len(bosses) < 10:
             continue
-        uniq = len({k for k, _ in bosses})
+        uniq = len({k for k, *_ in bosses})
         if best is None or uniq > best[0]:
             best = (uniq, p, bosses, n)
     if best is None:
@@ -293,21 +295,24 @@ def write_tsv(path, rows):
             f.write("0x%X\t%s\t%s\t%s\t%s\n" % (key, en, zh, ja, src))
 
 
+def _set_ini_value(text, name, value):
+    pat = r"^%s=.*$" % re.escape(name)
+    if re.search(pat, text, flags=re.M):
+        return re.sub(pat, name + "=" + value, text, count=1, flags=re.M)
+    if "[BossRush]" in text:
+        return text.replace("[BossRush]", "[BossRush]\n" + name + "=" + value, 1)
+    return "[BossRush]\n" + name + "=" + value + "\n" + text
+
+
 def update_ini(path, pool, log):
     if not path or not os.path.exists(path):
         log("ini not found, skipped: %s" % path)
         return
     text = open(path, encoding="utf-8-sig").read()
-    line = "BossKeys=" + ",".join("0x%X" % k for k in pool)
-    if re.search(r"^BossKeys=.*$", text, flags=re.M):
-        text = re.sub(r"^BossKeys=.*$", line, text, count=1, flags=re.M)
-    elif "[BossRush]" in text:
-        text = text.replace("[BossRush]", "[BossRush]\n" + line, 1)
-    else:
-        text = "[BossRush]\n" + line + "\n" + text
+    text = _set_ini_value(text, "BossKeys", ",".join("0x%X" % k for k in pool))
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
-    log("updated BossKeys in %s (%d keys)" % (path, len(pool)))
+    log("updated BossKeys in %s (%d bosses)" % (path, len(pool)))
 
 
 def main(argv=None):
@@ -329,7 +334,7 @@ def main(argv=None):
     L = Lfm(game)
 
     bosses = find_boss_table(L, log)
-    boss_keys = {k for k, _ in bosses}
+    boss_keys = {k for k, *_ in bosses}
     chara_path, chara, chara_n = find_chara_table(L, boss_keys, log)
     name_ids = boss_name_ids(L, boss_keys, chara_path, chara, chara_n, log)
     names = english_text(L, set(name_ids.values()))

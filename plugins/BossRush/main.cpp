@@ -25,6 +25,7 @@
 #include <HookUtils.h>
 
 #include <atomic>
+#include <algorithm>
 #include <chrono>
 #include <cstdarg>
 #include <cstdint>
@@ -43,7 +44,11 @@ constexpr const char* kPluginName = "BossRush";
 constexpr const char* kConfigSection = "BossRush";
 
 constexpr std::uint64_t kPackedGroup3Base = 0x300000000ull;
-constexpr std::uint32_t kDefaultSpawnRecordId = 0xDBA;
+// 0 = auto-detect the floor boss record (recommended; every floor has its own
+// record id).  A non-zero SpawnRecordId in the ini forces the old fixed-id
+// lookup.
+constexpr std::uint32_t kDefaultSpawnRecordId = 0;
+constexpr std::size_t kMaxBossPoolKeys = 256;
 constexpr std::size_t kMaxBossKeys = 16;
 
 // Spawn-record layout (Nioh 3 v3.0.2.0).
@@ -94,8 +99,15 @@ std::atomic_bool g_shutdown{false};
 std::atomic_bool g_enabled{false};
 std::atomic<std::uint32_t> g_recordId{kDefaultSpawnRecordId};
 
-std::atomic<std::uint32_t> g_bossKeys[kMaxBossKeys];
+// g_bossKeys is the configured pool (all bosses that may be rolled).
+// g_activeKeys is the sequence for the current room: either the configured
+// order (RandomPerRoom=0) or RandomPerRoom distinct picks from the pool.
+std::atomic<std::uint32_t> g_bossKeys[kMaxBossPoolKeys];
 std::atomic<std::uint32_t> g_bossKeyCount{0};
+std::atomic<std::uint32_t> g_activeKeys[kMaxBossKeys];
+std::atomic<std::uint32_t> g_activeCount{0};
+std::atomic<std::uint32_t> g_randomPerRoom{0};
+std::atomic<std::uint64_t> g_rngState{0x9E3779B97F4A7C15ull};
 
 std::atomic<std::uintptr_t> g_recordMgrGlobal{0};
 std::atomic<std::uintptr_t> g_activateRecordAddr{0};
@@ -232,8 +244,78 @@ bool WriteRecordKey(std::uintptr_t record, std::uint32_t key) {
          SafeWrite<std::uint64_t>(record + kRecPackedKey, packed);
 }
 
+std::uint64_t NextRandom() {
+  std::uint64_t x = g_rngState.load(std::memory_order_relaxed);
+  do {
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+  } while (x == 0);
+  g_rngState.store(x, std::memory_order_relaxed);
+  return x;
+}
+
+// Build the boss sequence for the room that is about to load.  With
+// RandomPerRoom > 0 this is a fresh set of distinct bosses from the pool;
+// with RandomPerRoom = 0 it is the configured BossKeys order.
+void SelectActiveBosses() {
+  const std::uint32_t poolCount = g_bossKeyCount.load(std::memory_order_acquire);
+  const std::uint32_t perRoom = g_randomPerRoom.load(std::memory_order_acquire);
+  std::uint32_t active = 0;
+
+  if (perRoom > 0 && poolCount > 0) {
+    active = std::min<std::uint32_t>(
+        std::min<std::uint32_t>(perRoom, poolCount),
+        static_cast<std::uint32_t>(kMaxBossKeys));
+    std::uint32_t candidates[kMaxBossPoolKeys];
+    for (std::uint32_t i = 0; i < poolCount; ++i) {
+      candidates[i] = g_bossKeys[i].load(std::memory_order_acquire);
+    }
+    for (std::uint32_t i = 0; i < active; ++i) {
+      const std::uint32_t span = poolCount - i;
+      const std::uint32_t j = i + static_cast<std::uint32_t>(NextRandom() % span);
+      std::swap(candidates[i], candidates[j]);
+      g_activeKeys[i].store(candidates[i], std::memory_order_release);
+    }
+  } else if (poolCount > 0) {
+    active = std::min<std::uint32_t>(
+        poolCount, static_cast<std::uint32_t>(kMaxBossKeys));
+    for (std::uint32_t i = 0; i < active; ++i) {
+      g_activeKeys[i].store(g_bossKeys[i].load(std::memory_order_acquire),
+                            std::memory_order_release);
+    }
+  }
+  for (std::uint32_t i = active; i < kMaxBossKeys; ++i) {
+    g_activeKeys[i].store(0, std::memory_order_release);
+  }
+  g_activeCount.store(active, std::memory_order_release);
+
+  std::string sequence;
+  char part[24]{};
+  for (std::uint32_t i = 0; i < active; ++i) {
+    std::snprintf(part, sizeof(part), "%s0x%X", i == 0 ? "" : ",",
+                  g_activeKeys[i].load(std::memory_order_acquire));
+    sequence += part;
+  }
+  Log("room boss sequence (%u): %s (pool=%u randomPerRoom=%u)", active,
+      sequence.c_str(), poolCount, perRoom);
+}
+
 // Walk the spawn-record manager's sorted { id, record* } table and return the
-// record matching g_recordId.
+// record matching g_recordId.  With no configured id (the default), the
+// Shura-battlefield floor boss is found by its record fields instead:
+//   +0x20 record id == table id, +0x24 mission id != 0, +0x28 key in BossKeys.
+// The floor boss record has a different table id on every floor.
+bool IsKeyInBossPool(std::uint32_t key) {
+  const std::uint32_t count = g_bossKeyCount.load(std::memory_order_acquire);
+  for (std::uint32_t i = 0; i < count; ++i) {
+    if (g_bossKeys[i].load(std::memory_order_acquire) == key) {
+      return true;
+    }
+  }
+  return false;
+}
+
 std::uintptr_t FindTargetRecord() {
   const std::uintptr_t global = g_recordMgrGlobal.load(std::memory_order_acquire);
   if (global == 0) {
@@ -260,6 +342,8 @@ std::uintptr_t FindTargetRecord() {
     return 0;
   }
   const std::uint32_t targetId = g_recordId.load(std::memory_order_acquire);
+  std::uintptr_t fallback = 0;
+  int fallbackCount = 0;
   for (std::uint64_t i = 0; i < count; ++i) {
     const std::uintptr_t entry = array + static_cast<std::uintptr_t>(i * 16);
     std::uint32_t id = 0;
@@ -267,14 +351,44 @@ std::uintptr_t FindTargetRecord() {
     if (!SafeRead(entry, id) || !SafeRead(entry + 8, record)) {
       return 0;
     }
-    if (id == targetId && record != 0) {
+    if (record == 0) {
+      continue;
+    }
+    if (targetId != 0) {
+      if (id != targetId) {
+        continue;
+      }
       std::uint32_t recordId = 0;
       if (SafeRead(record + 0x20, recordId) && recordId == targetId) {
         return record;
       }
+      continue;
     }
+
+    // Auto mode: the floor boss is the mission-owned record whose key is in
+    // the boss pool.  Only if none matches, accept a single mission-owned
+    // record with any non-zero key (covers a pool that has not been updated
+    // for a newly added boss).
+    std::uint32_t recordId = 0;
+    std::uint32_t missionId = 0;
+    std::uint32_t key = 0;
+    if (!SafeRead(record + 0x20, recordId) || recordId != id ||
+        !SafeRead(record + 0x24, missionId) ||
+        !SafeRead(record + 0x28, key)) {
+      continue;
+    }
+    if (missionId == 0 || key == 0) {
+      continue;
+    }
+    if (IsKeyInBossPool(key)) {
+      return record;
+    }
+    if (fallback == 0) {
+      fallback = record;
+    }
+    ++fallbackCount;
   }
-  return 0;
+  return fallbackCount == 1 ? fallback : 0;
 }
 
 std::uintptr_t ResolveUniquePattern(const char* name, const char* pattern,
@@ -294,7 +408,7 @@ std::uintptr_t ResolveUniquePattern(const char* name, const char* pattern,
 }
 
 bool PreloadAllKeys(std::uintptr_t record) {
-  const std::uint32_t count = g_bossKeyCount.load(std::memory_order_acquire);
+  const std::uint32_t count = g_activeCount.load(std::memory_order_acquire);
   if (count == 0 || count > kMaxBossKeys) {
     return false;
   }
@@ -308,7 +422,7 @@ bool PreloadAllKeys(std::uintptr_t record) {
       Log("preload aborted: record state became %u", static_cast<unsigned>(state));
       return false;
     }
-    const std::uint32_t key = g_bossKeys[i].load(std::memory_order_acquire);
+    const std::uint32_t key = g_activeKeys[i].load(std::memory_order_acquire);
     if (key == 0 || !WriteRecordKey(record, key)) {
       Log("preload failed: cannot write key 0x%X to record 0x%llX", key,
           static_cast<unsigned long long>(record));
@@ -354,7 +468,7 @@ bool PreloadAllKeys(std::uintptr_t record) {
 
   // Leave the record pointing at the first boss.  Re-arm its loaded flag once
   // more so the configured first boss is guaranteed to have been resolved last.
-  const std::uint32_t firstKey = g_bossKeys[0].load(std::memory_order_acquire);
+  const std::uint32_t firstKey = g_activeKeys[0].load(std::memory_order_acquire);
   if (!WriteRecordKey(record, firstKey)) {
     return false;
   }
@@ -400,8 +514,14 @@ void RecordWorker() {
       const std::uintptr_t record = FindTargetRecord();
       if (record == 0) {
         if (lastRecord != 0 || g_record.load(std::memory_order_acquire) != 0) {
-          Log("spawn record %u not present; waiting for level load",
-              g_recordId.load(std::memory_order_acquire));
+          const std::uint32_t configuredId =
+              g_recordId.load(std::memory_order_acquire);
+          if (configuredId != 0) {
+            Log("spawn record %u not present; waiting for level load",
+                configuredId);
+          } else {
+            Log("Shura boss record not present; waiting for level load");
+          }
         }
         g_record.store(0, std::memory_order_release);
         g_preloaded.store(false, std::memory_order_release);
@@ -420,8 +540,15 @@ void RecordWorker() {
 
       const std::uintptr_t currentRecord = g_record.load(std::memory_order_acquire);
       if (record != currentRecord) {
-        Log("found spawn record 0x%llX (id 0x%X)", static_cast<unsigned long long>(record),
-            g_recordId.load(std::memory_order_acquire));
+        std::uint32_t recordId = 0;
+        std::uint32_t missionId = 0;
+        std::uint32_t recordKey = 0;
+        SafeRead(record + 0x20, recordId);
+        SafeRead(record + 0x24, missionId);
+        SafeRead(record + 0x28, recordKey);
+        Log("found spawn record 0x%llX (id 0x%X mission 0x%X key 0x%X)",
+            static_cast<unsigned long long>(record), recordId, missionId,
+            recordKey);
         g_record.store(record, std::memory_order_release);
         g_preloaded.store(false, std::memory_order_release);
         g_phase.store(0, std::memory_order_release);
@@ -442,6 +569,33 @@ void RecordWorker() {
           !SafeRead(record, entity) || !SafeRead(record + kRecLoaded, loaded)) {
         Sleep(50);
         continue;
+      }
+
+      // The room can put the record back to its vanilla key (for example when
+      // the player dies or backs out of the boss gate).  In that case the
+      // current room sequence is stale: roll a fresh room and preload it again.
+      if (g_preloaded.load(std::memory_order_acquire)) {
+        const std::uint32_t activeCount =
+            g_activeCount.load(std::memory_order_acquire);
+        const std::uint32_t phase = g_phase.load(std::memory_order_acquire);
+        const std::uint32_t expected =
+            (phase < activeCount && phase < kMaxBossKeys)
+                ? g_activeKeys[phase].load(std::memory_order_acquire)
+                : 0;
+        if (state == 0 && phase < activeCount && expected != 0 &&
+            key != expected) {
+          Log("boss room reset (state=0 key=0x%X, expected 0x%X at phase %u); "
+              "rolling a fresh room",
+              key, expected, phase);
+          g_preloaded.store(false, std::memory_order_release);
+          g_phase.store(0, std::memory_order_release);
+          g_transitioning.store(false, std::memory_order_release);
+          g_finalLogged.store(false, std::memory_order_release);
+          lastState = 0xFF;
+          lastKey = 0;
+          lastEntity = 0;
+          lastLoaded = 0xFF;
+        }
       }
 
       if (state != lastState || key != lastKey || entity != lastEntity ||
@@ -468,8 +622,9 @@ void RecordWorker() {
       if (!g_preloaded.load(std::memory_order_acquire) &&
           !g_preloadAborted.load(std::memory_order_acquire)) {
         if (state == 0) {
-          Log("starting preload of %u configured boss keys",
-              g_bossKeyCount.load(std::memory_order_acquire));
+          SelectActiveBosses();
+          Log("starting preload of %u boss keys",
+              g_activeCount.load(std::memory_order_acquire));
           if (PreloadAllKeys(record)) {
             if (FindTargetRecord() != record) {
               Log("preload finished but record moved; will retry");
@@ -508,13 +663,13 @@ bool PrepareRecordForNextBoss(int nextPhase) {
     Log("rearm failed: no record");
     return false;
   }
-  const std::uint32_t count = g_bossKeyCount.load(std::memory_order_acquire);
+  const std::uint32_t count = g_activeCount.load(std::memory_order_acquire);
   if (nextPhase < 0 || static_cast<std::uint32_t>(nextPhase) >= count) {
     Log("rearm failed: next phase %d out of range", nextPhase);
     return false;
   }
   const std::uint32_t key =
-      g_bossKeys[nextPhase].load(std::memory_order_acquire);
+      g_activeKeys[nextPhase].load(std::memory_order_acquire);
   if (!WriteRecordKey(record, key)) {
     Log("rearm failed: cannot write key 0x%X", key);
     return false;
@@ -607,7 +762,7 @@ bool HookApplyDamage(void* status, int damage, std::uint8_t flagR8,
     SafeRead(reinterpret_cast<std::uintptr_t>(status) + kStatusHp, hp);
     if (dead == 1 || hp == 0) {
       const int nextPhase = g_phase.load(std::memory_order_acquire) + 1;
-      const std::uint32_t count = g_bossKeyCount.load(std::memory_order_acquire);
+      const std::uint32_t count = g_activeCount.load(std::memory_order_acquire);
       if (static_cast<std::uint32_t>(nextPhase) < count) {
         bool expected = false;
         if (g_transitioning.compare_exchange_strong(
@@ -615,7 +770,7 @@ bool HookApplyDamage(void* status, int damage, std::uint8_t flagR8,
           g_phase.store(nextPhase, std::memory_order_release);
           Log("boss phase %d defeated by damage %d: advancing to phase %d key=0x%X",
               nextPhase - 1, damage, nextPhase,
-              g_bossKeys[nextPhase].load(std::memory_order_acquire));
+              g_activeKeys[nextPhase].load(std::memory_order_acquire));
           if (PrepareRecordForNextBoss(nextPhase)) {
             ActivatePreparedRecord("immediate");
           }
@@ -785,14 +940,22 @@ extern "C" __declspec(dllexport) bool nioh3_plugin_initialize(
     g_enabled.store(enabled, std::memory_order_release);
 
     char recordIdText[64]{};
-    GetPrivateProfileStringA(kConfigSection, "SpawnRecordId", "0xDBA", recordIdText,
+    GetPrivateProfileStringA(kConfigSection, "SpawnRecordId", "0", recordIdText,
                              static_cast<DWORD>(sizeof(recordIdText)), iniPath.c_str());
     const unsigned long recordId =
         std::strtoul(recordIdText, nullptr, 0);
     g_recordId.store(static_cast<std::uint32_t>(recordId),
                      std::memory_order_release);
 
-    char keysText[4096]{};
+    char randomText[32]{};
+    GetPrivateProfileStringA(kConfigSection, "RandomPerRoom", "3", randomText,
+                             static_cast<DWORD>(sizeof(randomText)), iniPath.c_str());
+    const unsigned long randomPerRoom = std::strtoul(randomText, nullptr, 0);
+    g_randomPerRoom.store(static_cast<std::uint32_t>(std::min<unsigned long>(
+                              randomPerRoom, kMaxBossKeys)),
+                          std::memory_order_release);
+
+    char keysText[16384]{};
     GetPrivateProfileStringA(kConfigSection, "BossKeys",
                              "0xA263C,0x782F6,0xC76B4", keysText,
                              static_cast<DWORD>(sizeof(keysText)), iniPath.c_str());
@@ -814,20 +977,31 @@ extern "C" __declspec(dllexport) bool nioh3_plugin_initialize(
           }
           continue;
         }
-        if (value != 0 && value <= 0xFFFFFFFFull && keys.size() < kMaxBossKeys) {
+        if (value != 0 && value <= 0xFFFFFFFFull &&
+            keys.size() < kMaxBossPoolKeys) {
           keys.push_back(static_cast<std::uint32_t>(value));
         }
         p = end;
       }
     }
-    for (std::size_t i = 0; i < kMaxBossKeys; ++i) {
+    for (std::size_t i = 0; i < kMaxBossPoolKeys; ++i) {
       g_bossKeys[i].store(i < keys.size() ? keys[i] : 0, std::memory_order_release);
     }
     g_bossKeyCount.store(keys.size(), std::memory_order_release);
 
-    Log("config=%s enabled=%d recordId=0x%X bossKeys=%zu",
+    const std::uint64_t seed =
+        static_cast<std::uint64_t>(GetTickCount64()) ^
+        (static_cast<std::uint64_t>(GetCurrentProcessId()) << 32) ^
+        reinterpret_cast<std::uintptr_t>(&g_rngState) ^
+        static_cast<std::uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+    g_rngState.store(seed != 0 ? seed : 0x9E3779B97F4A7C15ull,
+                     std::memory_order_release);
+
+    Log("config=%s enabled=%d recordId=0x%X bossKeys=%zu randomPerRoom=%u",
         iniPath.c_str(), enabled ? 1 : 0,
-        g_recordId.load(std::memory_order_acquire), keys.size());
+        g_recordId.load(std::memory_order_acquire), keys.size(),
+        g_randomPerRoom.load(std::memory_order_acquire));
 
     if (!enabled) {
       Log("disabled by config");

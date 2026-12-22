@@ -25,6 +25,8 @@
 #include <PluginAPI.h>
 #include <HookUtils.h>
 
+#include "loot_clear.h"
+
 #include <atomic>
 #include <algorithm>
 #include <chrono>
@@ -180,6 +182,8 @@ std::atomic<std::uint32_t> g_nextDelayMinSec{5};
 std::atomic<std::uint32_t> g_nextDelayMaxSec{10};
 std::atomic_int g_pendingPhase{0};
 std::atomic<std::int64_t> g_delayDeadlineMs{0};
+std::atomic_bool g_clearLootOnNextBoss{true};
+std::atomic_bool g_pendingLootClear{false};
 
 std::atomic<std::uintptr_t> g_record{0};
 std::atomic_bool g_preloaded{false};
@@ -676,6 +680,7 @@ void RecordWorker() {
         g_phase.store(0, std::memory_order_release);
         g_transitioning.store(false, std::memory_order_release);
         g_delayDeadlineMs.store(0, std::memory_order_release);
+        g_pendingLootClear.store(false, std::memory_order_release);
         g_finalLogged.store(false, std::memory_order_release);
         g_preloadAborted.store(false, std::memory_order_release);
         g_roomMode.store(0, std::memory_order_release);
@@ -704,6 +709,7 @@ void RecordWorker() {
         g_phase.store(0, std::memory_order_release);
         g_transitioning.store(false, std::memory_order_release);
         g_delayDeadlineMs.store(0, std::memory_order_release);
+        g_pendingLootClear.store(false, std::memory_order_release);
         g_finalLogged.store(false, std::memory_order_release);
         g_preloadAborted.store(false, std::memory_order_release);
         g_roomMode.store(0, std::memory_order_release);
@@ -743,6 +749,7 @@ void RecordWorker() {
           g_phase.store(0, std::memory_order_release);
           g_transitioning.store(false, std::memory_order_release);
           g_delayDeadlineMs.store(0, std::memory_order_release);
+          g_pendingLootClear.store(false, std::memory_order_release);
           g_finalLogged.store(false, std::memory_order_release);
           g_roomMode.store(0, std::memory_order_release);
           lastState = 0xFF;
@@ -849,6 +856,9 @@ void RecordWorker() {
               if (PrepareRecordForNextBoss(nextPhase)) {
                 ActivatePreparedRecord("delayed");
                 g_phase.store(nextPhase, std::memory_order_release);
+                if (g_clearLootOnNextBoss.load(std::memory_order_acquire)) {
+                  g_pendingLootClear.store(true, std::memory_order_release);
+                }
                 bool liveSpawned = false;
                 for (int i = 0; i < 100 && !g_shutdown.load(); ++i) {
                   Sleep(50);
@@ -977,8 +987,20 @@ void ActivatePreparedRecord(const char* source) {
       nowKey, static_cast<unsigned long long>(entity));
 }
 
+void FlushPendingLootClear() {
+  if (!g_pendingLootClear.load(std::memory_order_acquire)) {
+    return;
+  }
+  if (!g_pendingLootClear.exchange(false, std::memory_order_acq_rel)) {
+    return;
+  }
+  const int removed = bossrush_loot::ClearRemaining();
+  Log("next boss spawn: cleared remaining ground loot (removed=%d)", removed);
+}
+
 bool HookApplyDamage(void* status, int damage, std::uint8_t flagR8,
                      std::uint8_t flagR9) {
+  FlushPendingLootClear();
   const FnApplyDamage original = g_origApplyDamage.load(std::memory_order_acquire);
   if (original == nullptr) {
     return false;
@@ -1075,6 +1097,7 @@ void HookSetMissionClearFlag(std::uint32_t missionId) {
 }
 
 bool HookRecordIsDieOrDying(void* record) {
+  FlushPendingLootClear();
   const FnRecordDieOrDying original =
       g_origRecordDieOrDying.load(std::memory_order_acquire);
   bool result = original != nullptr ? original(record) : false;
@@ -1088,6 +1111,7 @@ bool HookRecordIsDieOrDying(void* record) {
 
 void InstallerThread() {
   try {
+    bossrush_loot::Init();
     int missingLogs = 0;
     while (!g_shutdown.load(std::memory_order_acquire) &&
            g_enabled.load(std::memory_order_acquire)) {
@@ -1382,6 +1406,13 @@ extern "C" __declspec(dllexport) bool nioh3_plugin_initialize(
                                 std::strtoul(maxDelayText, nullptr, 0), 300)),
                             std::memory_order_release);
 
+    char clearLootText[32]{};
+    GetPrivateProfileStringA(kConfigSection, "ClearLootOnNextBoss", "1",
+                             clearLootText, static_cast<DWORD>(sizeof(clearLootText)),
+                             iniPath.c_str());
+    g_clearLootOnNextBoss.store(std::strcmp(clearLootText, "0") != 0,
+                                std::memory_order_release);
+
     char keysText[16384]{};
     GetPrivateProfileStringA(kConfigSection, "BossKeys",
                              "0xA263C,0x782F6,0xC76B4", keysText,
@@ -1443,6 +1474,7 @@ extern "C" __declspec(dllexport) bool nioh3_plugin_initialize(
       return true;
     }
 
+    bossrush_loot::SetLogger(&Log);
     std::thread(InstallerThread).detach();
     std::thread(RecordWorker).detach();
     Log("worker threads started");

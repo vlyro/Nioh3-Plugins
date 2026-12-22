@@ -84,6 +84,12 @@ key<TAB>英文名<TAB>中文名<TAB>日文名<TAB>来源
    - 楼层之主被动补齐（`EnsureLevelBossBuff=1` 默认开）：实测楼层之主的“仁王一難”（Status ID `0x40`）不在普通 buff 链里，而是难度特性标志驱动：`comp+0x37B4` 位图第 `0xB` 位（`0x800`）控制图标，`comp+0x37B2` 是启用字节；而当 `record+0x122 != 0` 时，游戏内的周期检查（`0x3209C8` → `0x1B5A29C`）会每帧把 `comp+0x37B2` 清回 `0`，第 2、3 只由插件重新激活时 `record+0x122` 会变成 `1`，因此被动不生效。插件在重置/激活记录时及第 2、3 只存活后的前 5 秒内（于 `RecordIsDieOrDying` / `applyDamage` 游戏线程 hook 内，100ms 节流）保持 `record+0x122 = 0`、`comp+0x37B2 = 1` 并补上 `0x800` 位，日志打 `level boss trait ensure` 供核对。
 8. 玩家死亡/退出 Boss 门后游戏把记录 key 恢复成原始 key 时，插件检测到 `state=0` 且 key 不等于当前序列预期 key，会取消尚未到期的延迟刷新并重新洗牌预载。
 
+## 游戏更新后修复指南
+
+游戏版本更新导致 AOB/RVA、结构体偏移或机制失效时，先看完整维护手册（含全部偏移表、指针链层级、症状对照表和只读重新定位脚本）：
+
+- [`analysis/game-update-maintenance.md`](analysis/game-update-maintenance.md)
+
 ## 游戏更新后重新生成 Boss 表
 
 ```powershell

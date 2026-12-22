@@ -19,6 +19,7 @@
 
 #define NOMINMAX
 #include <Windows.h>
+#include <intrin.h>
 
 #include <LogUtils.h>
 #include <PluginAPI.h>
@@ -109,6 +110,23 @@ constexpr std::size_t kShuraActiveOffset = 0x3026;
 constexpr std::size_t kShuraLevelOffset = 0x4C;
 constexpr std::size_t kShuraModeOffset = 0x4D;
 
+// Native mission-clear routine called by Mission::SetMissionClearFlag and
+// Mission::EndMissionParallelStream (signature: void fn(uint32_t missionId)).
+constexpr const char kSetMissionClearPattern[] =
+    "48 8B C4 48 89 58 08 48 89 68 10 48 89 70 18 48 89 78 20 "
+    "41 54 41 56 41 57 48 81 EC B0 00 00 00 8B F9 8B D1 "
+    "48 8B 0D ?? ?? ?? ?? 48 8B 09 E8";
+
+// bool RecordIsDieOrDying(record*): returns record->0x11B when entity is null,
+// else tail-calls the entity die/dying status query. Polled by the Shura
+// floor-master script coroutine via Character::IsDieOrDying.
+constexpr const char kRecordDieOrDyingPattern[] =
+    "48 8B 01 48 85 C0 75 ?? 8A 81 1B 01 00 00 C3 48 8B C8 E9 ?? ?? ?? ??";
+
+constexpr std::uint32_t kFloorMasterRecordId = 0xDC0;
+constexpr std::uintptr_t kMgrCanActivateOffset = 0x2691;
+constexpr std::uintptr_t kMgrClearStateOffset = 0x2725;
+
 // --- globals ----------------------------------------------------------------
 std::atomic_bool g_shutdown{false};
 std::atomic_bool g_enabled{false};
@@ -134,15 +152,34 @@ std::atomic_int g_roomMode{0};
 std::atomic<std::uintptr_t> g_recordMgrGlobal{0};
 std::atomic<std::uintptr_t> g_activateRecordAddr{0};
 std::atomic<std::uintptr_t> g_applyDamageAddr{0};
+std::atomic<std::uintptr_t> g_setMissionClearAddr{0};
+std::atomic<std::uintptr_t> g_exeBase{0};
 
 using FnApplyDamage = bool (*)(void* status, int damage, std::uint8_t flagR8,
                               std::uint8_t flagR9);
 using FnActivateRecord = void (*)(void* record);
+using FnSetMissionClear = void (*)(std::uint32_t missionId);
+using FnRecordDieOrDying = bool (*)(void* record);
 
 std::atomic<FnApplyDamage> g_origApplyDamage{nullptr};
 std::atomic<FnActivateRecord> g_activateRecord{nullptr};
+std::atomic<FnSetMissionClear> g_origSetMissionClear{nullptr};
+std::atomic<FnRecordDieOrDying> g_origRecordDieOrDying{nullptr};
 safetyhook::InlineHook g_applyDamageHook;
+safetyhook::InlineHook g_setMissionClearHook;
+safetyhook::InlineHook g_recordDieOrDyingHook;
 std::atomic_bool g_applyDamageHooked{false};
+std::atomic_bool g_setMissionClearHooked{false};
+std::atomic_bool g_recordDieOrDyingHooked{false};
+std::atomic<std::uintptr_t> g_recordDieOrDyingAddr{0};
+
+// Delay between consecutive bosses. g_transitioning is held for the whole
+// pending delay so HookSetMissionClearFlag can hold off mission clear while
+// there is no live boss on the spawn record.
+std::atomic<std::uint32_t> g_nextDelayMinSec{5};
+std::atomic<std::uint32_t> g_nextDelayMaxSec{10};
+std::atomic_int g_pendingPhase{0};
+std::atomic<std::int64_t> g_delayDeadlineMs{0};
 
 std::atomic<std::uintptr_t> g_record{0};
 std::atomic_bool g_preloaded{false};
@@ -264,6 +301,33 @@ bool WriteRecordKey(std::uintptr_t record, std::uint32_t key) {
   const std::uint64_t packed = kPackedGroup3Base | static_cast<std::uint64_t>(key);
   return SafeWrite<std::uint32_t>(record + kRecKey, key) &&
          SafeWrite<std::uint64_t>(record + kRecPackedKey, packed);
+}
+
+std::int64_t NowSteadyMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+bool ShouldHoldBossDeath() {
+  const std::int64_t deadline =
+      g_delayDeadlineMs.load(std::memory_order_acquire);
+  return g_enabled.load(std::memory_order_acquire) &&
+         g_transitioning.load(std::memory_order_acquire) && deadline > 0 &&
+         NowSteadyMs() <= deadline + 20000;
+}
+
+std::uint8_t ReadMgrTableByte(std::uintptr_t offset) {
+  std::uintptr_t manager = 0;
+  std::uintptr_t table = 0;
+  std::uint8_t value = 0xFF;
+  const std::uintptr_t global =
+      g_recordMgrGlobal.load(std::memory_order_acquire);
+  if (global != 0 && SafeRead(global, manager) && manager != 0 &&
+      SafeRead(manager, table) && table != 0) {
+    SafeRead(table + offset, value);
+  }
+  return value;
 }
 
 std::uint64_t NextRandom() {
@@ -403,6 +467,25 @@ std::uintptr_t FindTargetRecord() {
     return 0;
   }
   const std::uint32_t targetId = g_recordId.load(std::memory_order_acquire);
+  if (targetId == 0 && GetShuraRoomMode() == 3) {
+    // In level-boss mode the game's own ShuraIkusaba::CreateBoss activates
+    // spawn record 0xDC0 (IsAreaBossMode records like 0xDBA belong to mode 2).
+    for (std::uint64_t i = 0; i < count; ++i) {
+      const std::uintptr_t entry = array + static_cast<std::uintptr_t>(i * 16);
+      std::uint32_t id = 0;
+      std::uintptr_t record = 0;
+      if (!SafeRead(entry, id) || !SafeRead(entry + 8, record)) {
+        return 0;
+      }
+      if (id == kFloorMasterRecordId && record != 0) {
+        std::uint32_t recordId = 0;
+        if (SafeRead(record + 0x20, recordId) &&
+            recordId == kFloorMasterRecordId) {
+          return record;
+        }
+      }
+    }
+  }
   std::uintptr_t fallback = 0;
   int fallbackCount = 0;
   for (std::uint64_t i = 0; i < count; ++i) {
@@ -557,6 +640,9 @@ bool PreloadAllKeys(std::uintptr_t record) {
   return false;
 }
 
+bool PrepareRecordForNextBoss(int nextPhase);
+void ActivatePreparedRecord(const char* source);
+
 void RecordWorker() {
   try {
     std::uintptr_t lastRecord = 0;
@@ -564,6 +650,7 @@ void RecordWorker() {
     std::uint32_t lastKey = 0;
     std::uintptr_t lastEntity = 0;
     std::uint8_t lastLoaded = 0xFF;
+    std::int64_t lastDelayLogMs = 0;
 
     while (!g_shutdown.load(std::memory_order_acquire)) {
       if (!g_enabled.load(std::memory_order_acquire) ||
@@ -588,6 +675,7 @@ void RecordWorker() {
         g_preloaded.store(false, std::memory_order_release);
         g_phase.store(0, std::memory_order_release);
         g_transitioning.store(false, std::memory_order_release);
+        g_delayDeadlineMs.store(0, std::memory_order_release);
         g_finalLogged.store(false, std::memory_order_release);
         g_preloadAborted.store(false, std::memory_order_release);
         g_roomMode.store(0, std::memory_order_release);
@@ -615,6 +703,7 @@ void RecordWorker() {
         g_preloaded.store(false, std::memory_order_release);
         g_phase.store(0, std::memory_order_release);
         g_transitioning.store(false, std::memory_order_release);
+        g_delayDeadlineMs.store(0, std::memory_order_release);
         g_finalLogged.store(false, std::memory_order_release);
         g_preloadAborted.store(false, std::memory_order_release);
         g_roomMode.store(0, std::memory_order_release);
@@ -653,6 +742,7 @@ void RecordWorker() {
           g_preloaded.store(false, std::memory_order_release);
           g_phase.store(0, std::memory_order_release);
           g_transitioning.store(false, std::memory_order_release);
+          g_delayDeadlineMs.store(0, std::memory_order_release);
           g_finalLogged.store(false, std::memory_order_release);
           g_roomMode.store(0, std::memory_order_release);
           lastState = 0xFF;
@@ -730,6 +820,80 @@ void RecordWorker() {
           g_preloadAborted.store(true, std::memory_order_release);
           Log("record is already active (state=%u) before preload; not touching it",
               static_cast<unsigned>(state));
+        }
+      }
+
+      if (g_transitioning.load(std::memory_order_acquire)) {
+        const std::int64_t nowMs = NowSteadyMs();
+        const std::int64_t deadline =
+            g_delayDeadlineMs.load(std::memory_order_acquire);
+        if (deadline > 0) {
+          if (nowMs - lastDelayLogMs >= 1000) {
+            lastDelayLogMs = nowMs;
+            Log("boss transition wait: %.1fs left, record state=%u key=0x%X "
+                "entity=0x%llX canActivate=%u clearState=%u shuraMode=%d",
+                (deadline - nowMs) / 1000.0,
+                static_cast<unsigned>(state), key,
+                static_cast<unsigned long long>(entity),
+                static_cast<unsigned>(ReadMgrTableByte(kMgrCanActivateOffset)),
+                static_cast<unsigned>(ReadMgrTableByte(kMgrClearStateOffset)),
+                GetShuraRoomMode());
+          }
+          if (nowMs >= deadline) {
+            const int nextPhase = g_pendingPhase.load(std::memory_order_acquire);
+            if (g_record.load(std::memory_order_acquire) == record &&
+                FindTargetRecord() == record) {
+              Log("boss transition delay elapsed: activating phase %d key=0x%X",
+                  nextPhase,
+                  g_activeKeys[nextPhase].load(std::memory_order_acquire));
+              if (PrepareRecordForNextBoss(nextPhase)) {
+                ActivatePreparedRecord("delayed");
+                g_phase.store(nextPhase, std::memory_order_release);
+                bool liveSpawned = false;
+                for (int i = 0; i < 100 && !g_shutdown.load(); ++i) {
+                  Sleep(50);
+                  std::uintptr_t ent = 0;
+                  std::uint8_t st = 0;
+                  std::uint32_t hp = 0, dead = 0;
+                  if (!SafeRead(record, ent) ||
+                      !SafeRead(record + kRecState, st)) {
+                    break;
+                  }
+                  if (ent != 0) {
+                    std::uintptr_t comp = 0;
+                    if (SafeRead(ent + kEntityStatusComp, comp) && comp != 0) {
+                      SafeRead(comp + kStatusSubobjectOffset + kStatusHp, hp);
+                      SafeRead(comp + kStatusSubobjectOffset + kStatusDeadFlag,
+                               dead);
+                    }
+                  }
+                  if (ent != 0 && st != 0 && dead == 0) {
+                    liveSpawned = true;
+                    Log("delayed boss live after %d ms: phase=%d entity=0x%llX "
+                        "state=%u hp=%u",
+                        (i + 1) * 50, nextPhase,
+                        static_cast<unsigned long long>(ent),
+                        static_cast<unsigned>(st), hp);
+                    break;
+                  }
+                }
+                if (!liveSpawned) {
+                  std::uint8_t st = 0;
+                  std::uintptr_t ent = 0;
+                  SafeRead(record + kRecState, st);
+                  SafeRead(record, ent);
+                  Log("delayed boss did NOT become live within 5s: state=%u "
+                      "entity=0x%llX",
+                      static_cast<unsigned>(st),
+                      static_cast<unsigned long long>(ent));
+                }
+              }
+            } else {
+              Log("boss transition cancelled: record moved away");
+            }
+            g_delayDeadlineMs.store(0, std::memory_order_release);
+            g_transitioning.store(false, std::memory_order_release);
+          }
         }
       }
 
@@ -850,14 +1014,37 @@ bool HookApplyDamage(void* status, int damage, std::uint8_t flagR8,
         bool expected = false;
         if (g_transitioning.compare_exchange_strong(
                 expected, true, std::memory_order_acq_rel)) {
-          g_phase.store(nextPhase, std::memory_order_release);
-          Log("boss phase %d defeated by damage %d: advancing to phase %d key=0x%X",
-              nextPhase - 1, damage, nextPhase,
-              g_activeKeys[nextPhase].load(std::memory_order_acquire));
-          if (PrepareRecordForNextBoss(nextPhase)) {
-            ActivatePreparedRecord("immediate");
+          const std::uint32_t minSec =
+              g_nextDelayMinSec.load(std::memory_order_acquire);
+          std::uint32_t maxSec =
+              g_nextDelayMaxSec.load(std::memory_order_acquire);
+          if (maxSec < minSec) {
+            maxSec = minSec;
           }
-          g_transitioning.store(false, std::memory_order_release);
+          std::uint32_t sec = 0;
+          if (maxSec > 0) {
+            sec = minSec + (maxSec > minSec
+                                ? static_cast<std::uint32_t>(
+                                      NextRandom() % (maxSec - minSec + 1))
+                                : 0u);
+          }
+          const std::uint32_t delayMs = sec * 1000u;
+          Log("boss phase %d defeated by damage %d: next phase %d key=0x%X after "
+              "%u ms",
+              nextPhase - 1, damage, nextPhase,
+              g_activeKeys[nextPhase].load(std::memory_order_acquire), delayMs);
+          if (delayMs == 0) {
+            g_phase.store(nextPhase, std::memory_order_release);
+            if (PrepareRecordForNextBoss(nextPhase)) {
+              ActivatePreparedRecord("immediate");
+            }
+            g_delayDeadlineMs.store(0, std::memory_order_release);
+            g_transitioning.store(false, std::memory_order_release);
+          } else {
+            g_pendingPhase.store(nextPhase, std::memory_order_release);
+            g_delayDeadlineMs.store(NowSteadyMs() + delayMs,
+                                    std::memory_order_release);
+          }
         }
       } else if (!g_finalLogged.exchange(true, std::memory_order_acq_rel)) {
         Log("final boss defeated by damage %d: leaving vanilla completion",
@@ -866,6 +1053,36 @@ bool HookApplyDamage(void* status, int damage, std::uint8_t flagR8,
     }
   }
 
+  return result;
+}
+
+void HookSetMissionClearFlag(std::uint32_t missionId) {
+  const FnSetMissionClear original =
+      g_origSetMissionClear.load(std::memory_order_acquire);
+  if (ShouldHoldBossDeath()) {
+    const std::uintptr_t caller =
+        reinterpret_cast<std::uintptr_t>(_ReturnAddress());
+    const std::uintptr_t exeBase = g_exeBase.load(std::memory_order_acquire);
+    const std::uintptr_t callerRva = caller >= exeBase ? caller - exeBase : caller;
+    Log("suppressed mission clear during wait: SetMissionClear(0x%X) from "
+        "exe+0x%llX",
+        missionId, static_cast<unsigned long long>(callerRva));
+    return;
+  }
+  if (original != nullptr) {
+    original(missionId);
+  }
+}
+
+bool HookRecordIsDieOrDying(void* record) {
+  const FnRecordDieOrDying original =
+      g_origRecordDieOrDying.load(std::memory_order_acquire);
+  bool result = original != nullptr ? original(record) : false;
+  if (result && ShouldHoldBossDeath() &&
+      reinterpret_cast<std::uintptr_t>(record) ==
+          g_record.load(std::memory_order_acquire)) {
+    return false;
+  }
   return result;
 }
 
@@ -971,11 +1188,85 @@ void InstallerThread() {
         }
       }
 
+      if (!g_setMissionClearHooked.load(std::memory_order_acquire)) {
+        if (g_setMissionClearAddr.load(std::memory_order_acquire) == 0) {
+          const std::uintptr_t clearFn =
+              ResolveUniquePattern("setMissionClear", kSetMissionClearPattern,
+                                   ambiguous);
+          if (ambiguous) {
+            Log("setMissionClear pattern ambiguous; stopping installer");
+            return;
+          }
+          if (clearFn != 0) {
+            g_setMissionClearAddr.store(clearFn, std::memory_order_release);
+            Log("resolved setMissionClear=0x%llX",
+                static_cast<unsigned long long>(clearFn));
+          }
+        }
+        const std::uintptr_t clearFn =
+            g_setMissionClearAddr.load(std::memory_order_acquire);
+        if (clearFn != 0) {
+          auto hook = safetyhook::create_inline(
+              reinterpret_cast<void*>(clearFn),
+              reinterpret_cast<void*>(&HookSetMissionClearFlag));
+          if (hook) {
+            g_origSetMissionClear.store(
+                reinterpret_cast<FnSetMissionClear>(hook.trampoline().address()),
+                std::memory_order_release);
+            g_setMissionClearHook = std::move(hook);
+            g_setMissionClearHooked.store(true, std::memory_order_release);
+            Log("installed setMissionClear hook at 0x%llX",
+                static_cast<unsigned long long>(clearFn));
+          } else {
+            Log("create_inline failed for setMissionClear=0x%llX; retrying",
+                static_cast<unsigned long long>(clearFn));
+          }
+        }
+      }
+
+      if (!g_recordDieOrDyingHooked.load(std::memory_order_acquire)) {
+        if (g_recordDieOrDyingAddr.load(std::memory_order_acquire) == 0) {
+          const std::uintptr_t dieFn = ResolveUniquePattern(
+              "recordDieOrDying", kRecordDieOrDyingPattern, ambiguous);
+          if (ambiguous) {
+            Log("recordDieOrDying pattern ambiguous; stopping installer");
+            return;
+          }
+          if (dieFn != 0) {
+            g_recordDieOrDyingAddr.store(dieFn, std::memory_order_release);
+            Log("resolved recordDieOrDying=0x%llX",
+                static_cast<unsigned long long>(dieFn));
+          }
+        }
+        const std::uintptr_t dieFn =
+            g_recordDieOrDyingAddr.load(std::memory_order_acquire);
+        if (dieFn != 0) {
+          auto hook = safetyhook::create_inline(
+              reinterpret_cast<void*>(dieFn),
+              reinterpret_cast<void*>(&HookRecordIsDieOrDying));
+          if (hook) {
+            g_origRecordDieOrDying.store(
+                reinterpret_cast<FnRecordDieOrDying>(
+                    hook.trampoline().address()),
+                std::memory_order_release);
+            g_recordDieOrDyingHook = std::move(hook);
+            g_recordDieOrDyingHooked.store(true, std::memory_order_release);
+            Log("installed recordDieOrDying hook at 0x%llX",
+                static_cast<unsigned long long>(dieFn));
+          } else {
+            Log("create_inline failed for recordDieOrDying=0x%llX; retrying",
+                static_cast<unsigned long long>(dieFn));
+          }
+        }
+      }
+
       const bool allReady =
           g_recordMgrGlobal.load(std::memory_order_acquire) != 0 &&
           g_shuraGlobal.load(std::memory_order_acquire) != 0 &&
           g_activateRecordAddr.load(std::memory_order_acquire) != 0 &&
-          g_applyDamageHooked.load(std::memory_order_acquire);
+          g_applyDamageHooked.load(std::memory_order_acquire) &&
+          g_setMissionClearHooked.load(std::memory_order_acquire) &&
+          g_recordDieOrDyingHooked.load(std::memory_order_acquire);
       if (allReady) {
         if (!g_hooksReadyLogged.exchange(true, std::memory_order_acq_rel)) {
           Log("all code hooks ready");
@@ -984,11 +1275,14 @@ void InstallerThread() {
       }
 
       if (++missingLogs % 20 == 0) {
-        Log("still resolving patterns (global=%d shura=%d activate=%d applyHooked=%d)",
+        Log("still resolving patterns (global=%d shura=%d activate=%d "
+            "applyHooked=%d clearHooked=%d dieHooked=%d)",
             g_recordMgrGlobal.load(std::memory_order_acquire) != 0,
             g_shuraGlobal.load(std::memory_order_acquire) != 0,
             g_activateRecordAddr.load(std::memory_order_acquire) != 0,
-            g_applyDamageHooked.load(std::memory_order_acquire));
+            g_applyDamageHooked.load(std::memory_order_acquire),
+            g_setMissionClearHooked.load(std::memory_order_acquire),
+            g_recordDieOrDyingHooked.load(std::memory_order_acquire));
       }
       Sleep(500);
     }
@@ -1070,6 +1364,24 @@ extern "C" __declspec(dllexport) bool nioh3_plugin_initialize(
     g_floorMasterOnly.store(std::strcmp(floorOnlyText, "0") != 0,
                             std::memory_order_release);
 
+    g_exeBase.store(reinterpret_cast<std::uintptr_t>(GetModuleHandleA(nullptr)),
+                    std::memory_order_release);
+
+    char minDelayText[32]{};
+    GetPrivateProfileStringA(kConfigSection, "NextBossDelayMinSec", "5",
+                             minDelayText, static_cast<DWORD>(sizeof(minDelayText)),
+                             iniPath.c_str());
+    char maxDelayText[32]{};
+    GetPrivateProfileStringA(kConfigSection, "NextBossDelayMaxSec", "10",
+                             maxDelayText, static_cast<DWORD>(sizeof(maxDelayText)),
+                             iniPath.c_str());
+    g_nextDelayMinSec.store(static_cast<std::uint32_t>(std::min<unsigned long>(
+                                std::strtoul(minDelayText, nullptr, 0), 300)),
+                            std::memory_order_release);
+    g_nextDelayMaxSec.store(static_cast<std::uint32_t>(std::min<unsigned long>(
+                                std::strtoul(maxDelayText, nullptr, 0), 300)),
+                            std::memory_order_release);
+
     char keysText[16384]{};
     GetPrivateProfileStringA(kConfigSection, "BossKeys",
                              "0xA263C,0x782F6,0xC76B4", keysText,
@@ -1114,11 +1426,13 @@ extern "C" __declspec(dllexport) bool nioh3_plugin_initialize(
                      std::memory_order_release);
 
     Log("config=%s enabled=%d recordId=0x%X bossKeys=%zu randomPerRoom=%u "
-        "floorMasterOnly=%d",
+        "floorMasterOnly=%d nextDelay=%u-%u sec",
         iniPath.c_str(), enabled ? 1 : 0,
         g_recordId.load(std::memory_order_acquire), keys.size(),
         g_randomPerRoom.load(std::memory_order_acquire),
-        g_floorMasterOnly.load(std::memory_order_acquire) ? 1 : 0);
+        g_floorMasterOnly.load(std::memory_order_acquire) ? 1 : 0,
+        g_nextDelayMinSec.load(std::memory_order_acquire),
+        g_nextDelayMaxSec.load(std::memory_order_acquire));
 
     if (!enabled) {
       Log("disabled by config");

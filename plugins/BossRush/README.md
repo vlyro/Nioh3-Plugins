@@ -18,10 +18,13 @@ Enabled=1
 RandomPerRoom=3
 ; 1 = 只在楼层之主房随机，阵将房保持原版；0 = 阵将房也随机
 FloorMasterOnly=1
+; 非最后一只 Boss 死亡后延迟多少秒刷下一只（在 [Min, Max] 秒里随机，相同值=固定秒数；都 0=立即刷）
+NextBossDelayMinSec=5
+NextBossDelayMaxSec=10
 ; 随机池：114 个真实 Boss key
 BossKeys=...
 ; 0/不写 = 自动查找本层 Boss 出生记录；一般不要写死
-; SpawnRecordId=0xDB9
+; SpawnRecordId=0xDC0
 ```
 
 - 是否楼层之主房由游戏 `ShuraIkusaba` 状态里的 mode 决定：`3 = 楼层之主`，`2 = 阵将`，`1 = 开放场地`。
@@ -54,13 +57,16 @@ key<TAB>英文名<TAB>中文名<TAB>日文名<TAB>来源
    - `record manager = *(spawnById_global)` → `table = *record_manager`；`table+0x3026 != 0` 表示当前处于修罗战场任务；
    - `Shura 全局 -> +0x8 -> Shura 实例`；实例 `+0x4C` 是楼层（1..100），`+0x4D` 是 mode：`1=开放场地，2=阵将，3=楼层之主`。
 3. 出生记录管理器 → 排序表 → 自动找 Boss 记录：
-   - 每层 Boss 记录 id 都不同（观察值：山姬 `0xDBA`、土蜘蛛 `0xDB9`、烟烟罗 `0xDB6`、由井正雪 `0xDC0`），所以不写死 `SpawnRecordId`；
-   - 自动模式按 `+0x20 == 表 id`、`+0x24`（任务 id，修罗战场为 `0x7B58`）非 0、`+0x28` key 在 `BossKeys` 池里来定位；
+   - 楼层之主房（mode 3）由游戏 `ShuraIkusaba::CreateBoss` 固定激活记录 `0xDC0`；`0xDBA`/`0xDB9` 这类是阵将房（mode 2）记录；
+   - 自动模式在 `shura mode == 3` 时优先锁定记录 `0xDC0`，其余情况按 `+0x20 == 表 id`、`+0x24`（任务 id，修罗战场为 `0x7B58`）非 0、`+0x28` key 在 `BossKeys` 池里定位；
    - 进入房间、记录 `state==0` 时先读 Shura 实例 mode：`FloorMasterOnly=1` 且 mode!=3 → 标记阵将房，不预载、不替换，原版 Boss 正常生成。
 4. 楼层之主房载入时从 `BossKeys` 池洗牌抽 N 只（默认 3），只预载这 N 只：写 key/打包 key、清零 `记录+0x118`，由游戏自身的逐记录加载器载入组-3 + 组-4 资源，最后把记录设回第一只。
-5. 扣血函数 inline hook：当前记录实体（`entity+0x3A0` 组件 `+0x38`）受到致命伤害时，把记录切到本房间序列下一只并调用游戏自己的记录激活函数立即生成。
-6. 最后一只不重新激活，交还原版死亡流程，正常弹出任务完成。
-7. 玩家死亡/退出 Boss 门后游戏把记录 key 恢复成原始 key 时，插件检测到 `state=0` 且 key 不等于当前序列预期 key，会重新洗牌并预载新的 3 只。
+5. 扣血函数 inline hook：当前记录实体（`entity+0x3A0` 组件 `+0x38`）受到致命伤害时，按 `NextBossDelayMinSec`~`NextBossDelayMaxSec` 决定延迟：
+   - 延迟为 0：立即把记录切到下一只并调用游戏自己的记录激活函数生成。
+   - 延迟 > 0：扣血 hook 里只记录 `pendingPhase` 和截止时间（不 Sleep，避免卡住游戏主线程），由 worker 线程等到时间后再重置记录休眠字段并调用 `activateRecord`。
+6. 延迟等待期间不能让原版脚本发现 Boss 已死。实测楼层之主脚本协程在 `CreateBoss` 后循环轮询 `Character::IsDieOrDying`（内部调用原生 `RecordIsDieOrDying(record)`，AOB 定位），Boss 一死立刻往下执行 `StopBossBGM → BossBattleModeEnd → UI::RequestMissionClearEffect` 等收尾并退出协程，后续 Boss 就会处于任务已通关状态无法攻击。插件因此 inline hook `RecordIsDieOrDying`：在非最后一只的延迟窗口内（`ShouldHoldBossDeath()`，带截止后 20 秒兜底过期）且查询的是当前目标记录 `g_record` 时返回 `false`，让脚本一直留在自己的等待循环里；下一只生成后记录已指向新活 Boss，自然继续返回 `false`。同时保留对原生 `SetMissionClear` 的兜底拦截。
+7. 最后一只不重新激活、也不拦截任务完成，交还原版死亡流程，正常弹出任务完成。
+8. 玩家死亡/退出 Boss 门后游戏把记录 key 恢复成原始 key 时，插件检测到 `state=0` 且 key 不等于当前序列预期 key，会取消尚未到期的延迟刷新并重新洗牌预载。
 
 ## 游戏更新后重新生成 Boss 表
 
@@ -81,4 +87,4 @@ python plugins\BossRush\tools\update_bosskeys.py
 - 出生记录布局/实体布局是本版本的固定结构偏移；代码地址由特征码解析，且要求 `.text` 中唯一。
 - `IsLevelBossMode` 特征码匹配失败时插件会拒绝安装钩子并在日志里说明；游戏更新后可能需要更新特征码。
 - 自动模式按记录字段定位，不依赖固定 id；需要固定某一层时仍可用 `SpawnRecordId` 覆盖。
-- 曾尝试击杀后延迟 N 秒生成下一只，但等待期间游戏会判定任务完成导致后续 Boss 不可攻击；已恢复为立即生成。
+- 早期直接延迟生成会让游戏在等待期间由脚本判定 Boss 死亡并触发通关；现在通过延迟期间对当前目标记录拦截 `RecordIsDieOrDying`（外加 `SetMissionClear` 兜底）解决这个问题，`NextBossDelayMinSec=0` 且 `NextBossDelayMaxSec=0` 可恢复旧的立即刷新行为。

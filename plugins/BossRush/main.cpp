@@ -125,6 +125,15 @@ constexpr const char kSetMissionClearPattern[] =
 constexpr const char kRecordDieOrDyingPattern[] =
     "48 8B 01 48 85 C0 75 ?? 8A 81 1B 01 00 00 C3 48 8B C8 E9 ?? ?? ?? ??";
 
+// Difficulty trait ("一難") flags on the spawn record and status component:
+// record+0x122 != 0 makes a per-frame check (0x1B5A29C via 0x3209C8) force
+// comp+0x37B2 = 0; with comp+0x37B2 == 1 and bit 0xB in comp+0x37B4 set, the
+// boss HUD shows status 0x40 (仁王一難) and trait multipliers stay enabled.
+constexpr std::uintptr_t kRecTierTraitSuppress = 0x122;
+constexpr std::uintptr_t kCompTraitEnable = 0x37B2;
+constexpr std::uintptr_t kCompTraitBits = 0x37B4;
+constexpr std::uint32_t kTraitNiohBitMask = 0x800;
+
 constexpr std::uint32_t kFloorMasterRecordId = 0xDC0;
 constexpr std::uintptr_t kMgrCanActivateOffset = 0x2691;
 constexpr std::uintptr_t kMgrClearStateOffset = 0x2725;
@@ -174,6 +183,9 @@ std::atomic_bool g_applyDamageHooked{false};
 std::atomic_bool g_setMissionClearHooked{false};
 std::atomic_bool g_recordDieOrDyingHooked{false};
 std::atomic<std::uintptr_t> g_recordDieOrDyingAddr{0};
+std::atomic_bool g_ensureLevelBossBuff{true};
+std::atomic<std::uintptr_t> g_buffAppliedEntity{0};
+std::atomic<std::int64_t> g_buffTrackUntilMs{0};
 
 // Delay between consecutive bosses. g_transitioning is held for the whole
 // pending delay so HookSetMissionClearFlag can hold off mission clear while
@@ -681,6 +693,7 @@ void RecordWorker() {
         g_transitioning.store(false, std::memory_order_release);
         g_delayDeadlineMs.store(0, std::memory_order_release);
         g_pendingLootClear.store(false, std::memory_order_release);
+        g_buffAppliedEntity.store(0, std::memory_order_release);
         g_finalLogged.store(false, std::memory_order_release);
         g_preloadAborted.store(false, std::memory_order_release);
         g_roomMode.store(0, std::memory_order_release);
@@ -710,6 +723,7 @@ void RecordWorker() {
         g_transitioning.store(false, std::memory_order_release);
         g_delayDeadlineMs.store(0, std::memory_order_release);
         g_pendingLootClear.store(false, std::memory_order_release);
+        g_buffAppliedEntity.store(0, std::memory_order_release);
         g_finalLogged.store(false, std::memory_order_release);
         g_preloadAborted.store(false, std::memory_order_release);
         g_roomMode.store(0, std::memory_order_release);
@@ -750,6 +764,7 @@ void RecordWorker() {
           g_transitioning.store(false, std::memory_order_release);
           g_delayDeadlineMs.store(0, std::memory_order_release);
           g_pendingLootClear.store(false, std::memory_order_release);
+        g_buffAppliedEntity.store(0, std::memory_order_release);
           g_finalLogged.store(false, std::memory_order_release);
           g_roomMode.store(0, std::memory_order_release);
           lastState = 0xFF;
@@ -856,6 +871,7 @@ void RecordWorker() {
               if (PrepareRecordForNextBoss(nextPhase)) {
                 ActivatePreparedRecord("delayed");
                 g_phase.store(nextPhase, std::memory_order_release);
+                g_buffAppliedEntity.store(0, std::memory_order_release);
                 if (g_clearLootOnNextBoss.load(std::memory_order_acquire)) {
                   g_pendingLootClear.store(true, std::memory_order_release);
                 }
@@ -947,6 +963,7 @@ bool PrepareRecordForNextBoss(int nextPhase) {
   ok = SafeWrite<std::uint8_t>(record + 0x12B, 0) && ok;
   ok = SafeWrite<std::uint8_t>(record + 0x12E, 0) && ok;
   ok = SafeWrite<std::uint8_t>(record + kRecTimerFlag, 0) && ok;
+  ok = SafeWrite<std::uint8_t>(record + kRecTierTraitSuppress, 0) && ok;
   if (!ok) {
     Log("rearm failed: could not reset record fields for phase %d", nextPhase);
   }
@@ -974,6 +991,7 @@ void ActivatePreparedRecord(const char* source) {
     return;
   }
   activate(reinterpret_cast<void*>(record));
+  SafeWrite<std::uint8_t>(record + kRecTierTraitSuppress, 0);
 
   std::uint8_t loaded = 0;
   std::uint32_t nowKey = 0;
@@ -998,9 +1016,76 @@ void FlushPendingLootClear() {
   Log("next boss spawn: cleared remaining ground loot (removed=%d)", removed);
 }
 
+// Called on the game thread (from existing hooks). Later bosses on record
+// 0xDC0 get record+0x122 set to 1 and their trait enable byte cleared; keep
+// record+0x122 == 0 and re-assert comp+0x37B2 = 1 plus bit 0xB for a few
+// seconds after spawn so async entity init cannot leave them disabled.
+void EnsureLevelBossBuffApplied() {
+  if (!g_ensureLevelBossBuff.load(std::memory_order_acquire) ||
+      g_phase.load(std::memory_order_acquire) <= 0 ||
+      !g_preloaded.load(std::memory_order_acquire)) {
+    return;
+  }
+  const std::uintptr_t rec = g_record.load(std::memory_order_acquire);
+  if (rec == 0) {
+    return;
+  }
+
+  std::uint8_t suppress = 0;
+  if (SafeRead(rec + kRecTierTraitSuppress, suppress) && suppress != 0) {
+    SafeWrite<std::uint8_t>(rec + kRecTierTraitSuppress, 0);
+  }
+
+  std::uintptr_t entity = 0;
+  if (!SafeRead(rec, entity) || entity == 0) {
+    return;
+  }
+  std::uintptr_t comp = 0;
+  if (!SafeRead(entity + kEntityStatusComp, comp) || comp == 0) {
+    return;
+  }
+
+  const std::int64_t now = NowSteadyMs();
+  bool firstForEntity = false;
+  if (entity != g_buffAppliedEntity.load(std::memory_order_acquire)) {
+    g_buffAppliedEntity.store(entity, std::memory_order_release);
+    g_buffTrackUntilMs.store(now + 5000, std::memory_order_release);
+    firstForEntity = true;
+  }
+  if (now > g_buffTrackUntilMs.load(std::memory_order_acquire)) {
+    return;
+  }
+
+  static thread_local std::int64_t lastApplyMs = 0;
+  if (!firstForEntity && now - lastApplyMs < 100) {
+    return;
+  }
+  lastApplyMs = now;
+
+  std::uint8_t enBefore = 0;
+  std::uint32_t bitsBefore = 0;
+  SafeRead(comp + kCompTraitEnable, enBefore);
+  SafeRead(comp + kCompTraitBits, bitsBefore);
+  if (enBefore != 1) {
+    SafeWrite<std::uint8_t>(comp + kCompTraitEnable, 1);
+  }
+  if ((bitsBefore & kTraitNiohBitMask) == 0) {
+    SafeWrite<std::uint32_t>(comp + kCompTraitBits,
+                             bitsBefore | kTraitNiohBitMask);
+  }
+  if (firstForEntity) {
+    Log("level boss trait ensure (phase %d entity=0x%llX): enable %u->1 bits "
+        "0x%X->0x%X",
+        g_phase.load(std::memory_order_acquire),
+        static_cast<unsigned long long>(entity), static_cast<unsigned>(enBefore),
+        bitsBefore, bitsBefore | kTraitNiohBitMask);
+  }
+}
+
 bool HookApplyDamage(void* status, int damage, std::uint8_t flagR8,
                      std::uint8_t flagR9) {
   FlushPendingLootClear();
+  EnsureLevelBossBuffApplied();
   const FnApplyDamage original = g_origApplyDamage.load(std::memory_order_acquire);
   if (original == nullptr) {
     return false;
@@ -1057,6 +1142,7 @@ bool HookApplyDamage(void* status, int damage, std::uint8_t flagR8,
               g_activeKeys[nextPhase].load(std::memory_order_acquire), delayMs);
           if (delayMs == 0) {
             g_phase.store(nextPhase, std::memory_order_release);
+            g_buffAppliedEntity.store(0, std::memory_order_release);
             if (PrepareRecordForNextBoss(nextPhase)) {
               ActivatePreparedRecord("immediate");
             }
@@ -1098,6 +1184,7 @@ void HookSetMissionClearFlag(std::uint32_t missionId) {
 
 bool HookRecordIsDieOrDying(void* record) {
   FlushPendingLootClear();
+  EnsureLevelBossBuffApplied();
   const FnRecordDieOrDying original =
       g_origRecordDieOrDying.load(std::memory_order_acquire);
   bool result = original != nullptr ? original(record) : false;
@@ -1475,6 +1562,13 @@ extern "C" __declspec(dllexport) bool nioh3_plugin_initialize(
     }
 
     bossrush_loot::SetLogger(&Log);
+    char lvlBuffText[32]{};
+    GetPrivateProfileStringA(kConfigSection, "EnsureLevelBossBuff", "1",
+                             lvlBuffText, static_cast<DWORD>(sizeof(lvlBuffText)),
+                             iniPath.c_str());
+    g_ensureLevelBossBuff.store(std::strcmp(lvlBuffText, "0") != 0,
+                                std::memory_order_release);
+
     std::thread(InstallerThread).detach();
     std::thread(RecordWorker).detach();
     Log("worker threads started");

@@ -23,6 +23,8 @@ NextBossDelayMinSec=5
 NextBossDelayMaxSec=10
 ; 下一只 Boss 刷出来时清理地上剩余未捡装备（等待期间保留可捡；0 关闭清理）
 ClearLootOnNextBoss=1
+; 第 2、3 只 Boss 生成后补挂楼层之主难度被动（仁王一難等；0 关闭）
+EnsureLevelBossBuff=1
 ; 随机池：114 个真实 Boss key
 BossKeys=...
 ; 0/不写 = 自动查找本层 Boss 出生记录；一般不要写死
@@ -67,7 +69,9 @@ key<TAB>英文名<TAB>中文名<TAB>日文名<TAB>来源
    - 延迟为 0：立即把记录切到下一只并调用游戏自己的记录激活函数生成。
    - 延迟 > 0：扣血 hook 里只记录 `pendingPhase` 和截止时间（不 Sleep，避免卡住游戏主线程），由 worker 线程等到时间后再重置记录休眠字段并调用 `activateRecord`。
 6. 延迟等待期间不能让原版脚本发现 Boss 已死。实测楼层之主脚本协程在 `CreateBoss` 后循环轮询 `Character::IsDieOrDying`（内部调用原生 `RecordIsDieOrDying(record)`，AOB 定位），Boss 一死立刻往下执行 `StopBossBGM → BossBattleModeEnd → UI::RequestMissionClearEffect` 等收尾并退出协程，后续 Boss 就会处于任务已通关状态无法攻击。插件因此 inline hook `RecordIsDieOrDying`：在非最后一只的延迟窗口内（`ShouldHoldBossDeath()`，带截止后 20 秒兜底过期）且查询的是当前目标记录 `g_record` 时返回 `false`，让脚本一直留在自己的等待循环里；下一只生成后记录已指向新活 Boss，自然继续返回 `false`。同时保留对原生 `SetMissionClear` 的兜底拦截。
-7. 最后一只不重新激活、也不拦截任务完成，交还原版死亡流程，正常弹出任务完成。另外若 `ClearLootOnNextBoss=1`（默认开）：等待期间掉落物保留供玩家拾取，下一只 Boss 激活成功后置 `g_pendingLootClear`，由下一次游戏线程上的 hook（`RecordIsDieOrDying` 或 `applyDamage`）调用 `loot_clear.cpp`（移植自 `Nioh3BossRematch` 的掉落清理，按特征码定位掉落管理器列表迭代器与原生 remove，只清 `type & ~0xF == 0x10` 的地面装备掉落且不发给玩家）清掉剩余未捡掉落。
+7. 最后一只不重新激活、也不拦截任务完成，交还原版死亡流程，正常弹出任务完成。
+   - 掉落清理（`ClearLootOnNextBoss=1` 默认开）：等待期间掉落保留可捡，下一只刷出后由下一次游戏线程上的 hook 调 `loot_clear.cpp`（移植自 `Nioh3BossRematch`）清掉剩余未捡装备（不发给玩家）。
+   - 楼层之主被动补齐（`EnsureLevelBossBuff=1` 默认开）：实测楼层之主的“仁王一難”（Status ID `0x40`）不在普通 buff 链里，而是难度特性标志驱动：`comp+0x37B4` 位图第 `0xB` 位（`0x800`）控制图标，`comp+0x37B2` 是启用字节；而当 `record+0x122 != 0` 时，游戏内的周期检查（`0x3209C8` → `0x1B5A29C`）会每帧把 `comp+0x37B2` 清回 `0`，第 2、3 只由插件重新激活时 `record+0x122` 会变成 `1`，因此被动不生效。插件在重置/激活记录时及第 2、3 只存活后的前 5 秒内（于 `RecordIsDieOrDying` / `applyDamage` 游戏线程 hook 内，100ms 节流）保持 `record+0x122 = 0`、`comp+0x37B2 = 1` 并补上 `0x800` 位，日志打 `level boss trait ensure` 供核对。
 8. 玩家死亡/退出 Boss 门后游戏把记录 key 恢复成原始 key 时，插件检测到 `state=0` 且 key 不等于当前序列预期 key，会取消尚未到期的延迟刷新并重新洗牌预载。
 
 ## 游戏更新后重新生成 Boss 表

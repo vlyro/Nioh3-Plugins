@@ -9,6 +9,8 @@
 namespace bossrush {
 namespace {
 
+constexpr std::uint32_t kShuraMissionId = 0x7B58;
+
 bool WriteRecordKey(std::uintptr_t record, std::uint32_t key) {
   const std::uint64_t packed = kPackedGroup3Base | static_cast<std::uint64_t>(key);
   return SafeWrite<std::uint32_t>(record + kRecKey, key) &&
@@ -115,23 +117,20 @@ std::uintptr_t FindTargetRecord() {
   }
 
   const std::uint32_t targetId = g.recordId.load(std::memory_order_acquire);
-  if (targetId == 0 && GetShuraRoomMode() == 3) {
-    // Level-boss rooms use spawn record 0xDC0.
-    for (std::uint64_t i = 0; i < count; ++i) {
-      const std::uintptr_t entry = array + i * 16;
-      std::uint32_t id = 0, recordId = 0;
-      std::uintptr_t record = 0;
-      if (!SafeRead(entry, id) || !SafeRead(entry + 8, record)) return 0;
-      if (id == kFloorMasterRecordId && record != 0 &&
-          SafeRead(record + 0x20, recordId) &&
-          recordId == kFloorMasterRecordId) {
-        return record;
-      }
+  for (std::uint64_t i = 0; i < count; ++i) {
+    if (targetId != 0) break;
+    std::uint32_t id = 0, recordId = 0;
+    std::uintptr_t record = 0;
+    if (!SafeRead(array + i * 16, id) || !SafeRead(array + i * 16 + 8, record)) {
+      return 0;
+    }
+    if (record != 0 && id == kFloorMasterRecordId &&
+        SafeRead(record + 0x20, recordId) && recordId == kFloorMasterRecordId) {
+      return record;
     }
   }
 
-  std::uintptr_t fallback = 0;
-  int fallbackCount = 0;
+  std::uintptr_t poolFallback = 0;
   for (std::uint64_t i = 0; i < count; ++i) {
     const std::uintptr_t entry = array + i * 16;
     std::uint32_t id = 0, recordId = 0;
@@ -145,10 +144,12 @@ std::uintptr_t FindTargetRecord() {
       }
       continue;
     }
+
     std::uint32_t missionId = 0, key = 0;
     if (!SafeRead(record + 0x20, recordId) || recordId != id ||
-        !SafeRead(record + 0x24, missionId) || !SafeRead(record + 0x28, key) ||
-        missionId == 0 || key == 0) {
+        !SafeRead(record + 0x24, missionId) ||
+        missionId != kShuraMissionId ||
+        !SafeRead(record + 0x28, key)) {
       continue;
     }
     bool inPool = false;
@@ -160,11 +161,12 @@ std::uintptr_t FindTargetRecord() {
         break;
       }
     }
-    if (inPool) return record;
-    if (fallback == 0) fallback = record;
-    ++fallbackCount;
+    if (!inPool) continue;
+    // Area-boss rooms (mode 2) use records in the 0xDB6..0xDBF group.
+    if (id >= 0xDB6 && id <= 0xDBF) return record;
+    if (poolFallback == 0) poolFallback = record;
   }
-  return fallbackCount == 1 ? fallback : 0;
+  return poolFallback;
 }
 
 void ResetSequenceState() {
@@ -174,24 +176,38 @@ void ResetSequenceState() {
   g.delayDeadlineMs.store(0, std::memory_order_release);
   g.pendingLootClear.store(false, std::memory_order_release);
   g.buffAppliedEntity.store(0, std::memory_order_release);
-  g.finalLogged.store(false, std::memory_order_release);
+  g.missionDone.store(false, std::memory_order_release);
   g.preloadAborted.store(false, std::memory_order_release);
   g.roomMode.store(0, std::memory_order_release);
 }
 
+bool RecordIsSafeToTouch(std::uintptr_t record) {
+  if (g.shutdown.load(std::memory_order_acquire) ||
+      g.missionDone.load(std::memory_order_acquire)) {
+    return false;
+  }
+  std::uint8_t state = 0xFF;
+  if (!SafeRead(record + kRecState, state) || state > 2) return false;
+  return FindTargetRecord() == record;
+}
+
 bool PreloadAllKeys(std::uintptr_t record) {
   const std::uint32_t count = g.activeCount.load(std::memory_order_acquire);
-  if (count == 0 || count > kMaxBossKeys) return false;
+  if (count == 0 || count > kMaxBossKeys || !RecordIsSafeToTouch(record)) {
+    return false;
+  }
 
   Sleep(200);
   auto loadKey = [&](std::uint32_t key) {
-    if (key == 0 || !WriteRecordKey(record, key) ||
+    if (key == 0 || !RecordIsSafeToTouch(record)) return false;
+    if (!WriteRecordKey(record, key) ||
         !SafeWrite<std::uint8_t>(record + kRecLoaded, 0)) {
       Log("preload failed: cannot write key 0x%X to record 0x%llX", key,
           static_cast<unsigned long long>(record));
       return false;
     }
     for (int attempt = 0; attempt < 800; ++attempt) {
+      if (g.shutdown.load(std::memory_order_acquire)) return false;
       Sleep(5);
       std::uint8_t flag = 0, st = 0;
       if (!SafeRead(record + kRecLoaded, flag) ||
@@ -199,11 +215,23 @@ bool PreloadAllKeys(std::uintptr_t record) {
         return false;
       }
       if (st != 0) {
+        // st > 2 means torn-down/reused memory (e.g. 191 observed after mission
+        // clear); never write to the record again in this case.
+        if (st > 2) g.preloadAborted.store(true, std::memory_order_release);
         Log("preload aborted: key 0x%X record state %u", key,
             static_cast<unsigned>(st));
         return false;
       }
-      if (flag == 1) return true;
+      if (flag == 1) {
+        if (RecordIsSafeToTouch(record)) return true;
+        g.preloadAborted.store(true, std::memory_order_release);
+        return false;
+      }
+      if ((attempt % 20) == 19 && !RecordIsSafeToTouch(record)) {
+        g.preloadAborted.store(true, std::memory_order_release);
+        Log("preload cancelled: record no longer a valid target");
+        return false;
+      }
     }
     Log("preload timed out for key 0x%X", key);
     return false;
@@ -211,7 +239,8 @@ bool PreloadAllKeys(std::uintptr_t record) {
 
   for (std::uint32_t i = 0; i < count; ++i) {
     std::uint8_t state = 0;
-    if (!SafeRead(record + kRecState, state) || state != 0) {
+    if (!SafeRead(record + kRecState, state) || state != 0 ||
+        !RecordIsSafeToTouch(record)) {
       Log("preload aborted: record state became %u", static_cast<unsigned>(state));
       return false;
     }
@@ -241,11 +270,9 @@ bool PrepareRecordForNextBoss(int nextPhase) {
     return false;
   }
 
+  // Reset state/flag bytes only. Never zero record pointer fields such as
+  // +0x18 (native param-row pointer dereferenced by concurrent game code).
   bool ok = true;
-  ok = SafeWrite<std::uint64_t>(record + kRecEntity, 0) && ok;
-  ok = SafeWrite<std::uint64_t>(record + kRecExtra08, 0) && ok;
-  ok = SafeWrite<std::uint64_t>(record + kRecExtra10, 0) && ok;
-  ok = SafeWrite<std::uint64_t>(record + kRecExtra18, 0) && ok;
   ok = SafeWrite<std::uint8_t>(record + kRecState, 0) && ok;
   ok = SafeWrite<std::uint8_t>(record + kRecActiveFlags + 0, 0) && ok;
   ok = SafeWrite<std::uint8_t>(record + kRecActiveFlags + 1, 0) && ok;
@@ -294,6 +321,7 @@ void ActivatePreparedRecord(const char* source) {
 
 void TickTransition(std::uintptr_t record, std::uint8_t state, std::uint32_t key,
                     std::uintptr_t entity) {
+  if (g.missionDone.load(std::memory_order_acquire)) return;
   const std::int64_t nowMs = NowSteadyMs();
   const std::int64_t deadline = g.delayDeadlineMs.load(std::memory_order_acquire);
   if (deadline <= 0) return;
@@ -384,6 +412,7 @@ void StartImmediateNextBoss(int nextPhase) {
 
 void EnsureLevelBossBuffApplied() {
   if (!g.ensureLevelBossBuff.load(std::memory_order_acquire) ||
+      g.missionDone.load(std::memory_order_acquire) ||
       g.phase.load(std::memory_order_acquire) <= 0 ||
       !g.preloaded.load(std::memory_order_acquire)) {
     return;
@@ -437,6 +466,15 @@ void RecordWorker() {
     std::uintptr_t lastRecord = 0, lastEntity = 0;
     std::uint8_t lastState = 0xFF, lastLoaded = 0xFF;
     std::uint32_t lastKey = 0;
+    int preloadFails = 0;
+
+    auto resetTracking = [&]() {
+      ResetSequenceState();
+      lastState = lastLoaded = 0xFF;
+      lastKey = 0;
+      lastEntity = 0;
+      preloadFails = 0;
+    };
 
     while (!g.shutdown.load(std::memory_order_acquire)) {
       if (!g.enabled.load(std::memory_order_acquire) ||
@@ -451,11 +489,8 @@ void RecordWorker() {
           Log("Shura boss record not present; waiting for level load");
         }
         g.record.store(0, std::memory_order_release);
-        ResetSequenceState();
+        resetTracking();
         lastRecord = 0;
-        lastState = lastLoaded = 0xFF;
-        lastKey = 0;
-        lastEntity = 0;
         Sleep(50);
         continue;
       }
@@ -469,10 +504,7 @@ void RecordWorker() {
             static_cast<unsigned long long>(record), recordId, missionId,
             recordKey);
         g.record.store(record, std::memory_order_release);
-        ResetSequenceState();
-        lastState = lastLoaded = 0xFF;
-        lastKey = 0;
-        lastEntity = 0;
+        resetTracking();
       }
       lastRecord = record;
 
@@ -480,13 +512,27 @@ void RecordWorker() {
       std::uint32_t key = 0;
       std::uintptr_t entity = 0;
       if (!SafeRead(record + kRecState, state) ||
-          !SafeRead(record + kRecKey, key) || !SafeRead(record, entity) ||
+          !SafeRead(record + kRecKey, key) ||
+          !SafeRead(record + kRecEntity, entity) ||
           !SafeRead(record + kRecLoaded, loaded)) {
         Sleep(50);
         continue;
       }
 
-      if (g.preloaded.load(std::memory_order_acquire)) {
+      // State byte is 0/1/2 on a live record; garbage like 191 means the slot is
+      // being freed/reused. Drop our reference immediately and never write to it.
+      if (state > 2) {
+        Log("record state=%u invalid (slot reused); releasing record reference",
+            static_cast<unsigned>(state));
+        g.record.store(0, std::memory_order_release);
+        resetTracking();
+        lastRecord = 0;
+        Sleep(100);
+        continue;
+      }
+
+      const bool missionDone = g.missionDone.load(std::memory_order_acquire);
+      if (!missionDone && g.preloaded.load(std::memory_order_acquire)) {
         const std::uint32_t activeCount =
             g.activeCount.load(std::memory_order_acquire);
         const std::uint32_t phase =
@@ -499,7 +545,15 @@ void RecordWorker() {
           Log("boss room reset (state=0 key=0x%X, expected 0x%X at phase %u); "
               "rolling a fresh room",
               key, expected, phase);
-          ResetSequenceState();
+          g.preloaded.store(false, std::memory_order_release);
+          g.phase.store(0, std::memory_order_release);
+          g.transitioning.store(false, std::memory_order_release);
+          g.delayDeadlineMs.store(0, std::memory_order_release);
+          g.pendingLootClear.store(false, std::memory_order_release);
+          g.buffAppliedEntity.store(0, std::memory_order_release);
+          g.preloadAborted.store(false, std::memory_order_release);
+          g.roomMode.store(0, std::memory_order_release);
+          preloadFails = 0;
           lastState = lastLoaded = 0xFF;
           lastKey = 0;
           lastEntity = 0;
@@ -525,23 +579,27 @@ void RecordWorker() {
         lastLoaded = loaded;
       }
 
-      if (!g.preloaded.load(std::memory_order_acquire) &&
+      // Room eligibility: Shura floor master (mode 3), plus area bosses (mode 2)
+      // only when FloorMasterOnly=0. Never open fields (mode 1) or non-Shura (-1).
+      if (!missionDone && !g.preloaded.load(std::memory_order_acquire) &&
           !g.preloadAborted.load(std::memory_order_acquire) &&
           g.roomMode.load(std::memory_order_acquire) == 0 && state == 0) {
         std::uint8_t shuraLevel = 0;
         const int shuraMode = GetShuraRoomMode(&shuraLevel);
-        if (g.floorMasterOnly.load(std::memory_order_acquire) && shuraMode != 3) {
-          g.roomMode.store(2, std::memory_order_release);
-          Log("floor-master filter: shura level %u mode %d (3=floor master, "
-              "2=area boss); leaving key 0x%X vanilla",
-              static_cast<unsigned>(shuraLevel), shuraMode, key);
-        } else {
+        const bool floorOnly = g.floorMasterOnly.load(std::memory_order_acquire);
+        const bool eligible = (shuraMode == 3 || (!floorOnly && shuraMode == 2));
+        if (eligible) {
           g.roomMode.store(1, std::memory_order_release);
           Log("room filter accepted: shura level %u mode %d key 0x%X",
               static_cast<unsigned>(shuraLevel), shuraMode, key);
+        } else {
+          g.roomMode.store(2, std::memory_order_release);
+          Log("room filter skipped: shura level %u mode %d (3=floor master, "
+              "2=area boss, 1=open field); leaving key 0x%X vanilla",
+              static_cast<unsigned>(shuraLevel), shuraMode, key);
         }
       }
-      if (!g.preloaded.load(std::memory_order_acquire) &&
+      if (!missionDone && !g.preloaded.load(std::memory_order_acquire) &&
           !g.preloadAborted.load(std::memory_order_acquire) &&
           g.roomMode.load(std::memory_order_acquire) == 1) {
         if (state == 0) {
@@ -550,6 +608,7 @@ void RecordWorker() {
             if (FindTargetRecord() != record) {
               Log("preload finished but record moved; will retry");
             } else {
+              preloadFails = 0;
               g.phase.store(0, std::memory_order_release);
               g.preloaded.store(true, std::memory_order_release);
               Log("preload complete: record 0x%llX armed for the first boss",
@@ -557,11 +616,18 @@ void RecordWorker() {
             }
           } else {
             std::uint8_t st = 0;
-            if (SafeRead(record + kRecState, st) && st != 0) {
+            SafeRead(record + kRecState, st);
+            ++preloadFails;
+            if (st != 0 || preloadFails >= 3 ||
+                g.preloadAborted.load(std::memory_order_acquire)) {
               g.preloadAborted.store(true, std::memory_order_release);
-              Log("preload stopped: boss already active before preload finished");
+              Log("preload stopped for this room (state=%u fails=%d); will not "
+                  "re-arm until room reloads",
+                  static_cast<unsigned>(st), preloadFails);
+            } else {
+              Log("preload retry %d/3 after backoff", preloadFails);
+              Sleep(1000);
             }
-            Sleep(200);
           }
         } else {
           g.preloadAborted.store(true, std::memory_order_release);
@@ -570,7 +636,7 @@ void RecordWorker() {
         }
       }
 
-      if (g.transitioning.load(std::memory_order_acquire)) {
+      if (!missionDone && g.transitioning.load(std::memory_order_acquire)) {
         TickTransition(record, state, key, entity);
       }
       Sleep(50);

@@ -85,7 +85,12 @@ bool HookApplyDamage(void* status, int damage, std::uint8_t flagR8,
   const int nextPhase = g.phase.load(std::memory_order_acquire) + 1;
   const std::uint32_t count = g.activeCount.load(std::memory_order_acquire);
   if (static_cast<std::uint32_t>(nextPhase) >= count) {
-    if (!g.finalLogged.exchange(true, std::memory_order_acq_rel)) {
+    // Final boss: hand over to vanilla completion and seal the room so the
+    // worker never re-arms/reloads the record during mission teardown.
+    g.missionDone.store(true, std::memory_order_release);
+    g.transitioning.store(false, std::memory_order_release);
+    g.delayDeadlineMs.store(0, std::memory_order_release);
+    if (g.phase.exchange(count, std::memory_order_acq_rel) < count) {
       Log("final boss defeated by damage %d: leaving vanilla completion", damage);
     }
     return result;

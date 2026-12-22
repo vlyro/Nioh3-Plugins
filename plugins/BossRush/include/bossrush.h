@@ -27,9 +27,6 @@ inline constexpr std::uint32_t kFloorMasterRecordId = 0xDC0;
 
 // Spawn-record layout (Nioh 3 v3.0.2.0).
 inline constexpr std::uintptr_t kRecEntity = 0x00;
-inline constexpr std::uintptr_t kRecExtra08 = 0x08;
-inline constexpr std::uintptr_t kRecExtra10 = 0x10;
-inline constexpr std::uintptr_t kRecExtra18 = 0x18;
 inline constexpr std::uintptr_t kRecKey = 0x28;
 inline constexpr std::uintptr_t kRecPackedKey = 0x30;
 inline constexpr std::uintptr_t kRecState = 0x52;
@@ -104,7 +101,7 @@ struct State {
   std::atomic_bool preloaded{false};
   std::atomic_int phase{0};
   std::atomic_bool transitioning{false};
-  std::atomic_bool finalLogged{false};
+  std::atomic_bool missionDone{false};
   std::atomic_bool preloadAborted{false};
 
   std::string logPath;
@@ -132,7 +129,6 @@ inline void Log(const char* fmt, ...) {
       file << stamp << msg << '\n';
     }
   }
-  _MESSAGE("%s: %s", kPluginName, msg);
 }
 
 inline bool IsRangeReadable(std::uintptr_t address, std::size_t size) {

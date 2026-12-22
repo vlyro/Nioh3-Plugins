@@ -45,7 +45,7 @@ BossRush 对**代码地址**有双层保护，对**结构体字段偏移**没有
 配置与日志路径（`<游戏>/plugins/`）：
 - `BossRush.dll`：插件本体。
 - `BossRush.ini`：`Enabled`、`FloorMasterOnly`、`RandomPerRoom`、`NextBossDelayMinSec`/`MaxSec`、`ClearLootOnNextBoss`、`EnsureLevelBossBuff`、`SpawnRecordId`（默认 0 = 自动找）、`BossKeys`。
-- `BossRush.log`：运行日志（排障第一入口，关键日志关键字见下文）。
+- `BossRush.log`：唯一运行日志（排障第一入口）。`Log()` 只写这一个文件，**不要再往 `Log()` 里加 `_MESSAGE(...)`**：`common_lib` 的 `_MESSAGE` 会经 spdlog 另写到 `<游戏>/logs/BossRush.log`，造成日志双份。另外 `NIOH3PluginLoader`（`dinput8`）自带 `SetUnhandledExceptionFilter`，游戏崩掉但 Windows 事件查看器没记录时，去看 `<游戏>/logs/NIOH3PluginLoader.log` 末尾的 `Unhandled exception captured` 块（有精确 ExceptionAddress RVA、寄存器和调用栈 RVA，极好用）。
 
 ## 3. v3.0.2.0 代码地址与兜底 RVA 清单
 
@@ -79,9 +79,10 @@ BossRush 对**代码地址**有双层保护，对**结构体字段偏移**没有
 
 | 偏移 | 类型 | 含义 / 插件用法 | 位置 |
 |---|---|---|---|
-| `+0x00` | `ptr` | 当前 Boss 实体指针 `entity`；切 Boss 前清零 | `records.cpp` / `hooks.cpp` |
+| `+0x00` | `ptr` | 当前 Boss 实体指针 `entity`；插件只读（原版死亡回收自己清零），**切 Boss 前不要清零** | `records.cpp` / `hooks.cpp` |
 | `+0x04` | `u32` | 实体上的对应字段是记录 ID（Boss 实体 `[entity+4] = 0xDC0`）；不是 `record+4` 记录 ID | 分析用 |
-| `+0x08, +0x10, +0x18` | `qword` | 切下一只前重置清零的 3 个附加指针槽（`+0x18` 在原生逻辑里也作记录参数指针用） | `PrepareRecordForNextBoss` |
+| `+0x08, +0x10` | `qword` | 内部指针字段，插件**不写** | 原生内部字段 |
+| `+0x18` | `qword` | **参数行指针**（原生 `0x6F5D20`、`0x1E35A0C` 会 `mov rax,[rec+0x18]` 直接解引用；为 0 时退化去读 `record+0x98`）。**绝不清零、绝不动写它！** | 原生内部指针 |
 | `+0x20` | `u32` | 记录 ID（应与表里的 `id` 一致，楼层之主为 `0xDC0`） | `FindTargetRecord` |
 | `+0x24` | `u32` | missionId（修罗战场为 `0x7B58`；插件要求非 0） | `FindTargetRecord` |
 | `+0x28` | `u32` | **Boss 的 group-3 key**（如 `0xB68FA`） | `WriteRecordKey` |
@@ -167,9 +168,31 @@ count   = *(wrapper + 8)           // u64 元素数（插件要求 1..4096）
 | 预载超时 `preload timed out` 或刷出来还是原版 Boss | key/packedKey（`+0x28/+0x30`）或 loaded 字节 `+0x118` 偏移变了，或 packed 前缀不再是 `0x300000000` | 找记录结构里原 key 所在位置（用 `BossKeys` 里已知 key 搜 `record` 周边 0x200 字节），同步改 `WriteRecordKey` 和 `kRecLoaded` |
 | 打死 Boss 完全不进入下一只（原版又刷别的或卡死） | `applyDamage` 原型或 `status` 指针层级变了（`comp+0x3A0` / `comp+0x38`），或 `kStatusHp`/`kStatusDeadFlag` 偏移变了 | 用 CE 内存查看（只读，不设断点）确认 Boss 实体 `+0x3A0` 指向的对象、`+0x38` 子对象、HP 所在位置；确认 `applyDamage` hook 有没有被触发（临时看 `record state` 日志或打一条计数日志） |
 | 第 1 只死后立刻弹“任务完成”，第 2 只无法打 | `recordDieOrDying` AOB 失效/RVA 变了，或脚本协程改成直接调 entity 死亡查询而不走 `RecordIsDieOrDying` | 先核对 `recordDieOrDying` hook 是否安装成功；反汇编脚本 handler `Character::IsDieOrDying`（v3.0.2.0 RVA `0x738470`）确认它调的是哪个查询函数，必要时 hook 那个更底层的死亡查询函数（注意只对本记录/本 Boss 且只在延迟窗口内返回 false） |
-| 第 2/3 只刷出后很快报错或卡死、不进入下一状态 | `PrepareRecordForNextBoss` 里清零的休眠字段（`+0x112/+0x113/+0x11A/+0x11B/+0x12B/+0x12E/+0x17C`）在新版偏移变了，残留旧状态导致 `activateRecord` 不重建 | 对比一次原版 Boss 死亡回收后 `record` 的 0x180 字节内容与插件重置后的差异，补齐/修正重置偏移；日志看 `activation returned (delayed)` 的 `state/loaded/entity` |
+| 第 2/3 只刷出后很快报错或卡死、不进入下一状态 | `PrepareRecordForNextBoss` 写的休眠标志字节（`+0x112/+0x113/+0x11A/+0x11B/+0x12B/+0x12E/+0x17C`）在新版偏移变了，残留旧状态导致 `activateRecord` 不重建 | 对比一次原版 Boss 死亡回收后 `record` 的 0x180 字节内容与插件重置后的差异，只调整这些**字节**标志位偏移（绝不清指针槽！）；日志看 `activation returned (delayed)` 的 `state/loaded/entity` |
 | 第 2/3 只没有仁王一難图标（日志有 `level boss trait ensure`） | `record+0x122` 或 `comp+0x37B2/0x37B4` 偏移变了；或 `0xB` 位含义变了 | 看日志里 `bits` 读数是否合理（正常应是 `0x8xxx` 或 `0x4xxx` 附近，而不是离谱的大数）；找新的清启用字节的函数（v3.0.2.0 的 `0x1B5A29C` 与 `0x6F831E` 等写 `+0x37B2` 的位置，按特征搜 `C6 8? B2 37 00 00 00` 类机器码）重新确认三个字段偏移 |
 | 下一只出来后掉落没清 / `loot_clear` 报 `disabled` / `not uniquely identified` | 4 个 pattern 或 RVA 失效，或 `RcxGlobalsBeforeCall` 找不到 `mov rcx,[rip]`（比如改成用别的寄存器装 manager 槽位） | 用脚本重定位 `kill`（唯一匹配最好找）；若 `remove calls on mgr=0`，反汇编 `kill` 的调用点看加载全局槽位用了哪个寄存器，修改 `RcxGlobalsBeforeCall` 匹配（如 `48 8B 1D` = `mov rbx` 对应使用寄存器校验）；若清理范围不对查 `p - 0xE0` 与 `(ty & 0xFFFFFFF0) == 0x10` |
+
+### 5.6 任务完成后偶发崩溃复盘与代码铁律（勿回退）
+
+v3.0.2.0 曾出现“最后一只打完弹出任务完成后偶尔崩溃”。通过 `NIOH3PluginLoader.log` 的 `Unhandled exception captured` 报告与 `BossRush.log` 时间戳交叉比对，实锤了三处根因（当时的旧代码）：
+
+1. **任务完成后重新预载正在销毁的记录（最主要原因）**
+   - 旧逻辑把“记录 `state==0` 且 key 变回非当前预期值”一律当成“玩家死亡/退出 Boss 门，房间重置”。但**任务完成后原版也会把记录 key 还原成初始 key**，于是插件在结算/卸载阶段调 `PreloadAllKeys` 重写 key、清 `+0x118` 并触发异步加载器加载正在回收的记录。
+   - 实证 A：`22:11:55` 最后一只死 → `22:12:07.659` `boss room reset` 开始写 key 预载 → **68ms 后 `22:12:07.730` 崩溃**（`0xC0000005`，崩点 `Nioh3.exe+0x158F8C`，栈穿过 `spawnById` 邻域 `+0x1E279E1 / +0x1E27BBF / +0x1E38923`）。
+   - 实证 B：`22:37:32` 同样 `boss room reset` → `22:37:43` 预载完第 1 个 key 开始写第 2 个 key（`0x431DA`）→ `22:37:45` 崩在 `Nioh3.exe+0x1DF61B5`，`RCX=0x3000000431DA`（刚写入的 packedKey 被当成指针/非法结构用）。
+   - 实证 C：任务完成后另一次预载读到 `record state=191`（`0xBF` 垃圾值），证明 worker 在记录槽位已被释放/复用后还在写它的内存。
+2. **清零记录指针槽导致主线程解引用空指针/野指针**
+   - 旧 `PrepareRecordForNextBoss` 把 `record+0x00/+0x08/+0x10/+0x18` 四个 `u64` 槽清零。`+0x18` 是原生参数行指针（`0x6F5D20` 与 `0x1E35A0C` 直接读），被清零后原生逻辑退化去读 `record+0x98`，把它当成参数结构指针解引用 `[rax+0xD]`——实测 `17:05` 崩在 `Nioh3.exe+0x6F5D4E`（`mov al, [rax+0xd]`），`RAX=0xB605B`（一个 Boss key 数值，根本不是指针）。
+3. **`FloorMasterOnly=0` 时房间准入没有下限**
+   - 旧代码 `FloorMasterOnly=0` 时连 `mode==1`（开放场地）甚至非修罗任务记录（日志实例 `mission 0xAC5B`）都会接受预载，连续 4 秒超时、反复重写 key/`+0x118`，把非 Boss 生命周期记录改乱；并与同进程的 `RandomBoss.dll` 改写地图实例冲突。
+
+现行代码对应的**不可回退铁律**（改代码或适配新版本时务必保留）：
+- **封房标志 `g.missionDone`**：最后一只 Boss 死亡（`HookApplyDamage` 里 `nextPhase >= count`）时立刻 `missionDone=true` 并清 `transitioning`/`delayDeadlineMs`（同时 `phase` 置为 `count`）。在 `record == 0`（记录离开管理器）或记录指针换成新地址之前，`RecordWorker`、`TickTransition`、`PreloadAllKeys`、`EnsureLevelBossBuffApplied` 全部跳过对该记录的写操作。绝不能再用“key 还原”在 `missionDone=true` 后重开预载。
+- **只写状态字节、不碰指针槽**：`PrepareRecordForNextBoss` 只写 `kRecState` 与 `+0x112/+0x113/+0x11A/+0x11B/+0x12B/+0x12E/+0x17C/+0x122` 这些 `u8` 字段，再 `WriteRecordKey`；不写 `+0x00/+0x08/+0x10/+0x18`。`RecordIsSafeToTouch` 在每次写 key 和轮询里检查 `state <= 2`、`!missionDone`、`!shutdown` 和 `FindTargetRecord() == record`；读到 `state > 2` 立即 `g.record=0` 放弃引用。预载连续失败最多 3 次就 `preloadAborted` 熔断到换房。
+- **房间准入下限**：`mode` 只接受 `3`（楼层之主，固定 `0xDC0`）或 `FloorMasterOnly=0` 时的 `2`（阵将房，且 `record->missionId == 0x7B58`、key 在池内、优先 `id` 在 `0xDB6..0xDBF`）；`mode==1`（开放场地）与 `-1` 一律 `roomMode=2` 不碰。已删掉旧的 `fallbackCount==1` 非池内记录兜底。
+- **单一日志文件**：`Log()` 只写 `plugins/BossRush.log`，不调用 `_MESSAGE`（避免 `<游戏>/logs/BossRush.log` 第二份日志）。
+
+
 
 ## 6. 游戏更新后标准修复流程
 

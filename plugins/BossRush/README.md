@@ -32,7 +32,8 @@ BossKeys=...
 ```
 
 - 是否楼层之主房由游戏 `ShuraIkusaba` 状态里的 mode 决定：`3 = 楼层之主`，`2 = 阵将`，`1 = 开放场地`。
-- `FloorMasterOnly=1` 时只有 mode==3 的房间随机；mode==2 的阵将房不碰记录，原版 Boss 正常出场。
+- `FloorMasterOnly=1` 时只有 mode==3 的楼层之主房随机；mode==2 的阵将房不碰记录，原版 Boss 正常出场。即使设为 `0`（放开阵将房），也只碰修罗战场任务（`missionId=0x7B58`）的 mode 2/3 记录，**绝不碰 mode 1 开放场地和非修罗任务记录**。
+- 日志只写一份：`plugins\BossRush.log`（不调用 `common_lib` 的 `_MESSAGE`，因此不会再额外生成 `<游戏>/logs/BossRush.log`）。
 - 每进一个楼层之主房重新抽 3 只，同房间内不重复；房间被重置（死亡/退出 Boss 门）后会重新抽。
 - 旧的固定顺序模式仍保留：`RandomPerRoom=0` 时按 `BossKeys` 顺序依次出场。
 - 进入 Boss 房后请等约 1 秒，让插件完成预载再开门。日志：`plugins\BossRush.log`。
@@ -73,7 +74,8 @@ key<TAB>英文名<TAB>中文名<TAB>日文名<TAB>来源
 3. 出生记录管理器 → 排序表 → 自动找 Boss 记录：
    - 楼层之主房（mode 3）由游戏 `ShuraIkusaba::CreateBoss` 固定激活记录 `0xDC0`；`0xDBA`/`0xDB9` 这类是阵将房（mode 2）记录；
    - 自动模式在 `shura mode == 3` 时优先锁定记录 `0xDC0`，其余情况按 `+0x20 == 表 id`、`+0x24`（任务 id，修罗战场为 `0x7B58`）非 0、`+0x28` key 在 `BossKeys` 池里定位；
-   - 进入房间、记录 `state==0` 时先读 Shura 实例 mode：`FloorMasterOnly=1` 且 mode!=3 → 标记阵将房，不预载、不替换，原版 Boss 正常生成。
+   - 进入房间、记录 `state==0` 时先读 Shura 实例 mode：仅当 `mode==3`（或 `FloorMasterOnly=0` 时的 `mode==2`）且记录属于修罗任务（`missionId=0x7B58`）才标记为可替换；`mode==1`（开放场地）或其他值一律保持原版。
+   - **任务完成封房保护（`missionDone`）**：最后一只 Boss 死亡触发连战结束（交还原版通关）时立即置 `missionDone=true`，在记录从管理器移除或换到新记录指针之前，插件不再对该记录做任何预载、重置或激活（也不再做仁王一難标志写入），防止原版结算期还原记录 key 时误触发“房间重置”重载正在销毁的记录。同时所有记录状态字节读取若出现 `>2`（非法垃圾值，如回收复用时的 191）会立即放弃该记录引用；`PrepareRecordForNextBoss` 只写状态/标志字节，绝不清零 `record+0x00/+0x08/+0x10/+0x18` 指针字段；预载每步校验记录仍有效，连续失败最多 3 次即熔断到换房。
 4. 楼层之主房载入时从 `BossKeys` 池洗牌抽 N 只（默认 3），只预载这 N 只：写 key/打包 key、清零 `记录+0x118`，由游戏自身的逐记录加载器载入组-3 + 组-4 资源，最后把记录设回第一只。
 5. 扣血函数 inline hook：当前记录实体（`entity+0x3A0` 组件 `+0x38`）受到致命伤害时，按 `NextBossDelayMinSec`~`NextBossDelayMaxSec` 决定延迟：
    - 延迟为 0：立即把记录切到下一只并调用游戏自己的记录激活函数生成。
@@ -106,7 +108,6 @@ python plugins\BossRush\tools\update_bosskeys.py
 
 ## 说明
 
-- 出生记录布局/实体布局是本版本的固定结构偏移；代码地址由特征码解析，且要求 `.text` 中唯一。
-- `IsLevelBossMode` 特征码匹配失败时插件会拒绝安装钩子并在日志里说明；游戏更新后可能需要更新特征码。
-- 自动模式按记录字段定位，不依赖固定 id；需要固定某一层时仍可用 `SpawnRecordId` 覆盖。
+- 出生记录布局/实体布局是本版本的固定结构偏移；代码地址优先用 `.text` 唯一 AOB 解析，AOB 未命中时用 RVA + 原地特征码校验兜底，多重命中则拒绝安装对应钩子并写日志（详见 `analysis/game-update-maintenance.md`）。
+- 自动模式：楼层之主房（mode 3）锁定记录 `0xDC0`；放开阵将房时也只匹配修罗任务（`missionId=0x7B58`）且 key 在 `BossKeys` 池里的记录；需要固定某一层时仍可用 `SpawnRecordId` 覆盖。
 - 早期直接延迟生成会让游戏在等待期间由脚本判定 Boss 死亡并触发通关；现在通过延迟期间对当前目标记录拦截 `RecordIsDieOrDying`（外加 `SetMissionClear` 兜底）解决这个问题，`NextBossDelayMinSec=0` 且 `NextBossDelayMaxSec=0` 可恢复旧的立即刷新行为。

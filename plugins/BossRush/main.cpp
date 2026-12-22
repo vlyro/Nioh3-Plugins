@@ -128,10 +128,10 @@ extern "C" __declspec(dllexport) bool nioh3_plugin_initialize(
     Log("worker threads started");
     return true;
   } catch (const std::exception& e) {
-    _MESSAGE("%s: initialization exception: %s", bossrush::kPluginName, e.what());
+    bossrush::Log("initialization exception: %s", e.what());
     return true;
   } catch (...) {
-    _MESSAGE("%s: initialization unknown exception", bossrush::kPluginName);
+    bossrush::Log("initialization unknown exception");
     return true;
   }
 }

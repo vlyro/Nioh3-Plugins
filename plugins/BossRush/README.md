@@ -52,11 +52,13 @@ key<TAB>英文名<TAB>中文名<TAB>日文名<TAB>来源
 
 ## 代码结构
 
-- `bossrush.h`：共享常量、`State`（全局状态）与内联安全内存读写、随机数、延迟判定工具。
-- `resolver.cpp`：AOB + RVA 兜底统一解析器。
-- `records.cpp`：出生记录查找、预载、延迟切下一只、仁王一難标志保持与工作线程。
-- `hooks.cpp`：扣血、`RecordIsDieOrDying`、`SetMissionClear` 三个 inline hook 与安装线程。
-- `loot_clear.cpp`：下一只刷出时清理地上未捡装备。
+头文件在 `include/`，实现文件在 `src/`，入口 `main.cpp` 留在根目录：
+
+- `include/bossrush.h`：共享常量、`State`（全局状态）与内联安全内存读写、随机数、延迟判定工具。
+- `src/resolver.cpp`：AOB + RVA 兜底统一解析器。
+- `src/records.cpp`：出生记录查找、预载、延迟切下一只、仁王一難标志保持与工作线程。
+- `src/hooks.cpp`：扣血、`RecordIsDieOrDying`、`SetMissionClear` 三个 inline hook 与安装线程。
+- `src/loot_clear.cpp`：下一只刷出时清理地上未捡装备。
 - `main.cpp`：插件入口与 `BossRush.ini` 配置读取。
 
 ## 实际机制

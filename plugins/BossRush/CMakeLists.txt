@@ -5,13 +5,14 @@ configure_plugin_project(${PROJECT_NAME})
 
 target_sources(${PROJECT_NAME} PRIVATE
     main.cpp
-    hooks.cpp
-    records.cpp
-    resolver.cpp
-    loot_clear.cpp
+    src/hooks.cpp
+    src/records.cpp
+    src/resolver.cpp
+    src/loot_clear.cpp
 )
 
 target_include_directories(${PROJECT_NAME} PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/common/include
     ${CMAKE_SOURCE_DIR}/common/include/common
 )

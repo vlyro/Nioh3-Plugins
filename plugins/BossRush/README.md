@@ -50,13 +50,21 @@ key<TAB>英文名<TAB>中文名<TAB>日文名<TAB>来源
 - 之前 184 个 key 的池子来自“任务敌人表带 boss flag（+0x9C bit 0x04）”，会把小海坊主 `0x1B70C`、朱盆 `0x53347` 等小怪算进来，现已剔除。
 - `0x358F8 = Yamahime = 山姬`。
 
+## 代码结构
+
+- `bossrush.h`：共享常量、`State`（全局状态）与内联安全内存读写、随机数、延迟判定工具。
+- `resolver.cpp`：AOB + RVA 兜底统一解析器。
+- `records.cpp`：出生记录查找、预载、延迟切下一只、仁王一難标志保持与工作线程。
+- `hooks.cpp`：扣血、`RecordIsDieOrDying`、`SetMissionClear` 三个 inline hook 与安装线程。
+- `loot_clear.cpp`：下一只刷出时清理地上未捡装备。
+- `main.cpp`：插件入口与 `BossRush.ini` 配置读取。
+
 ## 实际机制
 
-1. 插件通过 AOB 特征码定位：
-   - `spawnById`：从 RIP 相对位移推导出生记录管理器全局地址；
-   - `Mission::ShuraIkusaba::IsLevelBossMode`（RVA `0x26630D4`）：从函数内的 RIP 相对位移取 Shura 状态全局地址，用于判断当前房间是阵将还是楼层之主；
-   - 记录激活函数（RVA `0x7388BC`）；
-   - 扣血函数（RVA `0xA97408`）。
+1. 代码地址解析规则（`resolver.cpp` / `loot_clear.cpp`）：**AOB 特征码优先（唯一命中才用，多重命中拒绝）→ AOB 未命中时用已知 RVA 兜底，并在 `exeBase + RVA` 原地校验同一特征码（通配 RIP/E8 位移字节）→ 失配则不使用并打实际入口字节日志**。掉落清理用的 `get/bind/next` 在特征码多重命中时沿用第一个命中的原有行为。当前 v3.0.2.0 兜底 RVA：`applyDamage=0xA97408`、`activateRecord=0x7388BC`、`spawnById=0x1E26BB0`、`isLevelBossMode=0x26630D4`、`setMissionClear=0x1E365D0`、`recordDieOrDying=0x738608`；掉落清理 `kill=0x138F1D0`、`get=0x72C4F4`、`bind=0x898EE8`、`next=0x551AC8`。
+   - `spawnById`：从函数内的 RIP 相对位移推导出生记录管理器全局地址；
+   - `Mission::ShuraIkusaba::IsLevelBossMode`：从函数内的 RIP 相对位移取 Shura 状态全局地址，用于判断当前房间是阵将还是楼层之主；
+   - 记录激活函数（`activateRecord`）与扣血函数（`applyDamage`）等地址同样经上述规则解析。
 2. Shura 房间状态（游戏原版 `IsLevelBossMode` 的读法）：
    - `record manager = *(spawnById_global)` → `table = *record_manager`；`table+0x3026 != 0` 表示当前处于修罗战场任务；
    - `Shura 全局 -> +0x8 -> Shura 实例`；实例 `+0x4C` 是楼层（1..100），`+0x4D` 是 mode：`1=开放场地，2=阵将，3=楼层之主`。

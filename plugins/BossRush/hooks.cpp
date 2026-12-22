@@ -1,0 +1,303 @@
+#include "hooks.h"
+
+#include "bossrush.h"
+#include "loot_clear.h"
+#include "records.h"
+#include "resolver.h"
+
+#include <cstring>
+#include <intrin.h>
+#include <safetyhook.hpp>
+
+namespace bossrush {
+namespace {
+
+constexpr const char kApplyDamagePattern[] =
+    "48 89 5C 24 08 57 48 83 EC 20 83 79 10 01 48 8B D9 48 63 FA "
+    "75 04 32 C0 EB 4D 8B 43 20 33 C9 2B C7 89 4B 48 85 C0 7E 05 "
+    "48 63 D0 EB 10 45 84 C0";
+constexpr std::uintptr_t kApplyDamageRva = 0xA97408;
+
+constexpr const char kActivateRecordPattern[] =
+    "40 53 48 83 EC 20 48 8B D9 C6 81 12 01 00 00 01 33 C9 88 8B 13 01 00 00 "
+    "38 4B 52 75 22 48 8B 05 ?? ?? ?? ?? 48 8B 10 38 8A 91 26 00 00 74 10";
+constexpr std::uintptr_t kActivateRecordRva = 0x7388BC;
+
+constexpr const char kSpawnByIdPattern[] =
+    "48 89 5C 24 08 55 56 57 41 56 41 57 48 8D 6C 24 F0 48 81 EC 10 01 00 00 "
+    "8B D9 8B D1 48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 45 33 FF 48 8B F8 48 85 C0";
+constexpr std::uintptr_t kSpawnByIdRva = 0x1E26BB0;
+constexpr std::size_t kSpawnGlobalDispOffset = 31;
+constexpr std::size_t kSpawnGlobalRipOffset = 35;
+
+constexpr const char kLevelBossModePattern[] =
+    "48 81 EC 58 01 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 "
+    "48 89 84 24 40 01 00 00 48 8B D1 48 8D 4C 24 30 E8 ?? ?? ?? ?? "
+    "48 8B 05 ?? ?? ?? ?? 32 D2 48 8B 08 38 91 26 30 00 00 74 13 "
+    "48 8B 05 ?? ?? ?? ?? 48 8B 48 08 80 79 4D 03 75 02 B2 01 88 54 24 20";
+constexpr std::uintptr_t kIsLevelBossModeRva = 0x26630D4;
+constexpr std::size_t kShuraGlobalDispOffset = 0x3D;
+constexpr std::size_t kShuraGlobalRipOffset = 0x41;
+
+constexpr const char kSetMissionClearPattern[] =
+    "48 8B C4 48 89 58 08 48 89 68 10 48 89 70 18 48 89 78 20 "
+    "41 54 41 56 41 57 48 81 EC B0 00 00 00 8B F9 8B D1 "
+    "48 8B 0D ?? ?? ?? ?? 48 8B 09 E8";
+constexpr std::uintptr_t kSetMissionClearRva = 0x1E365D0;
+
+constexpr const char kRecordDieOrDyingPattern[] =
+    "48 8B 01 48 85 C0 75 ?? 8A 81 1B 01 00 00 C3 48 8B C8 E9 ?? ?? ?? ??";
+constexpr std::uintptr_t kRecordDieOrDyingRva = 0x738608;
+
+safetyhook::InlineHook g_applyDamageHook;
+safetyhook::InlineHook g_setMissionClearHook;
+safetyhook::InlineHook g_recordDieOrDyingHook;
+
+bool HookApplyDamage(void* status, int damage, std::uint8_t flagR8,
+                     std::uint8_t flagR9) {
+  FlushPendingLootClear();
+  EnsureLevelBossBuffApplied();
+  const FnApplyDamage original = g.origApplyDamage.load(std::memory_order_acquire);
+  if (original == nullptr) return false;
+
+  bool isOurBoss = false;
+  if (status != nullptr && g.enabled.load(std::memory_order_acquire) &&
+      g.preloaded.load(std::memory_order_acquire)) {
+    std::uintptr_t entity = 0, comp = 0;
+    const std::uintptr_t record = g.record.load(std::memory_order_acquire);
+    if (record != 0 && SafeRead(record, entity) && entity != 0 &&
+        SafeRead(entity + kEntityStatusComp, comp) && comp != 0) {
+      isOurBoss =
+          (reinterpret_cast<std::uintptr_t>(status) ==
+           comp + kStatusSubobjectOffset);
+    }
+  }
+
+  const bool result = original(status, damage, flagR8, flagR9);
+  if (!isOurBoss) return result;
+
+  std::uint32_t dead = 0, hp = 1;
+  const std::uintptr_t stAddr = reinterpret_cast<std::uintptr_t>(status);
+  SafeRead(stAddr + kStatusDeadFlag, dead);
+  SafeRead(stAddr + kStatusHp, hp);
+  if (dead != 1 && hp != 0) return result;
+
+  const int nextPhase = g.phase.load(std::memory_order_acquire) + 1;
+  const std::uint32_t count = g.activeCount.load(std::memory_order_acquire);
+  if (static_cast<std::uint32_t>(nextPhase) >= count) {
+    if (!g.finalLogged.exchange(true, std::memory_order_acq_rel)) {
+      Log("final boss defeated by damage %d: leaving vanilla completion", damage);
+    }
+    return result;
+  }
+
+  bool expected = false;
+  if (!g.transitioning.compare_exchange_strong(expected, true,
+                                                std::memory_order_acq_rel)) {
+    return result;
+  }
+  const std::uint32_t minSec = g.nextDelayMinSec.load(std::memory_order_acquire);
+  std::uint32_t maxSec = g.nextDelayMaxSec.load(std::memory_order_acquire);
+  if (maxSec < minSec) maxSec = minSec;
+  std::uint32_t sec = 0;
+  if (maxSec > 0) {
+    sec = minSec + static_cast<std::uint32_t>(
+                       NextRandom() % (maxSec - minSec + 1));
+  }
+  const std::uint32_t delayMs = sec * 1000u;
+  Log("boss phase %d defeated by damage %d: next phase %d key=0x%X after %u ms",
+      nextPhase - 1, damage, nextPhase,
+      g.activeKeys[nextPhase].load(std::memory_order_acquire), delayMs);
+
+  if (delayMs > 0) {
+    g.pendingPhase.store(nextPhase, std::memory_order_release);
+    g.delayDeadlineMs.store(NowSteadyMs() + delayMs, std::memory_order_release);
+  } else {
+    StartImmediateNextBoss(nextPhase);
+  }
+  return result;
+}
+
+void HookSetMissionClearFlag(std::uint32_t missionId) {
+  const FnSetMissionClear original =
+      g.origSetMissionClear.load(std::memory_order_acquire);
+  if (ShouldHoldBossDeath()) {
+    const std::uintptr_t caller =
+        reinterpret_cast<std::uintptr_t>(_ReturnAddress());
+    const std::uintptr_t exeBase = g.exeBase.load(std::memory_order_acquire);
+    const std::uintptr_t callerRva = caller >= exeBase ? caller - exeBase : caller;
+    Log("suppressed mission clear during wait: SetMissionClear(0x%X) from "
+        "exe+0x%llX",
+        missionId, static_cast<unsigned long long>(callerRva));
+    return;
+  }
+  if (original != nullptr) original(missionId);
+}
+
+bool HookRecordIsDieOrDying(void* record) {
+  FlushPendingLootClear();
+  EnsureLevelBossBuffApplied();
+  const FnRecordDieOrDying original =
+      g.origRecordDieOrDying.load(std::memory_order_acquire);
+  const bool result = original != nullptr ? original(record) : false;
+  if (result && ShouldHoldBossDeath() &&
+      reinterpret_cast<std::uintptr_t>(record) ==
+          g.record.load(std::memory_order_acquire)) {
+    return false;
+  }
+  return result;
+}
+
+bool ReadRipGlobal(std::uintptr_t func, std::size_t dispOffset,
+                   std::size_t ripOffset, std::uintptr_t& out) {
+  std::int32_t disp = 0;
+  if (!SafeRead(func + dispOffset, disp)) return false;
+  out = func + ripOffset + static_cast<std::intptr_t>(disp);
+  return out != 0;
+}
+
+}  // namespace
+
+void InstallerThread() {
+  try {
+    bossrush_loot::Init();
+    int missingLogs = 0;
+
+    while (!g.shutdown.load(std::memory_order_acquire) &&
+           g.enabled.load(std::memory_order_acquire)) {
+      bool ambiguous = false;
+
+      if (g.recordMgrGlobal.load(std::memory_order_acquire) == 0) {
+        const std::uintptr_t spawn = ResolveCodeAddress(
+            "spawnById", kSpawnByIdPattern, kSpawnByIdRva, ambiguous);
+        if (ambiguous) return;
+        if (spawn != 0) {
+          std::uintptr_t global = 0;
+          if (ReadRipGlobal(spawn, kSpawnGlobalDispOffset, kSpawnGlobalRipOffset,
+                            global)) {
+            g.recordMgrGlobal.store(global, std::memory_order_release);
+            Log("resolved spawnById=0x%llX -> record manager global 0x%llX",
+                static_cast<unsigned long long>(spawn),
+                static_cast<unsigned long long>(global));
+          }
+        }
+      }
+
+      if (g.shuraGlobal.load(std::memory_order_acquire) == 0) {
+        const std::uintptr_t modeFn = ResolveCodeAddress(
+            "isLevelBossMode", kLevelBossModePattern, kIsLevelBossModeRva,
+            ambiguous);
+        if (ambiguous) return;
+        if (modeFn != 0) {
+          std::uintptr_t global = 0;
+          if (ReadRipGlobal(modeFn, kShuraGlobalDispOffset, kShuraGlobalRipOffset,
+                            global)) {
+            g.shuraGlobal.store(global, std::memory_order_release);
+            Log("resolved isLevelBossMode=0x%llX -> shura state global 0x%llX",
+                static_cast<unsigned long long>(modeFn),
+                static_cast<unsigned long long>(global));
+          }
+        }
+      }
+
+      if (g.activateRecord.load(std::memory_order_acquire) == nullptr) {
+        const std::uintptr_t fn = ResolveCodeAddress(
+            "activateRecord", kActivateRecordPattern, kActivateRecordRva,
+            ambiguous);
+        if (ambiguous) return;
+        if (fn != 0) {
+          g.activateRecord.store(reinterpret_cast<FnActivateRecord>(fn),
+                                 std::memory_order_release);
+          Log("resolved activateRecord=0x%llX", static_cast<unsigned long long>(fn));
+        }
+      }
+
+      if (!g.applyDamageHooked.load(std::memory_order_acquire)) {
+        const std::uintptr_t fn = ResolveCodeAddress(
+            "applyDamage", kApplyDamagePattern, kApplyDamageRva, ambiguous);
+        if (ambiguous) return;
+        if (fn != 0) {
+          auto hook = safetyhook::create_inline(
+              reinterpret_cast<void*>(fn),
+              reinterpret_cast<void*>(&HookApplyDamage));
+          if (hook) {
+            g.origApplyDamage.store(
+                reinterpret_cast<FnApplyDamage>(hook.trampoline().address()),
+                std::memory_order_release);
+            g_applyDamageHook = std::move(hook);
+            g.applyDamageHooked.store(true, std::memory_order_release);
+            Log("installed applyDamage hook at 0x%llX",
+                static_cast<unsigned long long>(fn));
+          }
+        }
+      }
+
+      if (!g.setMissionClearHooked.load(std::memory_order_acquire)) {
+        const std::uintptr_t fn = ResolveCodeAddress(
+            "setMissionClear", kSetMissionClearPattern, kSetMissionClearRva,
+            ambiguous);
+        if (ambiguous) return;
+        if (fn != 0) {
+          auto hook = safetyhook::create_inline(
+              reinterpret_cast<void*>(fn),
+              reinterpret_cast<void*>(&HookSetMissionClearFlag));
+          if (hook) {
+            g.origSetMissionClear.store(
+                reinterpret_cast<FnSetMissionClear>(hook.trampoline().address()),
+                std::memory_order_release);
+            g_setMissionClearHook = std::move(hook);
+            g.setMissionClearHooked.store(true, std::memory_order_release);
+            Log("installed setMissionClear hook at 0x%llX",
+                static_cast<unsigned long long>(fn));
+          }
+        }
+      }
+
+      if (!g.recordDieOrDyingHooked.load(std::memory_order_acquire)) {
+        const std::uintptr_t fn = ResolveCodeAddress(
+            "recordDieOrDying", kRecordDieOrDyingPattern, kRecordDieOrDyingRva,
+            ambiguous);
+        if (ambiguous) return;
+        if (fn != 0) {
+          auto hook = safetyhook::create_inline(
+              reinterpret_cast<void*>(fn),
+              reinterpret_cast<void*>(&HookRecordIsDieOrDying));
+          if (hook) {
+            g.origRecordDieOrDying.store(
+                reinterpret_cast<FnRecordDieOrDying>(
+                    hook.trampoline().address()),
+                std::memory_order_release);
+            g_recordDieOrDyingHook = std::move(hook);
+            g.recordDieOrDyingHooked.store(true, std::memory_order_release);
+            Log("installed recordDieOrDying hook at 0x%llX",
+                static_cast<unsigned long long>(fn));
+          }
+        }
+      }
+
+      if (g.recordMgrGlobal.load(std::memory_order_acquire) != 0 &&
+          g.shuraGlobal.load(std::memory_order_acquire) != 0 &&
+          g.activateRecord.load(std::memory_order_acquire) != nullptr &&
+          g.applyDamageHooked.load(std::memory_order_acquire) &&
+          g.setMissionClearHooked.load(std::memory_order_acquire) &&
+          g.recordDieOrDyingHooked.load(std::memory_order_acquire)) {
+        Log("all code hooks ready");
+        return;
+      }
+
+      if (++missingLogs % 20 == 0) {
+        Log("still resolving/installing hooks (recordMgr=%d shura=%d activate=%d "
+            "apply=%d clear=%d die=%d)",
+            g.recordMgrGlobal.load() != 0, g.shuraGlobal.load() != 0,
+            g.activateRecord.load() != nullptr,
+            g.applyDamageHooked.load(), g.setMissionClearHooked.load(),
+            g.recordDieOrDyingHooked.load());
+      }
+      Sleep(500);
+    }
+  } catch (...) {
+    Log("InstallerThread terminated by an exception");
+  }
+}
+
+}  // namespace bossrush

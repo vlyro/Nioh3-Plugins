@@ -5,6 +5,9 @@ configure_plugin_project(${PROJECT_NAME})
 
 target_sources(${PROJECT_NAME} PRIVATE
     main.cpp
+    hooks.cpp
+    records.cpp
+    resolver.cpp
     loot_clear.cpp
 )
 

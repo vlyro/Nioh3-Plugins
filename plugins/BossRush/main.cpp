@@ -27,8 +27,19 @@ bool ReadIniBool(const std::string& ini, const char* key, bool fallback) {
   return ReadIniInt(ini, key, fallback ? 1 : 0) != 0;
 }
 
-std::vector<std::uint32_t> ParseKeys(const char* text) {
-  std::vector<std::uint32_t> keys;
+float ReadIniFloat(const std::string& ini, const char* key, float fallback) {
+  char buf[32]{};
+  GetPrivateProfileStringA(kConfigSection, key, std::to_string(fallback).c_str(),
+                           buf, static_cast<DWORD>(sizeof(buf)), ini.c_str());
+  char* end = nullptr;
+  const float v = std::strtof(buf, &end);
+  return (end != buf && v >= 0.0f) ? v : fallback;
+}
+
+// BossKeys entries may be "0xKey" (default weight 10) or "0xKey:weight".
+void ParseKeys(const char* text, std::vector<std::uint32_t>& keys,
+               std::vector<float>& weights) {
+  constexpr float kDefaultWeight = 10.0f;
   const char* p = text;
   while (*p) {
     while (*p == ' ' || *p == '\t' || *p == ',' || *p == ';') ++p;
@@ -39,12 +50,24 @@ std::vector<std::uint32_t> ParseKeys(const char* text) {
       while (*p && *p != ',' && *p != ';') ++p;
       continue;
     }
+    float weight = kDefaultWeight;
+    const char* q = end;
+    while (*q == ' ' || *q == '\t') ++q;
+    if (*q == ':') {
+      char* wEnd = nullptr;
+      const float w = std::strtof(q + 1, &wEnd);
+      p = (wEnd != q + 1) ? wEnd : end;
+      if (wEnd != q + 1 && w >= 0.0f && w <= 1000000.0f) {
+        weight = w;
+      }
+    } else {
+      p = end;
+    }
     if (value != 0 && value <= 0xFFFFFFFFull && keys.size() < kMaxBossPoolKeys) {
       keys.push_back(static_cast<std::uint32_t>(value));
+      weights.push_back(weight);
     }
-    p = end;
   }
-  return keys;
 }
 
 }  // namespace
@@ -92,13 +115,21 @@ extern "C" __declspec(dllexport) bool nioh3_plugin_initialize(
     g.exeBase.store(reinterpret_cast<std::uintptr_t>(GetModuleHandleA(nullptr)),
                     std::memory_order_release);
 
+    float weightDecay = ReadIniFloat(ini, "BossWeightDecay", 0.5f);
+    if (!(weightDecay >= 0.05f && weightDecay <= 1.0f)) weightDecay = 0.5f;
+    g.bossWeightDecay.store(weightDecay, std::memory_order_release);
+
     char keysText[16384]{};
     GetPrivateProfileStringA(kConfigSection, "BossKeys",
                              "0xA263C,0x782F6,0xC76B4", keysText,
                              static_cast<DWORD>(sizeof(keysText)), ini.c_str());
-    const std::vector<std::uint32_t> keys = ParseKeys(keysText);
+    std::vector<std::uint32_t> keys;
+    std::vector<float> weights;
+    ParseKeys(keysText, keys, weights);
     for (std::size_t i = 0; i < kMaxBossPoolKeys; ++i) {
-      g.bossKeys[i].store(i < keys.size() ? keys[i] : 0, std::memory_order_release);
+      const bool has = i < keys.size();
+      g.bossKeys[i].store(has ? keys[i] : 0, std::memory_order_release);
+      g.bossWeights[i].store(has ? weights[i] : 0.0f, std::memory_order_release);
     }
     g.bossKeyCount.store(keys.size(), std::memory_order_release);
 
@@ -112,10 +143,11 @@ extern "C" __declspec(dllexport) bool nioh3_plugin_initialize(
                      std::memory_order_release);
 
     Log("config=%s enabled=%d recordId=0x%X bossKeys=%zu randomPerRoom=%u "
-        "floorMasterOnly=%d nextDelay=%u-%u sec",
+        "floorMasterOnly=%d nextDelay=%u-%u sec weightDecay=%.2f",
         ini.c_str(), enabled ? 1 : 0, g.recordId.load(), keys.size(),
         g.randomPerRoom.load(), g.floorMasterOnly.load() ? 1 : 0,
-        g.nextDelayMinSec.load(), g.nextDelayMaxSec.load());
+        g.nextDelayMinSec.load(), g.nextDelayMaxSec.load(),
+        g.bossWeightDecay.load());
 
     if (!enabled || keys.empty()) {
       Log(enabled ? "no BossKeys configured; disabled" : "disabled by config");

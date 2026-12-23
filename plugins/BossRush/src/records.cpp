@@ -36,16 +36,48 @@ void SelectActiveBosses() {
   if (perRoom > 0 && poolCount > 0) {
     active = std::min<std::uint32_t>(
         std::min<std::uint32_t>(perRoom, poolCount), kMaxBossKeys);
-    std::uint32_t candidates[kMaxBossPoolKeys]{};
+    struct Candidate {
+      std::uint32_t key;
+      float weight;
+      std::uint32_t poolIndex;
+    } candidates[kMaxBossPoolKeys];
     for (std::uint32_t i = 0; i < poolCount; ++i) {
-      candidates[i] = g.bossKeys[i].load(std::memory_order_acquire);
+      candidates[i] = {g.bossKeys[i].load(std::memory_order_acquire),
+                       g.bossWeights[i].load(std::memory_order_acquire), i};
     }
+
+    const float decay = g.bossWeightDecay.load(std::memory_order_acquire);
     for (std::uint32_t i = 0; i < active; ++i) {
-      const std::uint32_t span = poolCount - i;
-      const std::uint32_t j =
-          i + static_cast<std::uint32_t>(NextRandom() % span);
-      std::swap(candidates[i], candidates[j]);
-      g.activeKeys[i].store(candidates[i], std::memory_order_release);
+      double total = 0.0;
+      for (std::uint32_t j = i; j < poolCount; ++j) {
+        if (candidates[j].weight > 0.0f) total += candidates[j].weight;
+      }
+      std::uint32_t pick = i;
+      if (total > 0.0) {
+        const double u = static_cast<double>(NextRandom() >> 11) *
+                         (1.0 / 9007199254740992.0);
+        const double target = u * total;
+        double acc = 0.0;
+        for (std::uint32_t j = i; j < poolCount; ++j) {
+          const float w = candidates[j].weight;
+          if (w <= 0.0f) continue;
+          acc += w;
+          pick = j;
+          if (acc >= target) break;
+        }
+      } else {
+        pick = i + static_cast<std::uint32_t>(NextRandom() % (poolCount - i));
+      }
+      std::swap(candidates[i], candidates[pick]);
+
+      const float oldW = candidates[i].weight;
+      const float newW = oldW * decay;
+      candidates[i].weight = newW;
+      g.bossWeights[candidates[i].poolIndex].store(newW,
+                                                   std::memory_order_release);
+      g.activeKeys[i].store(candidates[i].key, std::memory_order_release);
+      Log("boss draw (%u/%u): key=0x%X weight %.2f->%.2f", i + 1, active,
+          candidates[i].key, oldW, newW);
     }
   } else if (poolCount > 0) {
     active = std::min<std::uint32_t>(poolCount, kMaxBossKeys);

@@ -65,10 +65,12 @@ struct State {
   std::atomic<std::uint32_t> recordId{0};
 
   std::atomic<std::uint32_t> bossKeys[kMaxBossPoolKeys]{};
+  std::atomic<float> bossWeights[kMaxBossPoolKeys]{};
   std::atomic<std::uint32_t> bossKeyCount{0};
   std::atomic<std::uint32_t> activeKeys[kMaxBossKeys]{};
   std::atomic<std::uint32_t> activeCount{0};
   std::atomic<std::uint32_t> randomPerRoom{0};
+  std::atomic<float> bossWeightDecay{0.5f};
   std::atomic<std::uint64_t> rngState{0x9E3779B97F4A7C15ull};
   std::atomic_bool floorMasterOnly{true};
   // 0 = undecided, 1 = randomize this room, 2 = leave vanilla.

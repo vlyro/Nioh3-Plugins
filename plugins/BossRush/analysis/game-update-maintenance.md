@@ -44,7 +44,7 @@ BossRush 对**代码地址**有双层保护，对**结构体字段偏移**没有
 
 配置与日志路径（`<游戏>/plugins/`）：
 - `BossRush.dll`：插件本体。
-- `BossRush.ini`：`Enabled`、`FloorMasterOnly`、`RandomPerRoom`、`NextBossDelayMinSec`/`MaxSec`、`ClearLootOnNextBoss`、`EnsureLevelBossBuff`、`SpawnRecordId`（默认 0 = 自动找）、`BossKeys`。
+- `BossRush.ini`：`Enabled`、`FloorMasterOnly`、`RandomPerRoom`、`NextBossDelayMinSec`/`MaxSec`、`ClearLootOnNextBoss`、`EnsureLevelBossBuff`、`SpawnRecordId`（默认 0 = 自动找）、`BossKeys`、`BossWeightDecay`（抽中降权系数，默认 0.5；`BossKeys` 支持 `0xKey:权重`）。
 - `BossRush.log`：唯一运行日志（排障第一入口）。`Log()` 只写这一个文件，**不要再往 `Log()` 里加 `_MESSAGE(...)`**：`common_lib` 的 `_MESSAGE` 会经 spdlog 另写到 `<游戏>/logs/BossRush.log`，造成日志双份。另外 `NIOH3PluginLoader`（`dinput8`）自带 `SetUnhandledExceptionFilter`，游戏崩掉但 Windows 事件查看器没记录时，去看 `<游戏>/logs/NIOH3PluginLoader.log` 末尾的 `Unhandled exception captured` 块（有精确 ExceptionAddress RVA、寄存器和调用栈 RVA，极好用）。
 
 ## 3. v3.0.2.0 代码地址与兜底 RVA 清单

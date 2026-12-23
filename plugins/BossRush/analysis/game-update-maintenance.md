@@ -45,7 +45,7 @@ BossRush 对**代码地址**有双层保护，对**结构体字段偏移**没有
 配置与日志路径（`<游戏>/plugins/`）：
 - `BossRush.dll`：插件本体。
 - `BossRush.ini`：`Enabled`、`FloorMasterOnly`、`RandomPerRoom`、`NextBossDelayMinSec`/`MaxSec`、`ClearLootOnNextBoss`、`EnsureLevelBossBuff`、`SpawnRecordId`（默认 0 = 自动找）、`BossKeys`、`BossWeightDecay`（抽中降权系数，默认 0.5；`BossKeys` 支持 `0xKey:权重`）。
-- `BossRush.log`：唯一运行日志（排障第一入口）。`Log()` 只写这一个文件，**不要再往 `Log()` 里加 `_MESSAGE(...)`**：`common_lib` 的 `_MESSAGE` 会经 spdlog 另写到 `<游戏>/logs/BossRush.log`，造成日志双份。另外 `NIOH3PluginLoader`（`dinput8`）自带 `SetUnhandledExceptionFilter`，游戏崩掉但 Windows 事件查看器没记录时，去看 `<游戏>/logs/NIOH3PluginLoader.log` 末尾的 `Unhandled exception captured` 块（有精确 ExceptionAddress RVA、寄存器和调用栈 RVA，极好用）。
+- `<游戏>/logs/BossRush.log`：唯一运行日志（排障第一入口，与其他插件日志同目录）。`Log()` 只调 `_MESSAGE`（由 `common_lib` 的 spdlog 写这里），**不要再额外用 `ofstream` 往 `plugins/` 目录写一份 `BossRush.log`**，否则会出现两份日志。另外 `NIOH3PluginLoader`（`dinput8`）自带 `SetUnhandledExceptionFilter`，游戏崩掉但 Windows 事件查看器没记录时，去看 `<游戏>/logs/NIOH3PluginLoader.log` 末尾的 `Unhandled exception captured` 块（有精确 ExceptionAddress RVA、寄存器和调用栈 RVA，极好用）。
 
 ## 3. v3.0.2.0 代码地址与兜底 RVA 清单
 
@@ -190,14 +190,14 @@ v3.0.2.0 曾出现“最后一只打完弹出任务完成后偶尔崩溃”。�
 - **封房标志 `g.missionDone`**：最后一只 Boss 死亡（`HookApplyDamage` 里 `nextPhase >= count`）时立刻 `missionDone=true` 并清 `transitioning`/`delayDeadlineMs`（同时 `phase` 置为 `count`）。在 `record == 0`（记录离开管理器）或记录指针换成新地址之前，`RecordWorker`、`TickTransition`、`PreloadAllKeys`、`EnsureLevelBossBuffApplied` 全部跳过对该记录的写操作。绝不能再用“key 还原”在 `missionDone=true` 后重开预载。
 - **只写状态字节、不碰指针槽**：`PrepareRecordForNextBoss` 只写 `kRecState` 与 `+0x112/+0x113/+0x11A/+0x11B/+0x12B/+0x12E/+0x17C/+0x122` 这些 `u8` 字段，再 `WriteRecordKey`；不写 `+0x00/+0x08/+0x10/+0x18`。`RecordIsSafeToTouch` 在每次写 key 和轮询里检查 `state <= 2`、`!missionDone`、`!shutdown` 和 `FindTargetRecord() == record`；读到 `state > 2` 立即 `g.record=0` 放弃引用。预载连续失败最多 3 次就 `preloadAborted` 熔断到换房。
 - **房间准入下限**：`mode` 只接受 `3`（楼层之主，固定 `0xDC0`）或 `FloorMasterOnly=0` 时的 `2`（阵将房，且 `record->missionId == 0x7B58`、key 在池内、优先 `id` 在 `0xDB6..0xDBF`）；`mode==1`（开放场地）与 `-1` 一律 `roomMode=2` 不碰。已删掉旧的 `fallbackCount==1` 非池内记录兜底。
-- **单一日志文件**：`Log()` 只写 `plugins/BossRush.log`，不调用 `_MESSAGE`（避免 `<游戏>/logs/BossRush.log` 第二份日志）。
+- **单一日志文件**：`Log()` 只调 `_MESSAGE` 写到 `<游戏>/logs/BossRush.log`（统一放在 logs 目录），不在 `plugins/` 下另写日志文件。
 
 
 
 ## 6. 游戏更新后标准修复流程
 
 ### 第 1 步：看启动日志与版本
-1. 看 `BossRush.log` 里的 `initializing BossRush (game=x.y.z)` 是否仍是 `3.0.2.0`。
+1. 看 `<游戏>/logs/BossRush.log` 里的 `initializing BossRush (game=x.y.z)` 是否仍是 `3.0.2.0`。
 2. 看是否有 `all code hooks ready`、`loot_clear: ready`，是否有 `AOB miss, using RVA fallback` 或 `entry mismatch`。
    - 出现 `using RVA fallback`：说明 AOB 已经失效只是兜底 RVA 还对，**建议顺手更新 AOB 字符串**，因为下个小补丁 RVA 可能也会变。
    - `loot_clear` 若一次失败现在会自动在后续 `ClearRemaining` 重试（已去掉一次性锁存），但仍需修好根因。
@@ -318,7 +318,7 @@ k32.CloseHandle(proc)
 1. 恢复正常文件：如果为了扫描临时移走了 `BossRush.dll`，现在放回或编译新版本覆盖。
 2. **先完全退出游戏**，执行 `cmake --build build --target BossRush --config Release`，确认末尾没有 `Error copying`。
 3. 若 Boss 池可能有新 Boss 或 key 调整，先跑 `python plugins/BossRush/tools/update_bosskeys.py` 更新 `BossKeys`（详见 `README.md`）。
-4. 通过 Steam 拉起游戏，等 ~15 秒看 `BossRush.log` 确认 `all code hooks ready` 和 `loot_clear: ready`。
+4. 通过 Steam 拉起游戏，等 ~15 秒看 `<游戏>/logs/BossRush.log` 确认 `all code hooks ready` 和 `loot_clear: ready`。
 5. 进楼层之主房实测一整轮三连战，逐项确认：
    - 日志有 `preload complete`、第 1 只正常原版刷出；
    - 杀第 1 只后日志有 `boss phase 0 defeated ... after X ms`，延迟期间**不弹任务完成**，掉落可正常捡；

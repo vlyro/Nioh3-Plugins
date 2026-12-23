@@ -11,9 +11,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
-#include <mutex>
-#include <string>
 
 namespace bossrush {
 
@@ -105,32 +102,18 @@ struct State {
   std::atomic_bool transitioning{false};
   std::atomic_bool missionDone{false};
   std::atomic_bool preloadAborted{false};
-
-  std::string logPath;
-  std::mutex logMutex;
 };
 
 inline State g{};
 
+// Single log destination via common_lib spdlog -> <game>/logs/BossRush.log.
 inline void Log(const char* fmt, ...) {
   char msg[1024]{};
   va_list args;
   va_start(args, fmt);
   std::vsnprintf(msg, sizeof(msg), fmt, args);
   va_end(args);
-
-  SYSTEMTIME st{};
-  GetLocalTime(&st);
-  std::lock_guard<std::mutex> lock(g.logMutex);
-  if (!g.logPath.empty()) {
-    std::ofstream file(g.logPath, std::ios::app);
-    if (file) {
-      char stamp[64]{};
-      std::snprintf(stamp, sizeof(stamp), "%02u:%02u:%02u.%03u ", st.wHour,
-                    st.wMinute, st.wSecond, st.wMilliseconds);
-      file << stamp << msg << '\n';
-    }
-  }
+  _MESSAGE("%s: %s", kPluginName, msg);
 }
 
 inline bool IsRangeReadable(std::uintptr_t address, std::size_t size) {

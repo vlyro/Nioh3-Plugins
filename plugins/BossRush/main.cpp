@@ -81,7 +81,6 @@ extern "C" __declspec(dllexport) bool nioh3_plugin_initialize(
     while (!dir.empty() && (dir.back() == '\\' || dir.back() == '/')) {
       dir.pop_back();
     }
-    g.logPath = dir + "\\BossRush.log";
     Log("initializing BossRush (game=%s)",
         (param && param->game_version_string) ? param->game_version_string : "?");
     if (param == nullptr) return true;

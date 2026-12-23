@@ -33,7 +33,7 @@ BossKeys=...
 
 - 是否楼层之主房由游戏 `ShuraIkusaba` 状态里的 mode 决定：`3 = 楼层之主`，`2 = 阵将`，`1 = 开放场地`。
 - `FloorMasterOnly=1` 时只有 mode==3 的楼层之主房随机；mode==2 的阵将房不碰记录，原版 Boss 正常出场。即使设为 `0`（放开阵将房），也只碰修罗战场任务（`missionId=0x7B58`）的 mode 2/3 记录，**绝不碰 mode 1 开放场地和非修罗任务记录**。
-- 日志只写一份：`plugins\BossRush.log`（不调用 `common_lib` 的 `_MESSAGE`，因此不会再额外生成 `<游戏>/logs/BossRush.log`）。
+- 日志只写一份：`<游戏>/logs/BossRush.log`（统一与其他插件日志放在 `logs/` 目录，通过 `_MESSAGE` 输出，不在 `plugins/` 下另写日志文件）。
 - 每进一个楼层之主房重新抽 3 只，同房间内不重复；房间被重置（死亡/退出 Boss 门）后会重新抽。
 - 旧的固定顺序模式仍保留：`RandomPerRoom=0` 时按 `BossKeys` 顺序依次出场。
 
@@ -42,7 +42,7 @@ BossKeys=...
 - `BossKeys` 每项可写 `0xKey:权重`（如 `0x684:20`）指定初始权重；不写默认 `10`，写 `0` 表示不抽这只（全为 0 时退回均匀随机）。
 - `BossWeightDecay`（默认 `0.5`，范围 `0.05~1.0`）：每被抽中一次，这只 Boss 的当前权重乘该系数（默认 0.5 即抽中一次减半）。权重在本次游戏进程内跨房间持续降低，重开游戏恢复初始权重；设为 `1` 即不衰减。
 - 同一组连战仍不放回抽（同一组 3 只互不重复）；日志打 `boss draw (i/N): key=0x... weight 旧->新` 供核对。
-- 进入 Boss 房后请等约 1 秒，让插件完成预载再开门。日志：`plugins\BossRush.log`。
+- 进入 Boss 房后请等约 1 秒，让插件完成预载再开门。日志：`<游戏>/logs/BossRush.log`。
 
 ## BossKey 来源
 

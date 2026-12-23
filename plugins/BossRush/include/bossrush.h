@@ -29,6 +29,7 @@ inline constexpr std::uintptr_t kRecPackedKey = 0x30;
 inline constexpr std::uintptr_t kRecState = 0x52;
 inline constexpr std::uintptr_t kRecActiveFlags = 0x112;
 inline constexpr std::uintptr_t kRecLoaded = 0x118;
+inline constexpr std::uintptr_t kRecTierTraitEligible = 0x121;
 inline constexpr std::uintptr_t kRecTierTraitSuppress = 0x122;
 inline constexpr std::uintptr_t kRecTimerFlag = 0x17C;
 
@@ -55,6 +56,8 @@ using FnApplyDamage = bool (*)(void* status, int damage, std::uint8_t flagR8,
 using FnActivateRecord = void (*)(void* record);
 using FnSetMissionClear = void (*)(std::uint32_t missionId);
 using FnRecordDieOrDying = bool (*)(void* record);
+using FnApplyTierParams = void (*)(void* entity, std::uint32_t edxArg,
+                                  std::uint8_t flagR8, std::uint8_t flagR9);
 
 struct State {
   std::atomic_bool shutdown{false};
@@ -81,6 +84,7 @@ struct State {
   std::atomic<FnApplyDamage> origApplyDamage{nullptr};
   std::atomic<FnSetMissionClear> origSetMissionClear{nullptr};
   std::atomic<FnRecordDieOrDying> origRecordDieOrDying{nullptr};
+  std::atomic<FnApplyTierParams> applyTierParams{nullptr};
   std::atomic_bool applyDamageHooked{false};
   std::atomic_bool setMissionClearHooked{false};
   std::atomic_bool recordDieOrDyingHooked{false};

@@ -49,6 +49,13 @@ constexpr const char kRecordDieOrDyingPattern[] =
     "48 8B 01 48 85 C0 75 ?? 8A 81 1B 01 00 00 C3 48 8B C8 E9 ?? ?? ?? ??";
 constexpr std::uintptr_t kRecordDieOrDyingRva = 0x738608;
 
+// ApplyTierParams(entity, edxArg, flagR8, flagR9): native Shura tier params &
+// difficulty trait bit setup (sets bits 7/8 and bit 14/15 in comp+0x37B4).
+constexpr const char kApplyTierParamsPattern[] =
+    "48 85 C9 0F 84 ?? ?? ?? ?? 48 8B C4 48 89 58 08 48 89 68 10 48 89 70 20 "
+    "44 88 40 18 57 41 54 41 55";
+constexpr std::uintptr_t kApplyTierParamsRva = 0x2303FD4;
+
 safetyhook::InlineHook g_applyDamageHook;
 safetyhook::InlineHook g_setMissionClearHook;
 safetyhook::InlineHook g_recordDieOrDyingHook;
@@ -214,6 +221,19 @@ void InstallerThread() {
           g.activateRecord.store(reinterpret_cast<FnActivateRecord>(fn),
                                  std::memory_order_release);
           Log("resolved activateRecord=0x%llX", static_cast<unsigned long long>(fn));
+        }
+      }
+
+      if (g.applyTierParams.load(std::memory_order_acquire) == nullptr) {
+        bool tierAmbiguous = false;
+        const std::uintptr_t fn = ResolveCodeAddress(
+            "applyTierParams", kApplyTierParamsPattern, kApplyTierParamsRva,
+            tierAmbiguous);
+        if (fn != 0) {
+          g.applyTierParams.store(reinterpret_cast<FnApplyTierParams>(fn),
+                                  std::memory_order_release);
+          Log("resolved applyTierParams=0x%llX",
+              static_cast<unsigned long long>(fn));
         }
       }
 

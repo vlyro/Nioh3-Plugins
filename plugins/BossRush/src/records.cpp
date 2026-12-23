@@ -313,6 +313,7 @@ bool PrepareRecordForNextBoss(int nextPhase) {
   ok = SafeWrite<std::uint8_t>(record + 0x12B, 0) && ok;
   ok = SafeWrite<std::uint8_t>(record + 0x12E, 0) && ok;
   ok = SafeWrite<std::uint8_t>(record + kRecTimerFlag, 0) && ok;
+  ok = SafeWrite<std::uint8_t>(record + kRecTierTraitEligible, 1) && ok;
   ok = SafeWrite<std::uint8_t>(record + kRecTierTraitSuppress, 0) && ok;
   if (!ok) {
     Log("rearm failed: could not reset record fields for phase %d", nextPhase);
@@ -480,16 +481,33 @@ void EnsureLevelBossBuffApplied() {
   std::uint32_t bitsBefore = 0;
   SafeRead(comp + kCompTraitEnable, enBefore);
   SafeRead(comp + kCompTraitBits, bitsBefore);
-  if (enBefore != 1) SafeWrite<std::uint8_t>(comp + kCompTraitEnable, 1);
-  if ((bitsBefore & kTraitNiohBitMask) == 0) {
-    SafeWrite<std::uint32_t>(comp + kCompTraitBits, bitsBefore | kTraitNiohBitMask);
+
+  // HUD icon builder (0x1F31460) only builds the 0x86/0x40 trait icon when bit
+  // 14 or 15 of comp+0x37B4 is set while comp+0x37B2 is enabled. Area-boss
+  // records (mode 2) may skip native ApplyTierParams, so run it whenever those
+  // gate bits are missing (idempotent multipliers), then OR bit 0xB on top.
+  const FnApplyTierParams applyTier =
+      g.applyTierParams.load(std::memory_order_acquire);
+  if (applyTier != nullptr && (enBefore == 0 || (bitsBefore & 0xC000u) == 0)) {
+    constexpr std::uintptr_t kMgrTraitFlagOffset = 0x2C38;
+    const std::uint8_t r8b = ReadMgrTableByte(kMgrTraitFlagOffset);
+    const std::uint8_t r9b = ReadMgrTableByte(kShuraActiveOffset) != 0 ? 1 : 0;
+    applyTier(reinterpret_cast<void*>(entity), 0, r8b, r9b);
   }
+
+  SafeWrite<std::uint8_t>(comp + kCompTraitEnable, 1);
+  std::uint8_t enAfter = 0;
+  std::uint32_t bitsAfter = 0;
+  SafeRead(comp + kCompTraitBits, bitsAfter);
+  SafeWrite<std::uint32_t>(comp + kCompTraitBits, bitsAfter | kTraitNiohBitMask);
+  SafeRead(comp + kCompTraitEnable, enAfter);
+  SafeRead(comp + kCompTraitBits, bitsAfter);
   if (firstForEntity) {
-    Log("level boss trait ensure (phase %d entity=0x%llX): enable %u->1 bits "
+    Log("level boss trait ensure (phase %d entity=0x%llX): enable %u->%u bits "
         "0x%X->0x%X",
         g.phase.load(std::memory_order_acquire),
         static_cast<unsigned long long>(entity), static_cast<unsigned>(enBefore),
-        bitsBefore, bitsBefore | kTraitNiohBitMask);
+        static_cast<unsigned>(enAfter), bitsBefore, bitsAfter);
   }
 }
 

@@ -92,7 +92,7 @@ BossRush 对**代码地址**有双层保护，对**结构体字段偏移**没有
 | `+0x118` | `u8` | 资源已加载标志：写 key 后清零，游戏加载器载入完写回 `1` | `PreloadAllKeys` |
 | `+0x11A` / `+0x11B` | `u8` | 状态标志字节；`+0x11B` 被 `RecordIsDieOrDying` 在 entity 为空时返回；重置时清 0 | `records.cpp` |
 | `+0x12B` / `+0x12E` / `+0x17C` | `u8` | 休眠重置时清 0 的计时/状态标志 | `PrepareRecordForNextBoss` |
-| `+0x121` | `u8` | 难度特性（tier/一難）资格标记（原生 `0x1E40F34` 会给 `0xDC0` 置 1；`0x6F5748` 检查它来决定是否跑 `ApplyTierParams`） | 原生参考（插件保持原值不改它） |
+| `+0x121` | `u8` | 难度特性（tier/一難）资格标记（原生 `0x1E40F34` 会给 `0xDC0` 置 1；`0x6F5748` 检查它来决定是否跑 `ApplyTierParams`）；楼层之主记录原本就是 1，阵将记录常为 0，插件在 `PrepareRecordForNextBoss` 里写 1 | `PrepareRecordForNextBoss` |
 | `+0x122` | `u8` | **仁王一難压制字节**：非 0 时游戏周期函数强制清 `comp+0x37B2=0`；插件在重置、激活后、以及游戏线程 hook 里清 0 | `EnsureLevelBossBuffApplied` |
 
 楼层之主记录 ID：`0xDC0`（`kFloorMasterRecordId`）。`mode=3` 的楼层之主房原版 `ShuraIkusaba::CreateBoss` 固定激活 `0xDC0`；`0xDBA` / `0xDB9` 属于 `mode=2` 阵将房（`0xDB6..0xDBF` 一组）。若游戏更新改了楼层之主记录 ID，改 `include/bossrush.h` 的 `kFloorMasterRecordId`。
@@ -152,7 +152,7 @@ count   = *(wrapper + 8)           // u64 元素数（插件要求 1..4096）
 - 仁王一難（`t_status` 中 Status ID `0x40`）**不在普通 buff 链表/红黑树（`comp+0x3128`）里**，而是难度特性标志驱动：
   - `t_status` 表：`paramMgr = *([paramMgrHolder])`（holder 全局 RVA `0x48EC640`），`t_status = *(paramMgr + 0x7A0)`；行步长 `0x1C`、数据从 `*[t_status] + 8` 开始，`+0x00` nameId、`+0x04` descId、`+0x08` 标志字节（`0x40` 行该字节为 `0x68`，带 `0x20` 特性图标位）、`+0x14` u16 statusId（`0x40`）；哈希桶在 `t_status+0x20`（查找函数 `0x3560F0` / `0x356140`）。
   - `comp+0x37B4` 位图：bit7+bit8 对应 `0x86`（战界的一難）组标志；bit `0xB`（`0x800`）是更高一档的覆盖位。原生 `ApplyTierParams`（`0x2303FD4`）只在 `TierFunc()`（`0x230E0F4`）返回 2 时置 `0xB` 位；当前第 8 层 `TierFunc` 返回 1，所以只靠调 `ApplyTierParams` **不会**给 `0xB` 位（这是实测走通的坑，不要退回那个方案）。
-  - 血条图标选择器 `0x1F31460`：默认 `0x234` → bit7&8 时改 `0x86` → bit `0xB` 时覆盖成 `0x40`。
+  - 血条图标选择器 `0x1F31460`（**有两道前置门槛**，缺一不可）：① `TestFlag(15)` 或 `TestFlag(14)` 为真（即 `comp+0x37B2==1` 且 `comp+0x37B4` 的 **bit 15 `0x8000` 或 bit 14 `0x4000` 至少一位为 1**），否则 `dl=0` 直接跳过整个 `0x86/0x40` 图标分支；② `dword [comp+0x3110] == 0`（`0xA52E04` 实际等价于读这一个 dword，非 0 时 `r14b=1` 不 append 图标）。两道门槛都过后才按：bit7&8 → `0x86`，bit `0xB` 覆盖为 `0x40`。**阵将记录 `+0x121` 常为 0，原生不会跑 `ApplyTierParams`，导致位图只有插件补的 `0x800` 而缺 `0x4000/0x8000`（实测模式 2 下位图 `0x800` 无图标、补成 `0x8980` 立即出图标）**，因此插件在 `en==0` 或 `(bits & 0xC000)==0` 时调用一次原生 `ApplyTierParams`（AOB + RVA `0x2303FD4` 解析，参数 `edx=0, r8b=managerTable+0x2C38, r9b=(managerTable+0x3026!=0)`，内部倍率是幂等的不会叠乘），再置 `en=1` 和 `|0x800`。
   - 压制源：游戏每帧/周期调用的 `0x3209C8`（内部跳到冷块 `0x1B5A29C`）检查：若 `comp+0x37B1 != 0` 且 `comp+0x37B2 != 0`，再根据实体/记录找到记录并检查 `record+0x122 != 0` → 强制把 `comp+0x37B2` 清成 0！
   - 延迟重新激活时 `record+0x122` 会变成 1（Boss 1 原版出场时为 0），导致第 2、3 只一启用就被清。
 - 插件现方案（已实测整局稳定）：重置/激活记录后把 `record+0x122` 清 0；在新 Boss 实体出现后前 5 秒内（`applyDamage` / `RecordIsDieOrDying` 游戏线程 hook 内，100ms 节流）保持 `record+0x122=0`、`comp+0x37B2=1`、置 `comp+0x37B4 |= 0x800`。日志 `level boss trait ensure` 会打印首次的 `enable` 与 `bits` 变化。
@@ -188,7 +188,7 @@ v3.0.2.0 曾出现“最后一只打完弹出任务完成后偶尔崩溃”。�
 
 现行代码对应的**不可回退铁律**（改代码或适配新版本时务必保留）：
 - **封房标志 `g.missionDone`**：最后一只 Boss 死亡（`HookApplyDamage` 里 `nextPhase >= count`）时立刻 `missionDone=true` 并清 `transitioning`/`delayDeadlineMs`（同时 `phase` 置为 `count`）。在 `record == 0`（记录离开管理器）或记录指针换成新地址之前，`RecordWorker`、`TickTransition`、`PreloadAllKeys`、`EnsureLevelBossBuffApplied` 全部跳过对该记录的写操作。绝不能再用“key 还原”在 `missionDone=true` 后重开预载。
-- **只写状态字节、不碰指针槽**：`PrepareRecordForNextBoss` 只写 `kRecState` 与 `+0x112/+0x113/+0x11A/+0x11B/+0x12B/+0x12E/+0x17C/+0x122` 这些 `u8` 字段，再 `WriteRecordKey`；不写 `+0x00/+0x08/+0x10/+0x18`。`RecordIsSafeToTouch` 在每次写 key 和轮询里检查 `state <= 2`、`!missionDone`、`!shutdown` 和 `FindTargetRecord() == record`；读到 `state > 2` 立即 `g.record=0` 放弃引用。预载连续失败最多 3 次就 `preloadAborted` 熔断到换房。
+- **只写状态字节、不碰指针槽**：`PrepareRecordForNextBoss` 只写 `kRecState` 与 `+0x112/+0x113/+0x11A/+0x11B/+0x12B/+0x12E/+0x17C/+0x122` 与 `+0x121` 这些 `u8` 字段，再 `WriteRecordKey`；不写 `+0x00/+0x08/+0x10/+0x18`。`RecordIsSafeToTouch` 在每次写 key 和轮询里检查 `state <= 2`、`!missionDone`、`!shutdown` 和 `FindTargetRecord() == record`；读到 `state > 2` 立即 `g.record=0` 放弃引用。预载连续失败最多 3 次就 `preloadAborted` 熔断到换房。
 - **房间准入下限**：`mode` 只接受 `3`（楼层之主，固定 `0xDC0`）或 `FloorMasterOnly=0` 时的 `2`（阵将房，且 `record->missionId == 0x7B58`、key 在池内、优先 `id` 在 `0xDB6..0xDBF`）；`mode==1`（开放场地）与 `-1` 一律 `roomMode=2` 不碰。已删掉旧的 `fallbackCount==1` 非池内记录兜底。
 - **单一日志文件**：`Log()` 只调 `_MESSAGE` 写到 `<游戏>/logs/BossRush.log`（统一放在 logs 目录），不在 `plugins/` 下另写日志文件。
 

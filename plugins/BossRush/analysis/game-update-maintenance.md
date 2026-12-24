@@ -94,6 +94,7 @@ BossRush 对**代码地址**有双层保护，对**结构体字段偏移**没有
 | `+0x12B` / `+0x12E` / `+0x17C` | `u8` | 休眠重置时清 0 的计时/状态标志 | `PrepareRecordForNextBoss` |
 | `+0x121` | `u8` | 难度特性（tier/一難）资格标记（原生 `0x1E40F34` 会给 `0xDC0` 置 1；`0x6F5748` 检查它来决定是否跑 `ApplyTierParams`）；楼层之主记录原本就是 1，阵将记录常为 0，插件在 `PrepareRecordForNextBoss` 里写 1 | `PrepareRecordForNextBoss` |
 | `+0x122` | `u8` | **仁王一難压制字节**：非 0 时游戏周期函数强制清 `comp+0x37B2=0`；插件在重置、激活后、以及游戏线程 hook 里清 0 | `EnsureLevelBossBuffApplied` |
+| `+0x126` | `u8` | 距离/自动停用检查标志：原生 `ShuraIkusaba::CreateBoss`（RVA `0x262EBC4`）和 `Chara::Create` 在 `call activateRecord` 后都会写 `mov byte [record+0x126], 0`。记录管理器循环 `0xEE31F0` 在 `+0x126 != 0` 且距离超阈值时会调 `0x1E388F4` 停用记录（内部走 `Chara::Delete`）。插件在 `ActivatePreparedRecord` 里 `activate` 后补写 `0`（`kRecCreateFlag`） | `ActivatePreparedRecord` |
 
 楼层之主记录 ID：`0xDC0`（`kFloorMasterRecordId`）。`mode=3` 的楼层之主房原版 `ShuraIkusaba::CreateBoss` 固定激活 `0xDC0`；`0xDBA` / `0xDB9` 属于 `mode=2` 阵将房（`0xDB6..0xDBF` 一组）。若游戏更新改了楼层之主记录 ID，改 `include/bossrush.h` 的 `kFloorMasterRecordId`。
 
@@ -135,13 +136,15 @@ count   = *(wrapper + 8)           // u64 元素数（插件要求 1..4096）
 ## 5. 各核心机制原理与失效现象对照
 
 ### 5.1 预载与随机三连战
-- 记录 `state==0` 且判定为楼层之主房（`roomMode=1`）后，`SelectActiveBosses` 从 `BossKeys` 抽 `RandomPerRoom`（默认 3）个不重复 key，调 `PreloadAllKeys` 依次：写 `key`/`packedKey` → 清 `+0x118` → 每 5ms 轮询直到 `+0x118 == 1`（最多 800 次 = 4s 超时）且 `state` 保持 0；最后再把第 1 只 key 重新载入一次，保证第 1 只资源最后就绪。
+- 记录 `state==0` 且判定为可替换房间（`roomMode=1`）后，`SelectActiveBosses` 抽取 **`activeCount = min(RandomPerRoom, kMaxBossKeys)`** 个 key：先不放回抽 `min(active, poolCount)` 个，池子不够 `RandomPerRoom` 时再从全池按权重补足剩余槽位（`PreloadAllKeys` 对连续相同 key 跳过重载）。调 `PreloadAllKeys` 依次：写 `key`/`packedKey` → 清 `+0x118` → 每 5ms 轮询直到 `+0x118 == 1`（最多 800 次 = 4s 超时）且 `state` 保持 0；最后保证第 1 只 key 资源已加载。
 - 第 1 只仍由**原版脚本**自己调 `activateRecord` 刷出（插件不替它刷第 1 只）。
-- `applyDamage` hook 里确认是目标 Boss（`status == comp+0x38`）且原版扣血执行后 `dead==1 || hp==0`：非最后一只且 `g.transitioning` CAS 成功 → 生成延迟毫秒数；`delayMs > 0` 只设 `pendingPhase` 和 `delayDeadlineMs`（**绝不在扣血 hook 里 Sleep**，会卡死游戏主线程）；worker 线程每秒打等待日志，到期后 `PrepareRecordForNextBoss`（重置字段+清 `+0x122`）→ `ActivatePreparedRecord("delayed")` → 最多 5s 等实体与存活状态 → 置 `pendingLootClear`。
+- `applyDamage` hook 里确认是目标 Boss（`status == comp+0x38`）且原版扣血执行后 `dead==1 || hp==0`：非最后一只且 `g.transitioning` CAS 成功 → 生成延迟毫秒数；`delayMs > 0` 只设 `pendingPhase` 和 `delayDeadlineMs`（**绝不在扣血 hook 里 Sleep**，会卡死游戏主线程）；worker 线程每秒打等待日志，到期后进入最多 **2 轮**的 `PrepareRecordForNextBoss`（重置字段+清 `+0x122`）→ `LoadPreparedRecordAssets` → `ActivatePreparedRecord("delayed")`（含 `activateRecord` + `record+0x126=0`）→ 最多 5s 等实体存活（`entity!=0 && state!=0 && dead==0 && hp>0`），两轮期间 `g.transitioning` 一直保持 `true`，确认存活（或两轮都失败）后才统一清 `delayDeadlineMs` 和 `transitioning`。
 
 ### 5.2 等待期不误触发任务完成（`RecordIsDieOrDying`）
 - 原版楼层之主脚本协程在 `CreateBoss` 后循环调 `Character::IsDieOrDying`（内部调 `RecordIsDieOrDying`）。Boss 一死约 11ms 内脚本就继续执行 `StopBossBGM → BossBattleModeEnd → UI::RequestMissionClearEffect` 并退出协程，之后任务标记完成，后续刷出的 Boss 无法战斗或打不了第 2 只。
-- 插件 hook `RecordIsDieOrDying`：当原版返回 `true` 且 `ShouldHoldBossDeath()`（`g.enabled && g.transitioning && deadline > 0 && now <= deadline + 20000`）且入参 `record == g.record` 时返回 `false`，让脚本继续停在它自己的等待循环里。下一只刷出后 `g.record` 指向新活 Boss，自然返回 `false`。`SetMissionClear` 的 hook 只是兜底保险（Shura 实测不走它）。
+- 插件 hook `RecordIsDieOrDying`：当原版返回 `true` 且 `ShouldHoldBossDeath()`（`g.enabled && g.transitioning && deadline > 0 && now <= deadline + 30000`）且入参 `record == g.record` 时返回 `false`，让脚本继续停在它自己的等待循环里。下一只确认存活、释放 `transitioning` 后 `g.record` 指向新活 Boss，自然返回 `false`。`SetMissionClear` 的 hook 只是兜底保险（Shura 实测不走它；弹 UI 的是 `UI::RequestMissionClearEffect`，handler RVA `0x2638FD8`，它直接写 UI 全局 `+0x2BD0=1`，不走 `SetMissionClear`）。
+- **正常尸体/记录回收（不是异常）**：Boss 死亡后约 6 秒，原生每帧记录更新器 `0x1F40E4` 会清理尸体并把 `record->entity` 置 0、`state` 清 0、`record+0x11B` 置 1。entity 为 0 时 `RecordIsDieOrDying`（RVA `0x738608`）直接返回 `record+0x11B`（即为真），因此**在延迟到期刷出下一只之前必须一直靠 `transitioning` 拦截它**。`0x1F40E4` 里 `call 0x1F46F8`（`ShouldDespawn`）返回真走 `0x1F41E5 call 0x158CA8` 分支也属于这套实体清理逻辑；`record+0x18` 在健康存活的 Boss 记录上也可以为 0（实测 `0x9920E` 全程 `+0x18=0`），不要写它。
+- **误判复盘（小池测试陷阱）**：旧 `SelectActiveBosses` 用 `active = min(perRoom, poolCount)` 不放回抽。排查时若把 `BossKeys` 缩到 1～2 个 key 做测试，`activeCount` 会变成 1～2，导致第 1 只（或第 2 只）直接被 `HookApplyDamage` 当成最后一只放行原版通关，表现为“打死第一只立刻弹任务完成 / key 不是 Boss”。`0x83AB9`（Fourth Blood-spurting Ogin）、`0x9920E`（Beatrice the Prudent）等均已实测是正常可刷出的 Boss。修正为 `activeCount = min(RandomPerRoom, kMaxBossKeys)` 后，实测 `FloorMasterOnly=0`、`NextBossDelay=10s` 在 mode 2（记录 `0xDBA`）连续 4 组三连战均正常切换，通关标志 `managerTable+0x2725`（同时监控 `+0x2BD0`）全程为 0，只在第 3 只 Boss 死亡那一帧变 1。
 
 ### 5.3 掉落清理（`ClearLootOnNextBoss=1`）
 - 目的：击杀后的掉落保留给玩家在 5–10 秒延迟期间捡；下一只出来时清掉剩下的，避免越积越多，且不把装备发给玩家（调用 manager 的 remove 而不是拾取接口）。
@@ -190,6 +193,8 @@ v3.0.2.0 曾出现“最后一只打完弹出任务完成后偶尔崩溃”。�
 - **封房标志 `g.missionDone`**：最后一只 Boss 死亡（`HookApplyDamage` 里 `nextPhase >= count`）时立刻 `missionDone=true` 并清 `transitioning`/`delayDeadlineMs`（同时 `phase` 置为 `count`）。在 `record == 0`（记录离开管理器）或记录指针换成新地址之前，`RecordWorker`、`TickTransition`、`PreloadAllKeys`、`EnsureLevelBossBuffApplied` 全部跳过对该记录的写操作。绝不能再用“key 还原”在 `missionDone=true` 后重开预载。
 - **只写状态字节、不碰指针槽**：`PrepareRecordForNextBoss` 只写 `kRecState` 与 `+0x112/+0x113/+0x11A/+0x11B/+0x12B/+0x12E/+0x17C/+0x122` 与 `+0x121` 这些 `u8` 字段，再 `WriteRecordKey`；不写 `+0x00/+0x08/+0x10/+0x18`。`RecordIsSafeToTouch` 在每次写 key 和轮询里检查 `state <= 2`、`!missionDone`、`!shutdown` 和 `FindTargetRecord() == record`；读到 `state > 2` 立即 `g.record=0` 放弃引用。预载连续失败最多 3 次就 `preloadAborted` 熔断到换房。
 - **房间准入下限**：`mode` 只接受 `3`（楼层之主，固定 `0xDC0`）或 `FloorMasterOnly=0` 时的 `2`（阵将房，且 `record->missionId == 0x7B58`、key 在池内、优先 `id` 在 `0xDB6..0xDBF`）；`mode==1`（开放场地）与 `-1` 一律 `roomMode=2` 不碰。已删掉旧的 `fallbackCount==1` 非池内记录兜底。
+- **连战只数恒定**：`SelectActiveBosses` 产生的 `activeCount` 必须等于 `min(RandomPerRoom, kMaxBossKeys)`（`RandomPerRoom>0` 时），绝不能再乘 `poolCount` 上限；否则小 `BossKeys` 池会把非最后一只误判成最终 Boss 直接通关。
+- **激活后对齐原生 `CreateBoss` 收尾**：`ActivatePreparedRecord` 在调完 `activateRecord` 后必须写 `record+0x126 = 0`（`kRecCreateFlag`），并清 `record+0x122`（仁王一難压制字节）。延迟切下一只在确认新 Boss 存活（`entity!=0 && state!=0 && dead==0 && hp>0`）之前绝不释放 `g.transitioning`。
 - **单一日志文件**：`Log()` 只调 `_MESSAGE` 写到 `<游戏>/logs/BossRush.log`（统一放在 logs 目录），不在 `plugins/` 下另写日志文件。
 
 

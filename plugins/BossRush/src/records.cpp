@@ -34,8 +34,12 @@ void SelectActiveBosses() {
   std::uint32_t active = 0;
 
   if (perRoom > 0 && poolCount > 0) {
-    active = std::min<std::uint32_t>(
-        std::min<std::uint32_t>(perRoom, poolCount), kMaxBossKeys);
+    // Chain length is always RandomPerRoom: draw without replacement while the
+    // pool lasts, then draw with replacement from the full pool to fill slots
+    // (a 1-key BossKeys still spawns perRoom bosses instead of 1 final boss).
+    active = std::min<std::uint32_t>(perRoom, kMaxBossKeys);
+    const std::uint32_t uniqueDraws =
+        std::min<std::uint32_t>(active, poolCount);
     struct Candidate {
       std::uint32_t key;
       float weight;
@@ -48,6 +52,37 @@ void SelectActiveBosses() {
 
     const float decay = g.bossWeightDecay.load(std::memory_order_acquire);
     for (std::uint32_t i = 0; i < active; ++i) {
+      if (i >= uniqueDraws) {
+        double total = 0.0;
+        for (std::uint32_t j = 0; j < poolCount; ++j) {
+          if (g.bossWeights[j].load(std::memory_order_acquire) > 0.0f) {
+            total += g.bossWeights[j].load(std::memory_order_acquire);
+          }
+        }
+        std::uint32_t pick = i % poolCount;
+        if (total > 0.0) {
+          const double u = static_cast<double>(NextRandom() >> 11) *
+                           (1.0 / 9007199254740992.0);
+          double acc = 0.0;
+          for (std::uint32_t j = 0; j < poolCount; ++j) {
+            const float w = g.bossWeights[j].load(std::memory_order_acquire);
+            if (w <= 0.0f) continue;
+            acc += w;
+            pick = j;
+            if (acc >= u * total) break;
+          }
+        } else {
+          pick = NextRandom() % poolCount;
+        }
+        const float oldW = g.bossWeights[pick].load(std::memory_order_acquire);
+        const float newW = oldW * decay;
+        g.bossWeights[pick].store(newW, std::memory_order_release);
+        g.activeKeys[i].store(g.bossKeys[pick].load(std::memory_order_acquire),
+                              std::memory_order_release);
+        Log("boss draw (%u/%u, pool wrap): key=0x%X weight %.2f->%.2f", i + 1,
+            active, g.activeKeys[i].load(std::memory_order_acquire), oldW, newW);
+        continue;
+      }
       double total = 0.0;
       for (std::uint32_t j = i; j < poolCount; ++j) {
         if (candidates[j].weight > 0.0f) total += candidates[j].weight;
@@ -269,6 +304,7 @@ bool PreloadAllKeys(std::uintptr_t record) {
     return false;
   };
 
+  std::uint32_t prevLoaded = 0;
   for (std::uint32_t i = 0; i < count; ++i) {
     std::uint8_t state = 0;
     if (!SafeRead(record + kRecState, state) || state != 0 ||
@@ -276,16 +312,47 @@ bool PreloadAllKeys(std::uintptr_t record) {
       Log("preload aborted: record state became %u", static_cast<unsigned>(state));
       return false;
     }
-    if (!loadKey(g.activeKeys[i].load(std::memory_order_acquire))) {
-      return false;
+    const std::uint32_t k = g.activeKeys[i].load(std::memory_order_acquire);
+    if (k != prevLoaded) {
+      if (!loadKey(k)) return false;
+      prevLoaded = k;
+      Log("preloaded key 0x%X (%u/%u)", k, i + 1, count);
+      Sleep(15);
     }
-    Log("preloaded key 0x%X (%u/%u)",
-        g.activeKeys[i].load(std::memory_order_acquire), i + 1, count);
-    Sleep(15);
   }
 
   // Leave the first boss's resources resolved last.
-  return loadKey(g.activeKeys[0].load(std::memory_order_acquire));
+  const std::uint32_t first = g.activeKeys[0].load(std::memory_order_acquire);
+  return first == prevLoaded || loadKey(first);
+}
+
+// Re-run the record's per-record asset loader for the newly written key so
+// +0x18 param row and group-3/4 resources match the new boss before activation.
+bool LoadPreparedRecordAssets(std::uintptr_t record) {
+  if (!SafeWrite<std::uint8_t>(record + kRecLoaded, 0)) return false;
+  for (int attempt = 0; attempt < 600; ++attempt) {
+    if (g.shutdown.load(std::memory_order_acquire) ||
+        g.missionDone.load(std::memory_order_acquire)) {
+      return false;
+    }
+    Sleep(5);
+    std::uint8_t loaded = 0, st = 0;
+    if (!SafeRead(record + kRecLoaded, loaded) ||
+        !SafeRead(record + kRecState, st)) {
+      return false;
+    }
+    if (st != 0) {
+      Log("asset reload aborted: record state became %u",
+          static_cast<unsigned>(st));
+      return false;
+    }
+    if (loaded == 1) {
+      Log("next boss assets loaded (flag118=1 after %d ms)", (attempt + 1) * 5);
+      return true;
+    }
+  }
+  Log("next boss asset reload timed out after 3000 ms; activating anyway");
+  return false;
 }
 
 bool PrepareRecordForNextBoss(int nextPhase) {
@@ -338,6 +405,9 @@ void ActivatePreparedRecord(const char* source) {
       static_cast<unsigned long long>(record), key, static_cast<unsigned>(state));
 
   activate(reinterpret_cast<void*>(record));
+  // Vanilla ShuraIkusaba::CreateBoss and Chara::Create both clear +0x126 after
+  // activateRecord (clears distance/auto-despawn check flag).
+  SafeWrite<std::uint8_t>(record + kRecCreateFlag, 0);
   SafeWrite<std::uint8_t>(record + kRecTierTraitSuppress, 0);
 
   std::uint8_t loaded = 0;
@@ -375,16 +445,24 @@ void TickTransition(std::uintptr_t record, std::uint8_t state, std::uint32_t key
   const int nextPhase = g.pendingPhase.load(std::memory_order_acquire);
   if (g.record.load(std::memory_order_acquire) == record &&
       FindTargetRecord() == record) {
-    Log("boss transition delay elapsed: activating phase %d key=0x%X", nextPhase,
-        g.activeKeys[nextPhase].load(std::memory_order_acquire));
-    if (PrepareRecordForNextBoss(nextPhase)) {
+    bool liveSpawned = false;
+    for (int attempt = 0; attempt < 2 && !liveSpawned &&
+                          !g.shutdown.load(std::memory_order_acquire);
+         ++attempt) {
+      Log("boss transition delay elapsed: activating phase %d key=0x%X "
+          "(attempt %d/2)",
+          nextPhase, g.activeKeys[nextPhase].load(std::memory_order_acquire),
+          attempt + 1);
+      if (!PrepareRecordForNextBoss(nextPhase)) break;
+      // Keep g.transitioning held through asset reload and live confirmation
+      // so RecordIsDieOrDying stays suppressed while the new boss initializes.
+      LoadPreparedRecordAssets(record);
       ActivatePreparedRecord("delayed");
       g.phase.store(nextPhase, std::memory_order_release);
       g.buffAppliedEntity.store(0, std::memory_order_release);
       if (g.clearLootOnNextBoss.load(std::memory_order_acquire)) {
         g.pendingLootClear.store(true, std::memory_order_release);
       }
-      bool liveSpawned = false;
       for (int i = 0; i < 100 && !g.shutdown.load(std::memory_order_acquire); ++i) {
         Sleep(50);
         std::uintptr_t ent = 0;
@@ -398,7 +476,7 @@ void TickTransition(std::uintptr_t record, std::uint8_t state, std::uint32_t key
             SafeRead(comp + kStatusSubobjectOffset + kStatusDeadFlag, deadFlag);
           }
         }
-        if (ent != 0 && st != 0 && deadFlag == 0) {
+        if (ent != 0 && st != 0 && deadFlag == 0 && hp > 0) {
           liveSpawned = true;
           Log("delayed boss live after %d ms: phase=%d entity=0x%llX state=%u "
               "hp=%u",
@@ -406,15 +484,22 @@ void TickTransition(std::uintptr_t record, std::uint8_t state, std::uint32_t key
               static_cast<unsigned>(st), hp);
           break;
         }
+        if ((i % 40) == 39) {
+          Log("waiting for delayed boss live (phase=%d): state=%u entity=0x%llX "
+              "hp=%u dead=%u",
+              nextPhase, static_cast<unsigned>(st),
+              static_cast<unsigned long long>(ent), hp, deadFlag);
+        }
       }
-      if (!liveSpawned) {
-        std::uint8_t st = 0;
-        std::uintptr_t ent = 0;
-        SafeRead(record + kRecState, st);
-        SafeRead(record, ent);
-        Log("delayed boss did NOT become live within 5s: state=%u entity=0x%llX",
-            static_cast<unsigned>(st), static_cast<unsigned long long>(ent));
-      }
+    }
+    if (!liveSpawned) {
+      std::uint8_t st = 0;
+      std::uintptr_t ent = 0;
+      SafeRead(record + kRecState, st);
+      SafeRead(record, ent);
+      Log("delayed boss did NOT become live after 2 attempts: state=%u "
+          "entity=0x%llX",
+          static_cast<unsigned>(st), static_cast<unsigned long long>(ent));
     }
   } else {
     Log("boss transition cancelled: record moved away");

@@ -32,9 +32,9 @@ BossKeys=...
 ```
 
 - 是否楼层之主房由游戏 `ShuraIkusaba` 状态里的 mode 决定：`3 = 楼层之主`，`2 = 阵将`，`1 = 开放场地`。
-- `FloorMasterOnly=1` 时只有 mode==3 的楼层之主房随机；mode==2 的阵将房不碰记录，原版 Boss 正常出场。即使设为 `0`（放开阵将房），也只碰修罗战场任务（`missionId=0x7B58`）的 mode 2/3 记录，**绝不碰 mode 1 开放场地和非修罗任务记录**。
+- `FloorMasterOnly=1` 时只有 mode==3 的楼层之主房随机；mode==2 的阵将房不碰记录，原版 Boss 正常出场。设为 `0` 时阵将房和楼层之主房都随机，但只碰修罗战场任务（`missionId=0x7B58`）的 mode 2/3 记录，**绝不碰 mode 1 开放场地和非修罗任务记录**。
 - 日志只写一份：`<游戏>/logs/BossRush.log`（统一与其他插件日志放在 `logs/` 目录，通过 `_MESSAGE` 输出，不在 `plugins/` 下另写日志文件）。
-- 每进一个楼层之主房重新抽 3 只，同房间内不重复；房间被重置（死亡/退出 Boss 门）后会重新抽。
+- 每进一个房间抽 `RandomPerRoom` 只依次出场；池子 key 数够时不重复抽取，池子小于 `RandomPerRoom` 时（例如只填 1 个 key 做测试）从池里继续按权重补足到 `RandomPerRoom` 只，保证连战只数不变。房间被重置（死亡/退出 Boss 门）后会重新抽。
 - 旧的固定顺序模式仍保留：`RandomPerRoom=0` 时按 `BossKeys` 顺序依次出场。
 
 ### Boss 抽取权重（随机模式）
@@ -85,8 +85,8 @@ key<TAB>英文名<TAB>中文名<TAB>日文名<TAB>来源
 4. 楼层之主房载入时从 `BossKeys` 池洗牌抽 N 只（默认 3），只预载这 N 只：写 key/打包 key、清零 `记录+0x118`，由游戏自身的逐记录加载器载入组-3 + 组-4 资源，最后把记录设回第一只。
 5. 扣血函数 inline hook：当前记录实体（`entity+0x3A0` 组件 `+0x38`）受到致命伤害时，按 `NextBossDelayMinSec`~`NextBossDelayMaxSec` 决定延迟：
    - 延迟为 0：立即把记录切到下一只并调用游戏自己的记录激活函数生成。
-   - 延迟 > 0：扣血 hook 里只记录 `pendingPhase` 和截止时间（不 Sleep，避免卡住游戏主线程），由 worker 线程等到时间后再重置记录休眠字段并调用 `activateRecord`。
-6. 延迟等待期间不能让原版脚本发现 Boss 已死。实测楼层之主脚本协程在 `CreateBoss` 后循环轮询 `Character::IsDieOrDying`（内部调用原生 `RecordIsDieOrDying(record)`，AOB 定位），Boss 一死立刻往下执行 `StopBossBGM → BossBattleModeEnd → UI::RequestMissionClearEffect` 等收尾并退出协程，后续 Boss 就会处于任务已通关状态无法攻击。插件因此 inline hook `RecordIsDieOrDying`：在非最后一只的延迟窗口内（`ShouldHoldBossDeath()`，带截止后 20 秒兜底过期）且查询的是当前目标记录 `g_record` 时返回 `false`，让脚本一直留在自己的等待循环里；下一只生成后记录已指向新活 Boss，自然继续返回 `false`。同时保留对原生 `SetMissionClear` 的兜底拦截。
+   - 延迟 > 0：扣血 hook 里只记录 `pendingPhase` 和截止时间（不 Sleep，避免卡住游戏主线程），由 worker 线程等到时间后再重置记录休眠字段、调用 `activateRecord` 并补 `record+0x126=0`（与原生 `ShuraIkusaba::CreateBoss` / `Chara::Create` 一致，清距离/自动停用检查标志）。每次激活后最多等 5 秒确认 Boss 存活（entity 非空、state 非 0、HP>0、dead=0），未存活会在保持拦截的前提下自动重试一次完整预载+激活（最多 2 轮）。
+6. 延迟等待期间不能让原版脚本发现 Boss 已死。实测楼层之主脚本协程在 `CreateBoss` 后循环轮询 `Character::IsDieOrDying`（内部调用原生 `RecordIsDieOrDying(record)`，AOB 定位），Boss 一死立刻往下执行 `StopBossBGM → BossBattleModeEnd → UI::RequestMissionClearEffect` 等收尾并退出协程，后续 Boss 就会处于任务已通关状态无法攻击。插件因此 inline hook `RecordIsDieOrDying`：在非最后一只的延迟窗口内（`ShouldHoldBossDeath()`，带截止后 30 秒兜底过期，覆盖两轮刷出确认）且查询的是当前目标记录 `g_record` 时返回 `false`，让脚本一直留在自己的等待循环里；下一只确认存活后 `transitioning` 才释放，自然继续返回 `false`。同时保留对原生 `SetMissionClear` 的兜底拦截。
 7. 最后一只不重新激活、也不拦截任务完成，交还原版死亡流程，正常弹出任务完成。
    - 掉落清理（`ClearLootOnNextBoss=1` 默认开）：等待期间掉落保留可捡，下一只刷出后由下一次游戏线程上的 hook 调 `loot_clear.cpp`（移植自 `Nioh3BossRematch`）清掉剩余未捡装备（不发给玩家）。
    - 楼层之主被动补齐（`EnsureLevelBossBuff=1` 默认开）：实测楼层之主的“仁王一難”（Status ID `0x40`）不在普通 buff 链里，而是难度特性标志驱动：`comp+0x37B4` 位图第 `0xB` 位（`0x800`）控制仁王一難覆盖图标，`comp+0x37B2` 是启用字节；而血条图标构建器（`0x1F31460`）还要求 **bit 14 或 bit 15（`0xC000`）至少有一位置上** 且 `comp+0x3110` 的 dword 为 0 才会生成该图标。此外当 `record+0x122 != 0` 时，游戏的周期检查（`0x3209C8` → `0x1B5A29C`）会每帧把 `comp+0x37B2` 清回 `0`；第 2、3 只由插件重新激活时 `record+0x122` 容易变成 `1`（阵将记录原生 `record+0x121` 也常为 0，不会触发 `ApplyTierParams`）。插件因此在重置记录时写 `record+0x121=1, +0x122=0`，并在第 2、3 只存活后的前 5 秒内（于 `RecordIsDieOrDying` / `applyDamage` 游戏线程 hook 内，100ms 节流）保持 `record+0x122 = 0`；若启用字节为 0 或 `0xC000` 门槛位缺失则调用一次原版 `ApplyTierParams`（幂等），再保持 `comp+0x37B2 = 1` 和 `0x800` 位，日志打 `level boss trait ensure` 供核对。

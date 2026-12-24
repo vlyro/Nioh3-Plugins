@@ -31,6 +31,7 @@ inline constexpr std::uintptr_t kRecActiveFlags = 0x112;
 inline constexpr std::uintptr_t kRecLoaded = 0x118;
 inline constexpr std::uintptr_t kRecTierTraitEligible = 0x121;
 inline constexpr std::uintptr_t kRecTierTraitSuppress = 0x122;
+inline constexpr std::uintptr_t kRecCreateFlag = 0x126;
 inline constexpr std::uintptr_t kRecTimerFlag = 0x17C;
 
 // Entity / status-object layout.
@@ -214,7 +215,7 @@ inline bool ShouldHoldBossDeath() {
   const std::int64_t deadline = g.delayDeadlineMs.load(std::memory_order_acquire);
   return g.enabled.load(std::memory_order_acquire) &&
          g.transitioning.load(std::memory_order_acquire) && deadline > 0 &&
-         NowSteadyMs() <= deadline + 20000;
+         NowSteadyMs() <= deadline + 30000;
 }
 
 }  // namespace bossrush

@@ -7,7 +7,7 @@
 
 - **只读分析优先**：用 `ReadProcessMemory`（RPM）读运行中的游戏内存分析代码与数据，不要下 CE 调试断点、不要外部线程调游戏实体/物理函数、不要整块转储几十 GB 或写超大内存 dump 文件。游戏 100GB+，大扫描请限制在 `.text` 段。
 - **磁盘上的 `Nioh3.exe` `.text` 是加密的**：反汇编和搜 AOB 必须读**运行中进程**的 `.text`；`.rdata` / `.pdata` 在磁盘上是明文，可用 `pefile` 读 `.pdata`（12 字节 `{beginRva, endRva, unwindRva}`）切函数边界、找函数引用。
-- **被 BossRush hook 的函数入口字节已被改写**：`applyDamage`、`setMissionClear`、`recordDieOrDying` 这三个函数在插件加载后序言被 inline hook 覆盖。用 AOB 脚本重扫地址时，要么**先临时移走 `plugins/BossRush.dll` 再启动游戏**，要么在 Hook 安装前扫，否则这 3 个函数会因入口字节被改而扫不到。
+- **被 BossRush hook 的函数入口字节已被改写**：`applyDamage`、`setMissionClear`、`recordDieOrDying`、`spawnFactory`（`0x3C2924`）这四个函数在插件加载后序言被 inline hook 覆盖。用 AOB 脚本重扫地址时，要么**先临时移走 `plugins/BossRush.dll` 再启动游戏**，要么在 Hook 安装前扫，否则这 4 个函数会因入口字节被改而扫不到。
 - **只本地提交、不推送**：提交只包含 `plugins/BossRush` 下的文件，不要顺手提交工作区里 `MeshTokenProbe`、`Nioh3ModLoader` 等其他插件的改动。
 - **构建与部署**：游戏运行时会锁住 `BossRush.dll`，导致编译最后一步 `cmake -E copy` 报错（编译本身已成功但旧 DLL 仍在游戏里）。必须先正常退出游戏再执行：
   ```bash
@@ -37,8 +37,9 @@ BossRush 对**代码地址**有双层保护，对**结构体字段偏移**没有
 | `main.cpp` | 插件入口、`BossRush.ini` 读取、启动两个 worker 线程 | 基本不用动 |
 | `include/bossrush.h` | 全部结构体字段偏移常量、`State` 全局状态、`SafeRead/SafeWrite`、`ShouldHoldBossDeath`、`NextRandom` | **最常改**：record / comp 偏移 |
 | `src/resolver.cpp` | `ResolveCodeAddress`（AOB + RVA 原地校验）、`MatchIdaPatternAt` | 一般不改（pattern 上限 256 字节） |
-| `src/hooks.cpp` | 6 个函数的 AOB 字符串与兜底 RVA、RIP 全局偏移、3 个 inline hook（`applyDamage`、`SetMissionClear`、`RecordIsDieOrDying`） | 函数 AOB / 兜底 RVA / RIP 偏移 / 死亡检测参数 |
-| `src/records.cpp` | 记录查找 `FindTargetRecord`、Shura 模式读取、预载 `PreloadAllKeys`、切下一只 `PrepareRecordForNextBoss` / `ActivatePreparedRecord` / `TickTransition`、仁王一難保持 `EnsureLevelBossBuffApplied`、房间状态机 `RecordWorker` | 记录字段、切换时清零字段、预载等待字段 |
+| `src/hooks.cpp` | 10 个函数的 AOB 字符串与兜底 RVA、RIP 全局偏移、5 个 inline hook（`applyDamage`、`SetMissionClear`、`RecordIsDieOrDying`、`spawnFactory`、`syncRecordKey`）以及仅解析函数指针直接调用的 `activateRecord` / `applyTierParams` / `deactivateRecord` | 函数 AOB / 兜底 RVA / RIP 偏移 / 死亡检测参数 |
+| `src/boss_draw.cpp` | 按权重抽本房 Boss 序列并做抽中权重衰减 `SelectActiveBosses`（无 AOB/RVA） | 纯配置逻辑 |
+| `src/records.cpp` | 记录查找 `FindTargetRecord`、Shura 模式读取、预载 `PreloadAllKeys`、切下一只 `PrepareRecordForNextBoss`（开头若发现 `record->entity` 旧实体句柄未回收，先调原生 `deactivateRecord` `0x1E388F4` 释放再写 key，防 `activateRecord` 复用死实体）/ `ActivatePreparedRecord` / `TickTransition`、仁王一難保持 `EnsureLevelBossBuffApplied`、房间状态机 `RecordWorker` | 记录字段、`deactivateRecord` AOB/RVA（在 `hooks.cpp`）、切换时清零字段、预载等待字段 |
 | `src/loot_clear.cpp` | 4 个掉落迭代/删除函数 pattern 与 RVA、`mgrSlot` 定位、`ClearOnce` 遍历删除 | 4 个 pattern/RVA、`killMgr` 调用特征、`p - 0xE0` 与类型掩码 |
 | `tools/update_bosskeys.py` | 从游戏 LFM 数据重建 Boss 池 `BossKeys` | Boss 名录/chara 表结构变化时看 |
 
@@ -49,7 +50,7 @@ BossRush 对**代码地址**有双层保护，对**结构体字段偏移**没有
 
 ## 3. v3.0.2.0 代码地址与兜底 RVA 清单
 
-### 3.1 主模块 6 个函数（定义在 `src/hooks.cpp`）
+### 3.1 主模块 10 个函数（定义在 `src/hooks.cpp`，5 个 inline hook + 3 个解析直调 + 2 个取全局）
 
 | 名称常量 / 日志名 | 作用与调用方式 | v3.0.2.0 RVA | 安装方式 | 关键特征 |
 |---|---|---|---|---|
@@ -59,6 +60,9 @@ BossRush 对**代码地址**有双层保护，对**结构体字段偏移**没有
 | `isLevelBossMode` | `Mission::ShuraIkusaba::IsLevelBossMode` 包装；插件只用 RIP 位移推 `shuraGlobal` | `0x26630D4` | 不 hook，只取 RIP 全局 | Shura 全局 disp 在 `+0x3D`，RIP 末尾 `+0x41` |
 | `setMissionClear` | 原生任务通关函数 `void(uint32_t missionId)`（Shura 实测不调用它，仅兜底保险） | `0x1E365D0` | inline hook（`HookSetMissionClearFlag`） | 等待期若被调用则拦截并打 `suppressed mission clear` |
 | `recordDieOrDying` | `bool RecordIsDieOrDying(record*)`：entity 为空返回 `record+0x11B`，否则尾调 entity 死亡状态查询 | `0x738608` | inline hook（`HookRecordIsDieOrDying`） | 由 `Character::IsDieOrDying` 脚本 handler（v3.0.2.0 RVA `0x738470`）调用 |
+| `spawnFactory` | `void* (params*)`（**单参数**，调用方 `rcx` = `params`；函数入口 `mov rdx, rcx` 再把 `rcx` 换成工厂管理器后跳内部实现 `0x3C2AA8`，**hook 若误写成双参数 `(mgr, params)` 会读到 `rdx` 垃圾值导致永不匹配**）：底层角色生成工厂（`params+0x00` = `u32` 生成 key，`params+0x04` = `u32` 生成 recordId），返回实体指针 | `0x3C2924` | inline hook（`HookSpawnFactory`，兜底） | 全模块仅 25 个 E8 调用点，汇入自 `spawnById`（`0x1E26C51` 调它）、记录更新器生成包装 `0x6F42F8`（`0x6F4362` 调它）等。仅当 `paramRecId` 匹配且 `params->key != CurrentPhaseBossKey` 时才临时替换并恢复原参数（主路径 `record->key` 已是阶段 key，故 `params+0` 全程不被改动） |
+| `syncRecordKey` | `void SyncRecordKeyFromSource(record*)`：从 `record+0x98/+0xA8`（`+4`）或 `+0xB8`（`+0`）取初始 key，写 `record+0x28` 与 `+0x30` packedKey，不改 `+0x118` loaded | `0x1E3C2D0` | inline hook（`HookSyncRecordKeyFromSource`） | AOB `48 83 EC 28 48 8B 81 98 00 00 00 48 85 C0 74 ?? ...`（已验证全 `.text` 唯一）；全 `.text` 唯一直接调用点 `0x4AD53E`（批重置 `0x4ACEC8` 内）。先调原函数，再对 `g.record` 且 `enabled && preloaded && !missionDone` 写入当前阶段 Boss key（`+0x28` 与 `+0x30 = 0x300000000\|key`），保证 `spawnById` 后续初始化与实体 key 一致 |
+| `deactivateRecord` | `void DeactivateRecord(record*)`：释放 `record->entity` 句柄（`0x158CA8`）、通知管理器并置 `loaded=0, state=0, +0x126=0` | `0x1E388F4` | 仅解析地址直接调用（不 hook） | 在 `PrepareRecordForNextBoss` 开头若旧 `entity` 句柄残留则调用它清理，防 `activateRecord` 复用死实体 |
 
 补充参考（插件不直接调用，逆向时用得上）：
 - `spawnById` 内部用 RIP 读 `48 8B 0D disp32`（`[rip+31]` 位置，`+35` 结束），得出全局变量地址 `recordMgrGlobal`。
@@ -86,15 +90,17 @@ BossRush 对**代码地址**有双层保护，对**结构体字段偏移**没有
 | `+0x20` | `u32` | 记录 ID（应与表里的 `id` 一致，楼层之主为 `0xDC0`） | `FindTargetRecord` |
 | `+0x24` | `u32` | missionId（修罗战场为 `0x7B58`；插件要求非 0） | `FindTargetRecord` |
 | `+0x28` | `u32` | **Boss 的 group-3 key**（如 `0xB68FA`） | `WriteRecordKey` |
+| `+0x98, +0xA8, +0xB8` | `ptr` | **出生来源描述指针**：`+0xB8` 指向的 dword 即初始 key（`+0x98/+0xA8` 指向结构的 `+4` 处是 key）。原生 `SyncRecordKeyFromSource`（`0x1E3C2D0`）据此把 `+0x28` key 改回初始值。**插件绝不写这三个指针本身或其指向的共享内存**；插件 hook `SyncRecordKeyFromSource` 在原函数跑完后把 `+0x28/+0x30` 改写为当前阶段 Boss key（`spawnFactory` 只作兜底），保证刷出 Boss 为当前阶段 key | 只读（源指针） |
 | `+0x30` | `u64` | **packedKey** = `0x300000000 \| key`（group 3 标记） | `WriteRecordKey` |
 | `+0x52` | `u8` | 状态：`0=休眠`、`1=加载中`、`2=活跃` | 全程核心状态 |
 | `+0x112` / `+0x113` | `u8` | 激活标志（`activateRecord` 会写 `+0x112=1, +0x113=0`）；重置时清 0 | `PrepareRecordForNextBoss` |
-| `+0x118` | `u8` | 资源已加载标志：写 key 后清零，游戏加载器载入完写回 `1` | `PreloadAllKeys` |
+| `+0x118` | `u8` | 资源已加载标志：写 key 后清零，游戏加载器载入完写回 `1`；非死亡重置后 `syncRecordKey` 保持 key 为已预载的阶段 key，worker 不再清它也不再 1.8s 兜底预刷（只写回 key 并清 `+0x11A/+0x11B`，等玩家再触发由原生脚本现场刷出） | `PreloadAllKeys` |
 | `+0x11A` / `+0x11B` | `u8` | 状态标志字节；`+0x11B` 被 `RecordIsDieOrDying` 在 entity 为空时返回；重置时清 0 | `records.cpp` |
+| `+0x11D` | `u8` | **原生区域重载/重置标志（原生活跃 Boss 记录上为 `1`）**：`0x4ACEC8` 第一遍循环（`0x4AD06B`）检查 `+0x11D != 0`（或描述符 `+0x08 & 2`）时，调 `0x158CA8` 释放实体句柄并调 `0xA8828C`（清 `+0x112/+0x113/+0x11A`），使记录短暂退回 `state=0`（`entity=0, loaded=1, key` 不变），随后原生重刷满血 Boss 回 `state=2`。**绝不可清零 `+0x11D`**（插件曾强制清 0 导致传送回家再回来旧 Boss 不被原生重置而残留原地）。纯原版只读基准已验证该 `2→0(ent=0,100ms)→2(满血)` 时序 | 只读 / 不可写铁律 |
 | `+0x12B` / `+0x12E` / `+0x17C` | `u8` | 休眠重置时清 0 的计时/状态标志 | `PrepareRecordForNextBoss` |
 | `+0x121` | `u8` | 难度特性（tier/一難）资格标记（原生 `0x1E40F34` 会给 `0xDC0` 置 1；`0x6F5748` 检查它来决定是否跑 `ApplyTierParams`）；楼层之主记录原本就是 1，阵将记录常为 0，插件在 `PrepareRecordForNextBoss` 里写 1 | `PrepareRecordForNextBoss` |
 | `+0x122` | `u8` | **仁王一難压制字节**：非 0 时游戏周期函数强制清 `comp+0x37B2=0`；插件在重置、激活后、以及游戏线程 hook 里清 0 | `EnsureLevelBossBuffApplied` |
-| `+0x126` | `u8` | 距离/自动停用检查标志：原生 `ShuraIkusaba::CreateBoss`（RVA `0x262EBC4`）和 `Chara::Create` 在 `call activateRecord` 后都会写 `mov byte [record+0x126], 0`。记录管理器循环 `0xEE31F0` 在 `+0x126 != 0` 且距离超阈值时会调 `0x1E388F4` 停用记录（内部走 `Chara::Delete`）。插件在 `ActivatePreparedRecord` 里 `activate` 后补写 `0`（`kRecCreateFlag`） | `ActivatePreparedRecord` |
+| `+0x126` | `u8` | 距离/区域重置停用请求标志：原生 `ShuraIkusaba::CreateBoss`（RVA `0x262EBC4`）和 `Chara::Create` 在 `call activateRecord` 后都会写 `mov byte [record+0x126], 0`。记录管理器循环 `0xEE31F0`（`0xEE330F`/`0xEE3342`）在 `+0x126 != 0` 且距离超阈值时、以及 `0x4ACEC8`（`0x4AD0A2`→`0x4AD0AE`）在 `+0x126 != 0` 时都会调 `0x1E388F4` 停用记录（释放实体、`+0x118=0`、`state=0`）。插件**只在** `ActivatePreparedRecord` 里 `activate` 后补写一次 `0`（`kRecCreateFlag`），**worker 绝不清它**（否则传送回家再回来 Boss 仍活着、门外显示血条名字） | `ActivatePreparedRecord` |
 
 楼层之主记录 ID：`0xDC0`（`kFloorMasterRecordId`）。`mode=3` 的楼层之主房原版 `ShuraIkusaba::CreateBoss` 固定激活 `0xDC0`；`0xDBA` / `0xDB9` 属于 `mode=2` 阵将房（`0xDB6..0xDBF` 一组）。若游戏更新改了楼层之主记录 ID，改 `include/bossrush.h` 的 `kFloorMasterRecordId`。
 
@@ -172,6 +178,7 @@ count   = *(wrapper + 8)           // u64 元素数（插件要求 1..4096）
 | 打死 Boss 完全不进入下一只（原版又刷别的或卡死） | `applyDamage` 原型或 `status` 指针层级变了（`comp+0x3A0` / `comp+0x38`），或 `kStatusHp`/`kStatusDeadFlag` 偏移变了 | 用 CE 内存查看（只读，不设断点）确认 Boss 实体 `+0x3A0` 指向的对象、`+0x38` 子对象、HP 所在位置；确认 `applyDamage` hook 有没有被触发（临时看 `record state` 日志或打一条计数日志） |
 | 第 1 只死后立刻弹“任务完成”，第 2 只无法打 | `recordDieOrDying` AOB 失效/RVA 变了，或脚本协程改成直接调 entity 死亡查询而不走 `RecordIsDieOrDying` | 先核对 `recordDieOrDying` hook 是否安装成功；反汇编脚本 handler `Character::IsDieOrDying`（v3.0.2.0 RVA `0x738470`）确认它调的是哪个查询函数，必要时 hook 那个更底层的死亡查询函数（注意只对本记录/本 Boss 且只在延迟窗口内返回 false） |
 | 第 2/3 只刷出后很快报错或卡死、不进入下一状态 | `PrepareRecordForNextBoss` 写的休眠标志字节（`+0x112/+0x113/+0x11A/+0x11B/+0x12B/+0x12E/+0x17C`）在新版偏移变了，残留旧状态导致 `activateRecord` 不重建 | 对比一次原版 Boss 死亡回收后 `record` 的 0x180 字节内容与插件重置后的差异，只调整这些**字节**标志位偏移（绝不清指针槽！）；日志看 `activation returned (delayed)` 的 `state/loaded/entity` |
+| 刷出的是原版初始 Boss 而非随机 Boss（或批重置/传送重刷后变回原版 Boss），或某次原生刷怪路径没走到 `spawnFactory`（RVA `0x3C2924`）导致没换 key | `spawnFactory` AOB/RVA 失效或参数布局（`params+0` key、`params+4` recordId）变了；或某条生成路径绕过了 `0x3C2924`（如直接调工厂内部目标） | 确认启动日志有 `installed spawnFactory hook` 且无 `entry mismatch`，触发/传送重刷时看有无 `spawn factory: recordId=... key 0x... -> 0x...`。若版本更新：①用 `0x1E26BB0`（`spawnById`）里 `mov edx,[rec+0x28]` 之后构造参数块并 `call` 的目标定位 `0x3C2924`（并核对 `0x6F42F8` 内 `call` 也指向它）；②在 `0x3C2924` 的直接调用点里核对 `spawnById`/`0x6F42F8` 来源；③核对 `params+4` 的 recordId 与 `record+0x20` 一致；④传送重刷若出现“换 key 成功但 Boss 站着不动/不战斗”，检查 `syncRecordKey` hook 是否装上、`spawn factory` 日志里 `key` 前后是否相等（经 `spawnById` 时 `caller` 恒为 `0x1E26C56`；要区分 `spawnById` 的上层来源看其两个直接调用点：`0x4AD56B` 是 `0x4ACEC8` 立即预刷，`0x1B330DA` 是 `0x1F5FBC` 正常生成路径）。**切勿**用“写 `record+0x28` 后过一段时间再改回”的时间窗补丁（会与原生重刷错拍），也绝不可清 `+0x11D` |
 | 第 2/3 只没有仁王一難图标（日志有 `level boss trait ensure`） | `record+0x122` 或 `comp+0x37B2/0x37B4` 偏移变了；或 `0xB` 位含义变了 | 看日志里 `bits` 读数是否合理（正常应是 `0x8xxx` 或 `0x4xxx` 附近，而不是离谱的大数）；找新的清启用字节的函数（v3.0.2.0 的 `0x1B5A29C` 与 `0x6F831E` 等写 `+0x37B2` 的位置，按特征搜 `C6 8? B2 37 00 00 00` 类机器码）重新确认三个字段偏移 |
 | 下一只出来后掉落没清 / `loot_clear` 报 `disabled` / `not uniquely identified` | 4 个 pattern 或 RVA 失效，或 `RcxGlobalsBeforeCall` 找不到 `mov rcx,[rip]`（比如改成用别的寄存器装 manager 槽位） | 用脚本重定位 `kill`（唯一匹配最好找）；若 `remove calls on mgr=0`，反汇编 `kill` 的调用点看加载全局槽位用了哪个寄存器，修改 `RcxGlobalsBeforeCall` 匹配（如 `48 8B 1D` = `mov rbx` 对应使用寄存器校验）；若清理范围不对查 `p - 0xE0` 与 `(ty & 0xFFFFFFF0) == 0x10` |
 
@@ -196,6 +203,15 @@ v3.0.2.0 曾出现“最后一只打完弹出任务完成后偶尔崩溃”。�
 - **连战只数恒定**：`SelectActiveBosses` 产生的 `activeCount` 必须等于 `min(RandomPerRoom, kMaxBossKeys)`（`RandomPerRoom>0` 时），绝不能再乘 `poolCount` 上限；否则小 `BossKeys` 池会把非最后一只误判成最终 Boss 直接通关。
 - **激活后对齐原生 `CreateBoss` 收尾**：`ActivatePreparedRecord` 在调完 `activateRecord` 后必须写 `record+0x126 = 0`（`kRecCreateFlag`），并清 `record+0x122`（仁王一難压制字节）。延迟切下一只在确认新 Boss 存活（`entity!=0 && state!=0 && dead==0 && hp>0`）之前绝不释放 `g.transitioning`。
 - **单一日志文件**：`Log()` 只调 `_MESSAGE` 写到 `<游戏>/logs/BossRush.log`（统一放在 logs 目录），不在 `plugins/` 下另写日志文件。
+
+### 5.7 传送回家 / 非死亡重置与生成管线（v3.0.2.0 已实机验收）
+
+- **生成调用链与 key 一致性**：`spawnById`（`0x1E26BB0`）从 `[rec+0x28]` 取 key 放进栈上 `params+0`（`params+4 = recordId`），在 `0x1E26C51` 调单参数工厂 `0x3C2924`（返回地址 `0x1E26C56`）。工厂返回后 `spawnById` 在 `0x1E26C67` **再次读取 `params+0`** 调 `0x21D458` 取参数行做后续初始化。所以**不能只临时改 `params+0` 再恢复**：否则工厂建出的是随机 Boss，而 `spawnById` 后续拿原版 key 参数初始化，实体站着不动。另外 `SetRecordEntity`（`0x6F6B10`）会把 `record+0x28/+0x30` 回写为实体的 key/packedKey。
+- **`0x4ACEC8` 批重置（warp 状态机第 1 步调用，全模块唯一调用点 `0x7CABD7`）**：第一遍释放 `+0x11D != 0` 记录的实体句柄并调 `0xA8828C`（清 `+0x112/+0x113/+0x11A`）；第二遍 `0x4AD53E` 调 `SyncRecordKeyFromSource` 还原初始 key，随后若 `rsi`（`record->entity` 快照）非 0 且 `RecordIsDieOrDying` 为假，走 `0x4AD56B spawnById` 立即预刷；若 `rsi==0`（`0x4AD543`）则**跳过立即预刷，把记录留在 `state=0, entity=0` 休眠**，等脚本触发时由 `ShuraIkusaba::CreateBoss`（`0x262EBC4` → `activateRecord` → `activateStep2` → `0x1F5FBC` → `+0xB8` 分支 `0x1B330DA` 调 `spawnById`）现场刷出。
+- **插件现行做法（已实测通过）**：
+  1. `HookSyncRecordKeyFromSource` 先调原函数，再把目标记录的 `+0x28` 与 `+0x30`（`0x300000000 | key`）写成当前阶段 Boss key（`transitioning` 时取 `pendingPhase`），因此 `record->key`、`params+0`、实体 key、`SetRecordEntity` 回写 key 全程一致，`spawnById` 不做任何参数修改（`spawnFactory` 只在 key 仍不一致的其他路径兜底）。
+  2. 非死亡重置使记录回到 `entity==0 && state<=1` 时，`RecordWorker` **只写回 `key/packedKey` 并清 `+0x11A/+0x11B`（保证 `RecordIsDieOrDying` 为 false，脚本触发能调 `activateRecord`），让记录保持休眠等玩家再触发原生现场刷 Boss**。绝不可在这里提前兜底 `activateRecord` 把 Boss 刷进空房间（否则玩家回家再回来 Boss 已经站在那、且非触发时刷出）。
+  3. 同一记录内非死亡重置**不改变 `phase`、不重抽 Boss**；只有记录指针变化或 Shura 楼层变化才 `resetTracking()` 重抽预载。`+0x11D` 绝不可清，`+0x126` 不由 worker 周期写。
 
 
 
@@ -234,6 +250,14 @@ TARGETS = [
      "48 8B C4 48 89 58 08 48 89 68 10 48 89 70 18 48 89 78 20 41 54 41 56 41 57 48 81 EC B0 00 00 00 8B F9 8B D1 48 8B 0D ?? ?? ?? ?? 48 8B 09 E8"),
     ("recordDieOrDying", 0x738608,
      "48 8B 01 48 85 C0 75 ?? 8A 81 1B 01 00 00 C3 48 8B C8 E9 ?? ?? ?? ??"),
+    ("spawnFactory", 0x3C2924,
+     "48 8B D1 48 8B 0D ?? ?? ?? ?? 48 85 C9 0F 85 ?? ?? ?? ?? 33 C0 C3 CC CC 83 7A 04 00"),
+    ("syncRecordKey", 0x1E3C2D0,
+     "48 83 EC 28 48 8B 81 98 00 00 00 48 85 C0 74 ?? 8B 50 04 EB ?? 48 8B 81 A8 00 00 00 48 85 C0 75 ?? 48 8B 81 B8 00 00 00 48 85 C0 74 ?? 8B 10 E8 ?? ?? ?? ?? 48 83 C4 28 C3"),
+    ("deactivateRecord", 0x1E388F4,
+     "40 53 48 83 EC 20 48 8B D9 E8 ?? ?? ?? ?? 80 B9 18 01 00 00 00"),
+    ("applyTierParams", 0x2303FD4,
+     "48 85 C9 0F 84 ?? ?? ?? ?? 48 8B C4 48 89 58 08 48 89 68 10 48 89 70 20 44 88 40 18 57 41 54 41 55"),
     # loot_clear.cpp 的 4 个函数（字节序列版见下方）
 ]
 

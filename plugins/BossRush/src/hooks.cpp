@@ -56,9 +56,45 @@ constexpr const char kApplyTierParamsPattern[] =
     "44 88 40 18 57 41 54 41 55";
 constexpr std::uintptr_t kApplyTierParamsRva = 0x2303FD4;
 
+// Low-level character spawn factory entry (single argument: rcx = params, where
+// params+0x00 is u32 spawn key and params+0x04 is u32 spawn record ID). Entry
+// itself moves params to rdx, loads factory mgr into rcx and jumps to 0x3C2AA8.
+constexpr const char kSpawnFactoryPattern[] =
+    "48 8B D1 48 8B 0D ?? ?? ?? ?? 48 85 C9 0F 85 ?? ?? ?? ?? "
+    "33 C0 C3 CC CC 83 7A 04 00";
+constexpr std::uintptr_t kSpawnFactoryRva = 0x3C2924;
+
+// Restores record+0x28/+0x30 to initial source key without touching +0x118.
+constexpr const char kSyncRecordKeyPattern[] =
+    "48 83 EC 28 48 8B 81 98 00 00 00 48 85 C0 74 ?? 8B 50 04 EB ?? "
+    "48 8B 81 A8 00 00 00 48 85 C0 75 ?? 48 8B 81 B8 00 00 00 48 85 C0 74 ?? "
+    "8B 10 E8 ?? ?? ?? ?? 48 83 C4 28 C3";
+constexpr std::uintptr_t kSyncRecordKeyRva = 0x1E3C2D0;
+
+constexpr const char kDeactivateRecordPattern[] =
+    "40 53 48 83 EC 20 48 8B D9 E8 ?? ?? ?? ?? 80 B9 18 01 00 00 00";
+constexpr std::uintptr_t kDeactivateRecordRva = 0x1E388F4;
+
 safetyhook::InlineHook g_applyDamageHook;
 safetyhook::InlineHook g_setMissionClearHook;
 safetyhook::InlineHook g_recordDieOrDyingHook;
+safetyhook::InlineHook g_spawnFactoryHook;
+safetyhook::InlineHook g_syncRecordKeyHook;
+
+std::uint32_t CurrentPhaseBossKey(std::uint32_t fallbackKey) {
+  const std::uint32_t count = g.activeCount.load(std::memory_order_acquire);
+  int idx = g.phase.load(std::memory_order_acquire);
+  if (g.transitioning.load(std::memory_order_acquire)) {
+    const int pend = g.pendingPhase.load(std::memory_order_acquire);
+    if (pend >= 0 && pend < static_cast<int>(count)) idx = pend;
+  }
+  const std::uint32_t want =
+      (idx >= 0 && static_cast<std::uint32_t>(idx) < count &&
+       static_cast<std::uint32_t>(idx) < kMaxBossKeys)
+          ? g.activeKeys[idx].load(std::memory_order_acquire)
+          : 0;
+  return want != 0 ? want : fallbackKey;
+}
 
 bool HookApplyDamage(void* status, int damage, std::uint8_t flagR8,
                      std::uint8_t flagR9) {
@@ -158,6 +194,76 @@ bool HookRecordIsDieOrDying(void* record) {
     return false;
   }
   return result;
+}
+
+void* HookSpawnFactory(void* params) {
+  const FnSpawnFactory original =
+      g.origSpawnFactory.load(std::memory_order_acquire);
+  if (original == nullptr) return nullptr;
+
+  const std::uintptr_t paramAddr = reinterpret_cast<std::uintptr_t>(params);
+  const std::uintptr_t targetRec = g.record.load(std::memory_order_acquire);
+  std::uint32_t paramRecId = 0, targetRecId = 0, origParamKey = 0;
+  if (paramAddr != 0) SafeRead(paramAddr + 4, paramRecId);
+  if (targetRec != 0) {
+    SafeRead(targetRec + 0x20, targetRecId);
+    SafeRead(paramAddr, origParamKey);
+  }
+  const bool isTarget =
+      (paramAddr != 0 && paramRecId != 0 && paramRecId == targetRecId);
+  bool swapKey = false;
+  std::uint32_t wantKey = origParamKey;
+  if (isTarget && g.enabled.load(std::memory_order_acquire) &&
+      g.preloaded.load(std::memory_order_acquire) &&
+      !g.missionDone.load(std::memory_order_acquire)) {
+    // Fallback only: normal paths already carry wantKey via record+0x28.
+    wantKey = CurrentPhaseBossKey(origParamKey);
+    swapKey = (wantKey != origParamKey);
+  }
+
+  if (swapKey) SafeWrite<std::uint32_t>(paramAddr, wantKey);
+  void* ent = original(params);
+  if (swapKey) SafeWrite<std::uint32_t>(paramAddr, origParamKey);
+  if (isTarget) {
+    const std::uintptr_t caller = reinterpret_cast<std::uintptr_t>(_ReturnAddress());
+    const std::uintptr_t exeBase = g.exeBase.load(std::memory_order_acquire);
+    Log("spawn factory: recordId=0x%X key 0x%X -> 0x%X (preloaded=%d phase=%d "
+        "trans=%d ent=0x%llX caller=0x%llX)",
+        paramRecId, origParamKey, wantKey,
+        static_cast<int>(g.preloaded.load(std::memory_order_acquire)),
+        g.phase.load(std::memory_order_acquire),
+        static_cast<int>(g.transitioning.load(std::memory_order_acquire)),
+        static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(ent)),
+        static_cast<unsigned long long>(caller >= exeBase ? caller - exeBase
+                                                          : caller));
+  }
+  return ent;
+}
+
+void HookSyncRecordKeyFromSource(void* record) {
+  const FnSyncRecordKey original =
+      g.origSyncRecordKey.load(std::memory_order_acquire);
+  if (original != nullptr) original(record);
+
+  const std::uintptr_t rec = reinterpret_cast<std::uintptr_t>(record);
+  if (rec == 0 || !g.enabled.load(std::memory_order_acquire) ||
+      !g.preloaded.load(std::memory_order_acquire) ||
+      g.missionDone.load(std::memory_order_acquire) ||
+      rec != g.record.load(std::memory_order_acquire)) {
+    return;
+  }
+  std::uint32_t srcKey = 0;
+  if (!SafeRead(rec + kRecKey, srcKey)) return;
+  const std::uint32_t wantKey = CurrentPhaseBossKey(srcKey);
+  if (wantKey != srcKey) {
+    const std::uint64_t packed =
+        kPackedGroup3Base | static_cast<std::uint64_t>(wantKey);
+    if (SafeWrite<std::uint32_t>(rec + kRecKey, wantKey) &&
+        SafeWrite<std::uint64_t>(rec + kRecPackedKey, packed)) {
+      Log("sync record key: source 0x%X -> phase key 0x%X (phase=%d)",
+          srcKey, wantKey, g.phase.load(std::memory_order_acquire));
+    }
+  }
 }
 
 bool ReadRipGlobal(std::uintptr_t func, std::size_t dispOffset,
@@ -300,23 +406,80 @@ void InstallerThread() {
         }
       }
 
+      if (!g.spawnFactoryHooked.load(std::memory_order_acquire)) {
+        const std::uintptr_t fn = ResolveCodeAddress(
+            "spawnFactory", kSpawnFactoryPattern, kSpawnFactoryRva, ambiguous);
+        if (ambiguous) return;
+        if (fn != 0) {
+          auto hook = safetyhook::create_inline(
+              reinterpret_cast<void*>(fn),
+              reinterpret_cast<void*>(&HookSpawnFactory));
+          if (hook) {
+            g.origSpawnFactory.store(
+                reinterpret_cast<FnSpawnFactory>(hook.trampoline().address()),
+                std::memory_order_release);
+            g_spawnFactoryHook = std::move(hook);
+            g.spawnFactoryHooked.store(true, std::memory_order_release);
+            Log("installed spawnFactory hook at 0x%llX",
+                static_cast<unsigned long long>(fn));
+          }
+        }
+      }
+
+      if (!g.syncRecordKeyHooked.load(std::memory_order_acquire)) {
+        const std::uintptr_t fn = ResolveCodeAddress(
+            "syncRecordKey", kSyncRecordKeyPattern, kSyncRecordKeyRva, ambiguous);
+        if (ambiguous) return;
+        if (fn != 0) {
+          auto hook = safetyhook::create_inline(
+              reinterpret_cast<void*>(fn),
+              reinterpret_cast<void*>(&HookSyncRecordKeyFromSource));
+          if (hook) {
+            g.origSyncRecordKey.store(
+                reinterpret_cast<FnSyncRecordKey>(hook.trampoline().address()),
+                std::memory_order_release);
+            g_syncRecordKeyHook = std::move(hook);
+            g.syncRecordKeyHooked.store(true, std::memory_order_release);
+            Log("installed syncRecordKey hook at 0x%llX",
+                static_cast<unsigned long long>(fn));
+          }
+        }
+      }
+
+      if (g.deactivateRecord.load(std::memory_order_acquire) == nullptr) {
+        const std::uintptr_t fn = ResolveCodeAddress(
+            "deactivateRecord", kDeactivateRecordPattern, kDeactivateRecordRva,
+            ambiguous);
+        if (ambiguous) return;
+        if (fn != 0) {
+          g.deactivateRecord.store(reinterpret_cast<FnDeactivateRecord>(fn),
+                                   std::memory_order_release);
+          Log("resolved deactivateRecord=0x%llX",
+              static_cast<unsigned long long>(fn));
+        }
+      }
+
       if (g.recordMgrGlobal.load(std::memory_order_acquire) != 0 &&
           g.shuraGlobal.load(std::memory_order_acquire) != 0 &&
           g.activateRecord.load(std::memory_order_acquire) != nullptr &&
+          g.deactivateRecord.load(std::memory_order_acquire) != nullptr &&
           g.applyDamageHooked.load(std::memory_order_acquire) &&
           g.setMissionClearHooked.load(std::memory_order_acquire) &&
-          g.recordDieOrDyingHooked.load(std::memory_order_acquire)) {
+          g.recordDieOrDyingHooked.load(std::memory_order_acquire) &&
+          g.spawnFactoryHooked.load(std::memory_order_acquire) &&
+          g.syncRecordKeyHooked.load(std::memory_order_acquire)) {
         Log("all code hooks ready");
         return;
       }
 
       if (++missingLogs % 20 == 0) {
         Log("still resolving/installing hooks (recordMgr=%d shura=%d activate=%d "
-            "apply=%d clear=%d die=%d)",
+            "apply=%d clear=%d die=%d spawn=%d syncKey=%d)",
             g.recordMgrGlobal.load() != 0, g.shuraGlobal.load() != 0,
             g.activateRecord.load() != nullptr,
             g.applyDamageHooked.load(), g.setMissionClearHooked.load(),
-            g.recordDieOrDyingHooked.load());
+            g.recordDieOrDyingHooked.load(), g.spawnFactoryHooked.load(),
+            g.syncRecordKeyHooked.load());
       }
       Sleep(500);
     }

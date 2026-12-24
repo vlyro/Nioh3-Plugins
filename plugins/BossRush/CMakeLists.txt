@@ -6,6 +6,7 @@ configure_plugin_project(${PROJECT_NAME})
 target_sources(${PROJECT_NAME} PRIVATE
     main.cpp
     src/hooks.cpp
+    src/boss_draw.cpp
     src/records.cpp
     src/resolver.cpp
     src/loot_clear.cpp

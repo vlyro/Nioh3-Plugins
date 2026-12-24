@@ -57,6 +57,9 @@ using FnApplyDamage = bool (*)(void* status, int damage, std::uint8_t flagR8,
 using FnActivateRecord = void (*)(void* record);
 using FnSetMissionClear = void (*)(std::uint32_t missionId);
 using FnRecordDieOrDying = bool (*)(void* record);
+using FnDeactivateRecord = void (*)(void* record);
+using FnSpawnFactory = void* (*)(void* params);
+using FnSyncRecordKey = void (*)(void* record);
 using FnApplyTierParams = void (*)(void* entity, std::uint32_t edxArg,
                                   std::uint8_t flagR8, std::uint8_t flagR9);
 
@@ -81,14 +84,19 @@ struct State {
   std::atomic<std::uintptr_t> shuraGlobal{0};
   std::atomic<std::uintptr_t> exeBase{0};
   std::atomic<FnActivateRecord> activateRecord{nullptr};
+  std::atomic<FnDeactivateRecord> deactivateRecord{nullptr};
 
   std::atomic<FnApplyDamage> origApplyDamage{nullptr};
   std::atomic<FnSetMissionClear> origSetMissionClear{nullptr};
   std::atomic<FnRecordDieOrDying> origRecordDieOrDying{nullptr};
+  std::atomic<FnSpawnFactory> origSpawnFactory{nullptr};
+  std::atomic<FnSyncRecordKey> origSyncRecordKey{nullptr};
   std::atomic<FnApplyTierParams> applyTierParams{nullptr};
   std::atomic_bool applyDamageHooked{false};
   std::atomic_bool setMissionClearHooked{false};
   std::atomic_bool recordDieOrDyingHooked{false};
+  std::atomic_bool spawnFactoryHooked{false};
+  std::atomic_bool syncRecordKeyHooked{false};
 
   std::atomic_bool ensureLevelBossBuff{true};
   std::atomic<std::uintptr_t> buffAppliedEntity{0};

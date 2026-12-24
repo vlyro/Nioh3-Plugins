@@ -531,6 +531,8 @@ void RecordWorker() {
     int preloadFails = 0;
     int lastShuraLevel = 0;
     bool bossWasLive = false;
+    std::int64_t nonDeathResetSinceMs = 0;
+    bool keepSequenceForPreload = false;
 
     auto resetTracking = [&]() {
       ResetSequenceState();
@@ -540,6 +542,8 @@ void RecordWorker() {
       preloadFails = 0;
       lastShuraLevel = 0;
       bossWasLive = false;
+      nonDeathResetSinceMs = 0;
+      keepSequenceForPreload = false;
     };
 
     while (!g.shutdown.load(std::memory_order_acquire)) {
@@ -620,24 +624,45 @@ void RecordWorker() {
           static_cast<std::uint32_t>(curPhase) < activeCount) {
         if (state == 2 && entity != 0) {
           bossWasLive = true;
-        } else if (bossWasLive && entity == 0 && state <= 1) {
-          // Non-death reset (e.g. warp home while boss is alive): native puts the
-          // record back to dormant and the encounter script spawns the boss
-          // again on the next trigger. Leave it dormant for that trigger, with
-          // phase key and non-dying flags so activateRecord takes the normal
-          // full spawn path (no early pre-spawn into the room).
-          const std::uint32_t wantKey =
-              g.activeKeys[curPhase].load(std::memory_order_acquire);
-          if (wantKey != 0) WriteRecordKey(record, wantKey);
-          SafeWrite<std::uint8_t>(record + 0x11A, 0);
-          SafeWrite<std::uint8_t>(record + 0x11B, 0);
-          Log("non-death reset: left record dormant for native trigger respawn "
-              "(phase=%d key=0x%X)",
-              curPhase, wantKey);
-          bossWasLive = false;
+          nonDeathResetSinceMs = 0;
+        } else if ((bossWasLive || nonDeathResetSinceMs != 0) && entity == 0 &&
+                   state == 0) {
+          // Non-death reset (warp home / player death while boss is alive):
+          // hold the record dormant until reset settles, then restart the
+          // chain from phase 0 with a freshly drawn and preloaded sequence so
+          // native trigger spawns boss 1 -> 2 -> 3 again.
+          const std::int64_t nowMs = NowSteadyMs();
+          if (nonDeathResetSinceMs == 0) {
+            nonDeathResetSinceMs = nowMs;
+            const std::uint32_t wantKey =
+                g.activeKeys[curPhase].load(std::memory_order_acquire);
+            if (wantKey != 0) WriteRecordKey(record, wantKey);
+            SafeWrite<std::uint8_t>(record + 0x11A, 0);
+            SafeWrite<std::uint8_t>(record + 0x11B, 0);
+            Log("non-death reset (home/death): holding dormant 2s before "
+                "restarting chain from boss 1 (was phase=%d key=0x%X)",
+                curPhase, wantKey);
+          } else if (nowMs - nonDeathResetSinceMs >= 2000) {
+            Log("non-death reset settled; restarting same boss sequence from "
+                "phase 0 without re-rolling");
+            ResetSequenceState();
+            lastState = lastLoaded = 0xFF;
+            preloadFails = 0;
+            bossWasLive = false;
+            nonDeathResetSinceMs = 0;
+            keepSequenceForPreload = true;
+            // Keep this already-accepted record armed even while player is
+            // still away from the Shura room during travel/respawn.
+            g.roomMode.store(1, std::memory_order_release);
+            Sleep(50);
+            continue;
+          }
+        } else {
+          nonDeathResetSinceMs = 0;
         }
-      } else if (transitioning || missionDone) {
-        bossWasLive = false;
+      } else {
+        nonDeathResetSinceMs = 0;
+        if (transitioning || missionDone) bossWasLive = false;
       }
 
       if (state != lastState || key != lastKey || entity != lastEntity ||
@@ -683,8 +708,9 @@ void RecordWorker() {
           !g.preloadAborted.load(std::memory_order_acquire) &&
           g.roomMode.load(std::memory_order_acquire) == 1) {
         if (state == 0) {
-          SelectActiveBosses();
+          if (!keepSequenceForPreload) SelectActiveBosses();
           if (PreloadAllKeys(record)) {
+            keepSequenceForPreload = false;
             if (FindTargetRecord() != record) {
               Log("preload finished but record moved; will retry");
             } else {

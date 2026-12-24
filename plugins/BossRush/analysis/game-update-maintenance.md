@@ -210,8 +210,8 @@ v3.0.2.0 曾出现“最后一只打完弹出任务完成后偶尔崩溃”。�
 - **`0x4ACEC8` 批重置（warp 状态机第 1 步调用，全模块唯一调用点 `0x7CABD7`）**：第一遍释放 `+0x11D != 0` 记录的实体句柄并调 `0xA8828C`（清 `+0x112/+0x113/+0x11A`）；第二遍 `0x4AD53E` 调 `SyncRecordKeyFromSource` 还原初始 key，随后若 `rsi`（`record->entity` 快照）非 0 且 `RecordIsDieOrDying` 为假，走 `0x4AD56B spawnById` 立即预刷；若 `rsi==0`（`0x4AD543`）则**跳过立即预刷，把记录留在 `state=0, entity=0` 休眠**，等脚本触发时由 `ShuraIkusaba::CreateBoss`（`0x262EBC4` → `activateRecord` → `activateStep2` → `0x1F5FBC` → `+0xB8` 分支 `0x1B330DA` 调 `spawnById`）现场刷出。
 - **插件现行做法（已实测通过）**：
   1. `HookSyncRecordKeyFromSource` 先调原函数，再把目标记录的 `+0x28` 与 `+0x30`（`0x300000000 | key`）写成当前阶段 Boss key（`transitioning` 时取 `pendingPhase`），因此 `record->key`、`params+0`、实体 key、`SetRecordEntity` 回写 key 全程一致，`spawnById` 不做任何参数修改（`spawnFactory` 只在 key 仍不一致的其他路径兜底）。
-  2. 非死亡重置使记录回到 `entity==0 && state<=1` 时，`RecordWorker` **只写回 `key/packedKey` 并清 `+0x11A/+0x11B`（保证 `RecordIsDieOrDying` 为 false，脚本触发能调 `activateRecord`），让记录保持休眠等玩家再触发原生现场刷 Boss**。绝不可在这里提前兜底 `activateRecord` 把 Boss 刷进空房间（否则玩家回家再回来 Boss 已经站在那、且非触发时刷出）。
-  3. 同一记录内非死亡重置**不改变 `phase`、不重抽 Boss**；只有记录指针变化或 Shura 楼层变化才 `resetTracking()` 重抽预载。`+0x11D` 绝不可清，`+0x126` 不由 worker 周期写。
+  2. 非死亡重置（回家/玩家死亡，Boss 未死）使记录回到 `state==0, entity==0` 时，`RecordWorker` 先写回当前阶段 `key/packedKey` 并清 `+0x11A/+0x11B` 保持休眠；连续严格 `state==0 && entity==0` 满 **2 秒**后调 `ResetSequenceState()`（不清 `activeKeys`/`activeCount`）+ 置 `roomMode=1`、`keepSequenceForPreload=true` 重新预载同一组 `1→2→3` 并从 phase 0 开始（不重抽；期间若 `state!=0` 或 `entity!=0` 立即取消计时，绝不与玩家提前触发的原生生成抢跑）。绝不可在重置后未等结算落地就 `PreloadAllKeys`，也不可提前兜底 `activateRecord` 把 Boss 预刷进空房间。
+  3. `+0x11D` 绝不可清，`+0x126` 不由 worker 周期写。
 
 
 
